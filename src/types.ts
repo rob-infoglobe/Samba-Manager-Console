@@ -1,0 +1,421 @@
+export type ServerMode = 'live' | 'simulator';
+
+export type SambaRole = 'standalone' | 'member' | 'ad_dc';
+
+export type UiRole = 'root' | 'admin' | 'operator' | 'readonly';
+
+export type DnsBackend = 'SAMBA_INTERNAL' | 'BIND9_DLZ' | 'NONE';
+
+export interface CapabilitySet {
+  manageShares: boolean;
+  manageUsers: boolean;
+  manageGroups: boolean;
+  manageOus: boolean;
+  editConfig: boolean;
+  manageDomain: boolean;
+  manageSessions: boolean;
+  viewAudit: boolean;
+  manageAccessControl: boolean;
+}
+
+export interface ServiceStatus {
+  name: string;
+  label: string;
+  active: boolean;
+  enabled: boolean;
+  description: string;
+}
+
+export interface BinaryProbe {
+  sambaTool: boolean;
+  testparm: boolean;
+  net: boolean;
+  smbstatus: boolean;
+  systemctl: boolean;
+  smbConfExists: boolean;
+  smbConfPath: string;
+  isRootProcess: boolean;
+}
+
+export interface SystemStatus {
+  mode: ServerMode;
+  configuredMode: 'auto' | 'live' | 'simulator';
+  hostname: string;
+  osLabel: string;
+  role: SambaRole;
+  realm: string | null;
+  workgroup: string;
+  baseDn: string | null;
+  domainSid: string | null;
+  dnsBackend: DnsBackend | null;
+  dnsForwarder: string | null;
+  targetDc: string | null;
+  site: string | null;
+  smbConfPath: string;
+  detectedAt: string;
+  rootSetupRequired: boolean;
+  adLoginAvailable: boolean;
+  envAdminConfigured: boolean;
+  binaries: BinaryProbe;
+  services: ServiceStatus[];
+}
+
+export interface AuthUser {
+  username: string;
+  displayName: string;
+  accountType: 'unix' | 'ad';
+  domain: string;
+  role: UiRole;
+  groups: string[];
+  matchedRuleName: string | null;
+  capabilities: CapabilitySet;
+}
+
+export interface UiAccessRule {
+  id: string;
+  groupName: string;
+  groupDn: string | null;
+  role: 'admin' | 'operator' | 'readonly';
+  capabilities: CapabilitySet;
+  description: string;
+  enabled: boolean;
+  createdBy: string;
+  updatedAt: string;
+}
+
+export interface SmbShare {
+  id: string;
+  name: string;
+  path: string;
+  comment: string;
+  browseable: boolean;
+  readOnly: boolean;
+  guestOk: boolean;
+  validUsers: string[];
+  invalidUsers: string[];
+  readList: string[];
+  writeList: string[];
+  adminUsers: string[];
+  forceUser: string;
+  forceGroup: string;
+  createMask: string;
+  directoryMask: string;
+  vfsObjects: string[];
+  extraOptions: Array<{ key: string; value: string }>;
+  activeConnections?: number;
+}
+
+export interface AdUser {
+  id: string;
+  dn: string;
+  samAccountName: string;
+  userPrincipalName: string;
+  firstName: string;
+  lastName: string;
+  displayName: string;
+  email: string;
+  description: string;
+  title: string;
+  department: string;
+  company: string;
+  office: string;
+  telephoneNumber: string;
+  mobile: string;
+  streetAddress: string;
+  city: string;
+  state: string;
+  postalCode: string;
+  country: string;
+  profilePath: string;
+  scriptPath: string;
+  homeDrive: string;
+  homeDirectory: string;
+  uidNumber: string;
+  gidNumber: string;
+  loginShell: string;
+  unixHomeDirectory: string;
+  enabled: boolean;
+  lockedOut: boolean;
+  mustChangePassword: boolean;
+  cannotChangePassword: boolean;
+  passwordNeverExpires: boolean;
+  accountExpires: string;
+  ouDn: string;
+  primaryGroup: string;
+  memberOf: string[];
+  lastLogon: string | null;
+  createdAt: string;
+}
+
+export type AdGroupType = 'security' | 'distribution';
+export type AdGroupScope = 'global' | 'domain_local' | 'universal';
+
+export interface AdGroup {
+  id: string;
+  dn: string;
+  samAccountName: string;
+  displayName: string;
+  description: string;
+  groupType: AdGroupType;
+  groupScope: AdGroupScope;
+  gidNumber: string;
+  ouDn: string;
+  members: string[];
+  builtIn: boolean;
+  createdAt: string;
+}
+
+export interface OrganizationalUnit {
+  id: string;
+  dn: string;
+  name: string;
+  parentDn: string;
+  description: string;
+  builtIn: boolean;
+  isContainer?: boolean;
+  createdAt: string;
+  objectCount?: number;
+}
+
+export interface SmbSession {
+  pid: number;
+  username: string;
+  group: string;
+  machine: string;
+  clientIp: string;
+  protocol: string;
+  encryption: string;
+  signing: string;
+  shareNames: string[];
+  connectedAt: string;
+}
+
+export interface SmbLock {
+  id: string;
+  pid: number;
+  username: string;
+  share: string;
+  filePath: string;
+  denyMode: string;
+  accessMode: string;
+  rwMode: string;
+  oplock: string;
+  openedAt: string;
+}
+
+export type AuditCategory =
+  | 'auth'
+  | 'domain'
+  | 'share'
+  | 'user'
+  | 'group'
+  | 'ou'
+  | 'config'
+  | 'session'
+  | 'rbac'
+  | 'policy'
+  | 'sysvol'
+  | 'peer'
+  | 'system';
+
+export interface AuditEntry {
+  id: string;
+  timestamp: string;
+  actor: string;
+  actorType: 'unix' | 'ad' | 'system';
+  category: AuditCategory;
+  summary: string;
+  command: string;
+  mode: ServerMode;
+  exitCode: number;
+  durationMs: number;
+  stdout: string;
+  stderr: string;
+}
+
+export interface OverviewPayload {
+  system: SystemStatus;
+  counts: {
+    shares: number;
+    users: number;
+    enabledUsers: number;
+    groups: number;
+    ous: number;
+    sessions: number;
+    locks: number;
+    accessRules: number;
+  };
+  recentAudit: AuditEntry[];
+  unixPrincipals: string[];
+}
+
+export interface TestparmIssue {
+  level: 'error' | 'warning' | 'info';
+  line: number | null;
+  message: string;
+}
+
+export interface ConfigValidationResult {
+  valid: boolean;
+  role: SambaRole;
+  issues: TestparmIssue[];
+  normalized: string;
+  command: string;
+}
+
+export interface ParsedConfigSection {
+  name: string;
+  options: Array<{ key: string; value: string }>;
+}
+
+export type ViewId =
+  | 'overview'
+  | 'domain'
+  | 'shares'
+  | 'users'
+  | 'groups'
+  | 'ous'
+  | 'policy'
+  | 'access'
+  | 'config'
+  | 'sessions'
+  | 'audit'
+  | 'settings';
+
+export interface NetworkAccessStatus {
+  clientIp: string;
+  remoteAddress: string;
+  trustedProxyMatched: boolean;
+  allowedHosts: string[];
+  allowedApiHosts: string[];
+  trustedProxys: string[];
+  invalidEntries: Array<{ envVar: string; value: string }>;
+}
+
+export type AdmxDiffStatus = 'new' | 'overwrite_older' | 'identical' | 'skip_newer_local';
+
+export interface AdmxPreviewItem {
+  relativePath: string;
+  fileType: 'admx' | 'adml';
+  sourceSize: number;
+  sourceVersion: string;
+  localSize: number | null;
+  localModified: string | null;
+  status: AdmxDiffStatus;
+}
+
+export interface AdmxPreviewResult {
+  previewId: string;
+  sourceUrl: string;
+  packageName: string;
+  targetDir: string;
+  fetchedAt: string;
+  totalFiles: number;
+  counts: {
+    added: number;
+    overwrite: number;
+    identical: number;
+    skipped: number;
+  };
+  items: AdmxPreviewItem[];
+}
+
+export interface AdmxBackupRecord {
+  id: string;
+  sourceUrl: string;
+  packageName: string;
+  importedAt: string;
+  actor: string;
+  backupPath: string;
+  addedCount: number;
+  overwrittenCount: number;
+  skippedCount: number;
+  identicalCount: number;
+  aclResetRan: boolean;
+  restoredAt: string | null;
+  files: Array<{
+    relativePath: string;
+    previousSize: number | null;
+    previousModified: string | null;
+    newSize: number;
+    action: 'added' | 'overwritten';
+  }>;
+}
+
+export type SysvolDiffStatus =
+  | 'local_only'
+  | 'peer_only'
+  | 'local_newer'
+  | 'peer_newer'
+  | 'identical';
+
+export type SysvolDiffAction = 'push' | 'pull' | 'skip';
+
+export interface SysvolDiffItem {
+  relativePath: string;
+  sizeLocal: number | null;
+  sizePeer: number | null;
+  mtimeLocal: string | null;
+  mtimePeer: string | null;
+  status: SysvolDiffStatus;
+  defaultAction: SysvolDiffAction;
+}
+
+export interface SysvolPeerDc {
+  hostname: string;
+  fqdn: string;
+  ip: string;
+  site: string;
+  isLocal: boolean;
+}
+
+export interface SysvolSyncRun {
+  id: string;
+  peerDc: string;
+  startedAt: string;
+  completedAt: string;
+  actor: string;
+  directionMode: 'newest_wins' | 'push_all' | 'pull_all' | 'custom';
+  pushedCount: number;
+  pulledCount: number;
+  skippedCount: number;
+  aclResetRan: boolean;
+  status: 'completed' | 'failed';
+  summary: string;
+  command: string;
+}
+
+export interface PeerServer {
+  id: string;
+  name: string;
+  host: string;
+  port: number;
+  protocol: 'http' | 'https';
+  verifyTls: boolean;
+  source: 'manual' | 'ad_dns';
+  roleHint: SambaRole | null;
+  realmHint: string | null;
+  lastSeenAt: string | null;
+  createdBy: string;
+  createdAt: string;
+  updatedAt: string;
+}
+
+export interface DiscoveredPeer {
+  host: string;
+  name: string;
+  port: number;
+  protocol: 'http' | 'https';
+  source: 'ad_dns';
+  roleHint: SambaRole | null;
+  realmHint: string | null;
+  alreadyRegistered: boolean;
+}
+
+export interface PeerSessionStatus {
+  peerId: string;
+  authenticated: boolean;
+  username: string | null;
+  role: UiRole | null;
+  checkedAt: string | null;
+}

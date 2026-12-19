@@ -1,0 +1,882 @@
+import React, { useCallback, useEffect, useMemo, useState } from 'react';
+import {
+  ArrowLeftRight,
+  Download,
+  FolderSync,
+  History,
+  RotateCcw,
+  ShieldCheck,
+} from 'lucide-react';
+import type {
+  AdmxBackupRecord,
+  AdmxDiffStatus,
+  AdmxPreviewItem,
+  AdmxPreviewResult,
+  AuthUser,
+  SystemStatus,
+  SysvolDiffAction,
+  SysvolDiffItem,
+  SysvolDiffStatus,
+  SysvolPeerDc,
+  SysvolSyncRun,
+} from '../types.ts';
+import { apiFetch, formatBytes, formatDateTime, formatRelativeTime } from '../api.ts';
+import { Button, Field, inputCls, NoticeBanner } from './UiPrimitives.tsx';
+import {
+  SortableHeader,
+  TableFooter,
+  TableSearchInput,
+  useClientTable,
+} from './TableControls.tsx';
+
+interface AdmxHistoryResponse {
+  role: string;
+  mode: 'live' | 'simulator';
+  realm: string | null;
+  targetDir: string;
+  existingCount: number;
+  allowedHosts: string[];
+  extractorAvailable: boolean;
+  backups: AdmxBackupRecord[];
+}
+
+interface SysvolPeersResponse {
+  role: string;
+  mode: 'live' | 'simulator';
+  realm: string | null;
+  peers: SysvolPeerDc[];
+  runs: SysvolSyncRun[];
+}
+
+interface SysvolDiffResponse {
+  peerDc: string;
+  scannedAt: string;
+  command: string;
+  counts: {
+    localOnly: number;
+    peerOnly: number;
+    localNewer: number;
+    peerNewer: number;
+    identical: number;
+  };
+  items: SysvolDiffItem[];
+  localSysvolDir: string;
+}
+
+const ADMX_STATUS_LABEL: Record<AdmxDiffStatus, { label: string; className: string }> = {
+  new: { label: 'New', className: 'text-[#15803D]' },
+  overwrite_older: { label: 'Overwrite older (backup)', className: 'text-[#0052A3]' },
+  identical: { label: 'Identical', className: 'text-[#64748B]' },
+  skip_newer_local: { label: 'Skip (local newer)', className: 'text-[#B45309]' },
+};
+
+const SYSVOL_STATUS_LABEL: Record<SysvolDiffStatus, { label: string; className: string }> = {
+  local_only: { label: 'Local only', className: 'text-[#0052A3]' },
+  peer_only: { label: 'Peer only', className: 'text-[#7C3AED]' },
+  local_newer: { label: 'Local newer', className: 'text-[#15803D]' },
+  peer_newer: { label: 'Peer newer', className: 'text-[#B45309]' },
+  identical: { label: 'Identical', className: 'text-[#64748B]' },
+};
+
+export function PolicySysvolView({
+  status,
+  user,
+  onNotify,
+}: {
+  status: SystemStatus;
+  user: AuthUser;
+  onNotify: (msg: string) => void;
+}) {
+  const [tab, setTab] = useState<'admx' | 'sysvol'>('admx');
+  const canManagePolicy = user.role === 'root' || user.capabilities.manageDomain || user.capabilities.editConfig;
+  const canSyncSysvol = user.role === 'root' || user.capabilities.manageDomain;
+
+  // ADMX state
+  const [history, setHistory] = useState<AdmxHistoryResponse | null>(null);
+  const [sourceUrl, setSourceUrl] = useState('');
+  const [fetchingPreview, setFetchingPreview] = useState(false);
+  const [importing, setImporting] = useState(false);
+  const [restoringId, setRestoringId] = useState<string | null>(null);
+  const [runAdmxReset, setRunAdmxReset] = useState(true);
+  const [preview, setPreview] = useState<AdmxPreviewResult | null>(null);
+  const [admxError, setAdmxError] = useState<string | null>(null);
+
+  // SYSVOL state
+  const [sysvolInfo, setSysvolInfo] = useState<SysvolPeersResponse | null>(null);
+  const [selectedPeer, setSelectedPeer] = useState('');
+  const [customPeer, setCustomPeer] = useState('');
+  const [scanningDiff, setScanningDiff] = useState(false);
+  const [syncing, setSyncing] = useState(false);
+  const [diff, setDiff] = useState<SysvolDiffResponse | null>(null);
+  const [actionsMap, setActionsMap] = useState<Record<string, SysvolDiffAction>>({});
+  const [directionMode, setDirectionMode] = useState<'newest_wins' | 'push_all' | 'pull_all' | 'custom'>('newest_wins');
+  const [runSysvolReset, setRunSysvolReset] = useState(true);
+  const [sysvolError, setSysvolError] = useState<string | null>(null);
+
+  // Table searches
+  const [previewSearch, setPreviewSearch] = useState('');
+  const [backupSearch, setBackupSearch] = useState('');
+  const [diffSearch, setDiffSearch] = useState('');
+  const [runSearch, setRunSearch] = useState('');
+
+  const loadAdmxHistory = useCallback(async () => {
+    try {
+      const data = await apiFetch<AdmxHistoryResponse>('/api/policy/admx/history');
+      setHistory(data);
+    } catch (err) {
+      setAdmxError(err instanceof Error ? err.message : 'Failed to load ADMX history.');
+    }
+  }, []);
+
+  const loadSysvolPeers = useCallback(async () => {
+    try {
+      const data = await apiFetch<SysvolPeersResponse>('/api/policy/sysvol/peers');
+      setSysvolInfo(data);
+      const firstRemote = data.peers.find((p) => !p.isLocal);
+      if (firstRemote) {
+        setSelectedPeer((prev) => prev || firstRemote.fqdn);
+      }
+    } catch (err) {
+      setSysvolError(err instanceof Error ? err.message : 'Failed to load peer DCs.');
+    }
+  }, []);
+
+  useEffect(() => {
+    loadAdmxHistory();
+    loadSysvolPeers();
+  }, [loadAdmxHistory, loadSysvolPeers]);
+
+  const filteredPreview = useMemo(() => {
+    const q = previewSearch.trim().toLowerCase();
+    const list = preview?.items || [];
+    if (!q) return list;
+    return list.filter((r) => `${r.relativePath} ${r.fileType} ${r.status} ${r.sourceVersion}`.toLowerCase().includes(q));
+  }, [preview, previewSearch]);
+
+  const previewTable = useClientTable<AdmxPreviewItem>(filteredPreview, {
+    defaultSortKey: 'status',
+    defaultSortDir: 'asc',
+    resetKey: `${preview?.previewId || ''}|${previewSearch}`,
+    getValue: (r, key) => {
+      switch (key) {
+        case 'relativePath': return r.relativePath;
+        case 'fileType': return r.fileType;
+        case 'sourceSize': return r.sourceSize;
+        case 'localSize': return r.localSize ?? -1;
+        case 'sourceVersion': return r.sourceVersion;
+        case 'status': return r.status;
+        default: return r.relativePath;
+      }
+    },
+  });
+
+  const filteredBackups = useMemo(() => {
+    const q = backupSearch.trim().toLowerCase();
+    const list = history?.backups || [];
+    if (!q) return list;
+    return list.filter((r) => `${r.id} ${r.packageName} ${r.actor} ${r.sourceUrl}`.toLowerCase().includes(q));
+  }, [history, backupSearch]);
+
+  const backupTable = useClientTable<AdmxBackupRecord>(filteredBackups, {
+    defaultSortKey: 'importedAt',
+    defaultSortDir: 'desc',
+    resetKey: backupSearch,
+    getValue: (r, key) => {
+      switch (key) {
+        case 'importedAt': return new Date(r.importedAt).getTime();
+        case 'packageName': return r.packageName;
+        case 'actor': return r.actor;
+        case 'addedCount': return r.addedCount;
+        case 'overwrittenCount': return r.overwrittenCount;
+        case 'skippedCount': return r.skippedCount;
+        default: return new Date(r.importedAt).getTime();
+      }
+    },
+  });
+
+  const filteredDiff = useMemo(() => {
+    const q = diffSearch.trim().toLowerCase();
+    const list = diff?.items || [];
+    if (!q) return list;
+    return list.filter((r) => `${r.relativePath} ${r.status}`.toLowerCase().includes(q));
+  }, [diff, diffSearch]);
+
+  const diffTable = useClientTable<SysvolDiffItem>(filteredDiff, {
+    defaultSortKey: 'status',
+    defaultSortDir: 'asc',
+    resetKey: `${diff?.peerDc || ''}|${diffSearch}`,
+    getValue: (r, key) => {
+      switch (key) {
+        case 'relativePath': return r.relativePath;
+        case 'sizeLocal': return r.sizeLocal ?? -1;
+        case 'sizePeer': return r.sizePeer ?? -1;
+        case 'mtimeLocal': return r.mtimeLocal ? new Date(r.mtimeLocal).getTime() : 0;
+        case 'mtimePeer': return r.mtimePeer ? new Date(r.mtimePeer).getTime() : 0;
+        case 'status': return r.status;
+        case 'action': return actionsMap[r.relativePath] || r.defaultAction;
+        default: return r.relativePath;
+      }
+    },
+  });
+
+  const filteredRuns = useMemo(() => {
+    const q = runSearch.trim().toLowerCase();
+    const list = sysvolInfo?.runs || [];
+    if (!q) return list;
+    return list.filter((r) => `${r.peerDc} ${r.actor} ${r.summary} ${r.directionMode}`.toLowerCase().includes(q));
+  }, [sysvolInfo, runSearch]);
+
+  const runTable = useClientTable<SysvolSyncRun>(filteredRuns, {
+    defaultSortKey: 'completedAt',
+    defaultSortDir: 'desc',
+    resetKey: runSearch,
+    getValue: (r, key) => {
+      switch (key) {
+        case 'completedAt': return new Date(r.completedAt).getTime();
+        case 'peerDc': return r.peerDc;
+        case 'actor': return r.actor;
+        case 'pushedCount': return r.pushedCount;
+        case 'pulledCount': return r.pulledCount;
+        case 'status': return r.status;
+        default: return new Date(r.completedAt).getTime();
+      }
+    },
+  });
+
+  const handleFetchAdmx = async (e: React.FormEvent) => {
+    e.preventDefault();
+    setAdmxError(null);
+    setFetchingPreview(true);
+    try {
+      const data = await apiFetch<AdmxPreviewResult>('/api/policy/admx/preview', {
+        method: 'POST',
+        body: JSON.stringify({ sourceUrl }),
+      });
+      setPreview(data);
+    } catch (err) {
+      setAdmxError(err instanceof Error ? err.message : 'Failed to fetch ADMX package.');
+    } finally {
+      setFetchingPreview(false);
+    }
+  };
+
+  const handleImportAdmx = async () => {
+    if (!preview) return;
+    setAdmxError(null);
+    setImporting(true);
+    try {
+      const res = await apiFetch<{ record: AdmxBackupRecord }>('/api/policy/admx/import', {
+        method: 'POST',
+        body: JSON.stringify({ previewId: preview.previewId, runSysvolReset: runAdmxReset }),
+      });
+      onNotify(
+        `Imported ${res.record.packageName}: ${res.record.addedCount} added, ${res.record.overwrittenCount} overwritten (backup saved), ${res.record.skippedCount} skipped.`
+      );
+      setPreview(null);
+      await loadAdmxHistory();
+    } catch (err) {
+      setAdmxError(err instanceof Error ? err.message : 'ADMX import failed.');
+    } finally {
+      setImporting(false);
+    }
+  };
+
+  const handleRestoreBackup = async (backupId: string) => {
+    setAdmxError(null);
+    setRestoringId(backupId);
+    try {
+      await apiFetch(`/api/policy/admx/restore/${encodeURIComponent(backupId)}`, { method: 'POST' });
+      onNotify(`Restored ADMX backup ${backupId}.`);
+      await loadAdmxHistory();
+    } catch (err) {
+      setAdmxError(err instanceof Error ? err.message : 'Restore failed.');
+    } finally {
+      setRestoringId(null);
+    }
+  };
+
+  const effectivePeer = customPeer.trim() || selectedPeer.trim();
+
+  const handlePreviewDiff = async (e?: React.FormEvent) => {
+    e?.preventDefault();
+    if (!effectivePeer) {
+      setSysvolError('Select or enter a peer Domain Controller hostname.');
+      return;
+    }
+    setSysvolError(null);
+    setScanningDiff(true);
+    try {
+      const data = await apiFetch<SysvolDiffResponse>('/api/policy/sysvol/diff', {
+        method: 'POST',
+        body: JSON.stringify({ peerDc: effectivePeer }),
+      });
+      setDiff(data);
+      const nextMap: Record<string, SysvolDiffAction> = {};
+      for (const item of data.items) {
+        nextMap[item.relativePath] = item.defaultAction;
+      }
+      setActionsMap(nextMap);
+      setDirectionMode('newest_wins');
+    } catch (err) {
+      setSysvolError(err instanceof Error ? err.message : 'SYSVOL diff scan failed.');
+    } finally {
+      setScanningDiff(false);
+    }
+  };
+
+  const applyBatchMode = (mode: 'newest_wins' | 'push_all' | 'pull_all') => {
+    if (!diff) return;
+    const next: Record<string, SysvolDiffAction> = {};
+    for (const item of diff.items) {
+      if (mode === 'newest_wins') next[item.relativePath] = item.defaultAction;
+      else if (mode === 'push_all') next[item.relativePath] = item.sizeLocal !== null ? 'push' : 'skip';
+      else next[item.relativePath] = item.sizePeer !== null ? 'pull' : 'skip';
+    }
+    setActionsMap(next);
+    setDirectionMode(mode);
+  };
+
+  const actionCounts = useMemo(() => {
+    let push = 0;
+    let pull = 0;
+    if (diff) {
+      for (const item of diff.items) {
+        const a = actionsMap[item.relativePath] || item.defaultAction;
+        if (a === 'push') push++;
+        else if (a === 'pull') pull++;
+      }
+    }
+    return { push, pull };
+  }, [diff, actionsMap]);
+
+  const handleRunSync = async () => {
+    if (!diff) return;
+    setSysvolError(null);
+    setSyncing(true);
+    try {
+      const items = diff.items.map((item) => ({
+        relativePath: item.relativePath,
+        action: actionsMap[item.relativePath] || item.defaultAction,
+      }));
+      const res = await apiFetch<{ run: SysvolSyncRun; errors: string[] }>('/api/policy/sysvol/sync', {
+        method: 'POST',
+        body: JSON.stringify({
+          peerDc: diff.peerDc,
+          directionMode,
+          runSysvolReset,
+          items,
+        }),
+      });
+      onNotify(res.run.summary);
+      if (res.errors.length > 0) {
+        setSysvolError(`Completed with ${res.errors.length} error(s): ${res.errors[0]}`);
+      }
+      await loadSysvolPeers();
+      await handlePreviewDiff();
+    } catch (err) {
+      setSysvolError(err instanceof Error ? err.message : 'SYSVOL sync failed.');
+    } finally {
+      setSyncing(false);
+    }
+  };
+
+  if (status.role !== 'ad_dc') {
+    return (
+      <div className="space-y-4">
+        <div>
+          <h1 className="text-xl font-semibold text-[#0F172A]">Group Policy & SYSVOL</h1>
+          <p className="mt-1 text-sm text-[#64748B]">Manage ADMX policy definitions and DC-to-DC SYSVOL synchronization.</p>
+        </div>
+        <NoticeBanner tone="warning" title="Domain Controller role required">
+          ADMX PolicyDefinitions importing and SYSVOL replication are only available on Samba Active Directory Domain Controllers.
+        </NoticeBanner>
+      </div>
+    );
+  }
+
+  return (
+    <div className="space-y-6">
+      <div>
+        <h1 className="text-xl font-semibold text-[#0F172A]">Group Policy & SYSVOL</h1>
+        <p className="mt-1 text-sm text-[#64748B]">
+          Import Microsoft ADMX policy templates and synchronize SYSVOL across Domain Controllers over SMB.
+        </p>
+      </div>
+
+      {/* Tabs */}
+      <div className="flex items-center gap-1 border-b border-[#E2E8F0]">
+        <button
+          type="button"
+          onClick={() => setTab('admx')}
+          className={`inline-flex items-center gap-2 px-4 py-2.5 text-sm font-medium border-b-2 transition-colors cursor-pointer ${
+            tab === 'admx'
+              ? 'border-[#0066CC] text-[#0052A3]'
+              : 'border-transparent text-[#64748B] hover:text-[#0F172A]'
+          }`}
+        >
+          <Download className="h-4 w-4" />
+          ADMX Policy Templates
+        </button>
+        <button
+          type="button"
+          onClick={() => setTab('sysvol')}
+          className={`inline-flex items-center gap-2 px-4 py-2.5 text-sm font-medium border-b-2 transition-colors cursor-pointer ${
+            tab === 'sysvol'
+              ? 'border-[#0066CC] text-[#0052A3]'
+              : 'border-transparent text-[#64748B] hover:text-[#0F172A]'
+          }`}
+        >
+          <FolderSync className="h-4 w-4" />
+          SYSVOL Sync
+        </button>
+      </div>
+
+      {tab === 'admx' ? (
+        <div className="space-y-6">
+          {admxError ? (
+            <NoticeBanner tone="error" onDismiss={() => setAdmxError(null)}>
+              {admxError}
+            </NoticeBanner>
+          ) : null}
+
+          {history && !history.extractorAvailable ? (
+            <NoticeBanner tone="warning" title="MSI extraction tool missing">
+              Install <code className="font-mono">msitools</code> or <code className="font-mono">p7zip-full</code> on this Ubuntu host to extract Microsoft ADMX .msi installers.
+            </NoticeBanner>
+          ) : null}
+
+          <section className="rounded-lg border border-[#E2E8F0] bg-white overflow-hidden">
+            <div className="border-b border-[#E2E8F0] bg-[#F9FAFB] px-5 py-3.5">
+              <h2 className="text-sm font-semibold text-[#0F172A]">Import ADMX Templates from Microsoft URL</h2>
+              <p className="mt-0.5 text-xs text-[#64748B]">
+                {history
+                  ? `Target store: ${history.targetDir} · ${history.existingCount} existing template file(s)`
+                  : 'Target store: SYSVOL PolicyDefinitions'}
+              </p>
+            </div>
+            <form onSubmit={handleFetchAdmx} className="p-5 space-y-4">
+              <div className="flex flex-col sm:flex-row gap-3 items-stretch sm:items-end">
+                <div className="flex-1 min-w-0">
+                  <Field label="Microsoft Administrative Templates (.msi) HTTPS URL" required>
+                    <input
+                      type="url"
+                      placeholder="https://download.microsoft.com/download/.../Administrative%20Templates.msi"
+                      value={sourceUrl}
+                      onChange={(e) => setSourceUrl(e.target.value)}
+                      disabled={!canManagePolicy || fetchingPreview}
+                      className={inputCls}
+                      required
+                    />
+                  </Field>
+                </div>
+                <Button type="submit" variant="primary" disabled={!canManagePolicy || fetchingPreview}>
+                  <Download className="h-4 w-4" />
+                  {fetchingPreview ? 'Fetching...' : 'Fetch & Inspect'}
+                </Button>
+              </div>
+              <div className="flex flex-wrap items-center justify-between gap-2 text-xs text-[#64748B]">
+                <span>
+                  Allowed hosts:{' '}
+                  <span className="font-mono">
+                    {(history?.allowedHosts || ['download.microsoft.com', 'www.microsoft.com', 'aka.ms']).join(', ')}
+                  </span>
+                </span>
+                <span>Older files are backed up automatically before being overwritten.</span>
+              </div>
+            </form>
+          </section>
+
+          {preview ? (
+            <section className="rounded-lg border border-[#E2E8F0] bg-white overflow-hidden">
+              <div className="flex flex-wrap items-center justify-between gap-3 border-b border-[#E2E8F0] bg-[#F9FAFB] px-5 py-3.5">
+                <div>
+                  <h2 className="text-sm font-semibold text-[#0F172A]">Preview: {preview.packageName}</h2>
+                  <p className="mt-0.5 text-xs text-[#64748B]">
+                    {preview.totalFiles} file(s) inspected · {preview.counts.added} new · {preview.counts.overwrite} overwrite older · {preview.counts.identical} identical · {preview.counts.skipped} skipped
+                  </p>
+                </div>
+                <div className="flex flex-wrap items-center gap-3">
+                  <label className="inline-flex items-center gap-2 text-xs text-[#334155] cursor-pointer">
+                    <input
+                      type="checkbox"
+                      checked={runAdmxReset}
+                      onChange={(e) => setRunAdmxReset(e.target.checked)}
+                      className="rounded border-[#CBD5E1]"
+                    />
+                    Reset SYSVOL ACLs after import
+                  </label>
+                  <Button variant="secondary" size="sm" onClick={() => setPreview(null)}>
+                    Cancel
+                  </Button>
+                  <Button
+                    variant="primary"
+                    size="sm"
+                    onClick={handleImportAdmx}
+                    disabled={importing || (preview.counts.added + preview.counts.overwrite === 0)}
+                  >
+                    <ShieldCheck className="h-3.5 w-3.5" />
+                    {importing ? 'Importing...' : `Import ${preview.counts.added + preview.counts.overwrite} File(s)`}
+                  </Button>
+                </div>
+              </div>
+              <div className="px-5 py-3 border-b border-[#E2E8F0] flex flex-wrap items-center justify-between gap-3">
+                <TableSearchInput value={previewSearch} onChange={setPreviewSearch} placeholder="Filter ADMX/ADML files..." />
+                <span className="text-xs text-[#64748B] tabular-nums">{previewTable.total} matching file(s)</span>
+              </div>
+              <div className="overflow-x-auto">
+                <table className="w-full text-left border-collapse">
+                  <thead className="bg-[#F9FAFB] border-b border-[#E2E8F0]">
+                    <tr>
+                      <SortableHeader label="Template Path" sortKey="relativePath" activeKey={previewTable.sortKey} sortDir={previewTable.sortDir} onSort={previewTable.toggleSort} />
+                      <SortableHeader label="Type" sortKey="fileType" activeKey={previewTable.sortKey} sortDir={previewTable.sortDir} onSort={previewTable.toggleSort} />
+                      <SortableHeader label="Source Size" sortKey="sourceSize" activeKey={previewTable.sortKey} sortDir={previewTable.sortDir} onSort={previewTable.toggleSort} />
+                      <SortableHeader label="Local Size" sortKey="localSize" activeKey={previewTable.sortKey} sortDir={previewTable.sortDir} onSort={previewTable.toggleSort} />
+                      <SortableHeader label="Version" sortKey="sourceVersion" activeKey={previewTable.sortKey} sortDir={previewTable.sortDir} onSort={previewTable.toggleSort} />
+                      <SortableHeader label="Action" sortKey="status" activeKey={previewTable.sortKey} sortDir={previewTable.sortDir} onSort={previewTable.toggleSort} />
+                    </tr>
+                  </thead>
+                  <tbody className="divide-y divide-[#E2E8F0] text-sm">
+                    {previewTable.visibleRows.map((item) => {
+                      const meta = ADMX_STATUS_LABEL[item.status];
+                      return (
+                        <tr key={item.relativePath} className="hover:bg-[#F9FAFB]">
+                          <td className="px-5 py-2.5 font-mono text-xs text-[#0F172A]">{item.relativePath}</td>
+                          <td className="px-5 py-2.5 text-xs uppercase text-[#475569]">{item.fileType}</td>
+                          <td className="px-5 py-2.5 font-mono text-xs text-[#334155] tabular-nums">{formatBytes(item.sourceSize)}</td>
+                          <td className="px-5 py-2.5 font-mono text-xs text-[#64748B] tabular-nums">{formatBytes(item.localSize)}</td>
+                          <td className="px-5 py-2.5 font-mono text-xs text-[#475569] tabular-nums">{item.sourceVersion}</td>
+                          <td className={`px-5 py-2.5 text-xs font-medium ${meta.className}`}>{meta.label}</td>
+                        </tr>
+                      );
+                    })}
+                  </tbody>
+                </table>
+              </div>
+              <TableFooter
+                startOffset={previewTable.startOffset}
+                visibleCount={previewTable.visibleRows.length}
+                total={previewTable.total}
+                hasMore={previewTable.hasMore}
+                currentPage={previewTable.currentPage}
+                totalPages={previewTable.totalPages}
+                onLoadMore={previewTable.loadMore}
+                onGoToPage={previewTable.goToPage}
+                sentinelRef={previewTable.sentinelRef}
+              />
+            </section>
+          ) : null}
+
+          <section className="rounded-lg border border-[#E2E8F0] bg-white overflow-hidden">
+            <div className="flex flex-wrap items-center justify-between gap-3 border-b border-[#E2E8F0] bg-[#F9FAFB] px-5 py-3.5">
+              <div>
+                <h2 className="text-sm font-semibold text-[#0F172A]">Import & Backup History</h2>
+                <p className="mt-0.5 text-xs text-[#64748B]">
+                  Rollback restores overwritten ADMX/ADML files from backup and removes newly added files from that run.
+                </p>
+              </div>
+              <TableSearchInput value={backupSearch} onChange={setBackupSearch} placeholder="Search import history..." />
+            </div>
+            {(history?.backups.length || 0) === 0 ? (
+              <p className="text-sm text-[#64748B] px-5 py-6">No ADMX template imports recorded yet.</p>
+            ) : (
+              <>
+                <div className="overflow-x-auto">
+                  <table className="w-full text-left border-collapse">
+                    <thead className="bg-[#F9FAFB] border-b border-[#E2E8F0]">
+                      <tr>
+                        <SortableHeader label="Imported" sortKey="importedAt" activeKey={backupTable.sortKey} sortDir={backupTable.sortDir} onSort={backupTable.toggleSort} />
+                        <SortableHeader label="Package" sortKey="packageName" activeKey={backupTable.sortKey} sortDir={backupTable.sortDir} onSort={backupTable.toggleSort} />
+                        <SortableHeader label="Actor" sortKey="actor" activeKey={backupTable.sortKey} sortDir={backupTable.sortDir} onSort={backupTable.toggleSort} />
+                        <SortableHeader label="Added" sortKey="addedCount" activeKey={backupTable.sortKey} sortDir={backupTable.sortDir} onSort={backupTable.toggleSort} />
+                        <SortableHeader label="Overwritten" sortKey="overwrittenCount" activeKey={backupTable.sortKey} sortDir={backupTable.sortDir} onSort={backupTable.toggleSort} />
+                        <SortableHeader label="Skipped" sortKey="skippedCount" activeKey={backupTable.sortKey} sortDir={backupTable.sortDir} onSort={backupTable.toggleSort} />
+                        <th className="px-5 py-3 text-xs font-semibold uppercase tracking-wider text-[#64748B]">Backup</th>
+                      </tr>
+                    </thead>
+                    <tbody className="divide-y divide-[#E2E8F0] text-sm">
+                      {backupTable.visibleRows.map((b) => (
+                        <tr key={b.id} className="hover:bg-[#F9FAFB]">
+                          <td className="px-5 py-2.5 text-xs text-[#334155] tabular-nums whitespace-nowrap">{formatDateTime(b.importedAt)}</td>
+                          <td className="px-5 py-2.5 font-mono text-xs text-[#0F172A]">{b.packageName}</td>
+                          <td className="px-5 py-2.5 font-mono text-xs text-[#475569]">{b.actor}</td>
+                          <td className="px-5 py-2.5 text-xs text-[#15803D] tabular-nums">{b.addedCount}</td>
+                          <td className="px-5 py-2.5 text-xs text-[#0052A3] tabular-nums">{b.overwrittenCount}</td>
+                          <td className="px-5 py-2.5 text-xs text-[#64748B] tabular-nums">{b.skippedCount}</td>
+                          <td className="px-5 py-2.5 text-xs">
+                            {b.restoredAt ? (
+                              <span className="text-[#64748B]">Restored {formatRelativeTime(b.restoredAt)}</span>
+                            ) : (
+                              <Button
+                                variant="secondary"
+                                size="sm"
+                                disabled={!canManagePolicy || restoringId === b.id}
+                                onClick={() => handleRestoreBackup(b.id)}
+                              >
+                                <RotateCcw className="h-3.5 w-3.5" />
+                                {restoringId === b.id ? 'Restoring...' : 'Restore'}
+                              </Button>
+                            )}
+                          </td>
+                        </tr>
+                      ))}
+                    </tbody>
+                  </table>
+                </div>
+                <TableFooter
+                  startOffset={backupTable.startOffset}
+                  visibleCount={backupTable.visibleRows.length}
+                  total={backupTable.total}
+                  hasMore={backupTable.hasMore}
+                  currentPage={backupTable.currentPage}
+                  totalPages={backupTable.totalPages}
+                  onLoadMore={backupTable.loadMore}
+                  onGoToPage={backupTable.goToPage}
+                  sentinelRef={backupTable.sentinelRef}
+                />
+              </>
+            )}
+          </section>
+        </div>
+      ) : (
+        <div className="space-y-6">
+          {sysvolError ? (
+            <NoticeBanner tone="error" onDismiss={() => setSysvolError(null)}>
+              {sysvolError}
+            </NoticeBanner>
+          ) : null}
+
+          <section className="rounded-lg border border-[#E2E8F0] bg-white overflow-hidden">
+            <div className="border-b border-[#E2E8F0] bg-[#F9FAFB] px-5 py-3.5">
+              <h2 className="text-sm font-semibold text-[#0F172A]">Compare SYSVOL Over SMB</h2>
+              <p className="mt-0.5 text-xs text-[#64748B]">
+                Inspects file modification timestamps and sizes over an authenticated SMB connection to choose newest-wins sync actions.
+              </p>
+            </div>
+            <form onSubmit={handlePreviewDiff} className="p-5 grid grid-cols-1 md:grid-cols-12 gap-3 items-end">
+              <div className="md:col-span-5">
+                <Field label="Discovered Peer Domain Controller">
+                  <select
+                    value={selectedPeer}
+                    onChange={(e) => {
+                      setSelectedPeer(e.target.value);
+                      setCustomPeer('');
+                    }}
+                    className={inputCls}
+                  >
+                    <option value="">Select peer DC...</option>
+                    {(sysvolInfo?.peers || [])
+                      .filter((p) => !p.isLocal)
+                      .sort((a, b) => a.fqdn.localeCompare(b.fqdn, undefined, { sensitivity: 'base' }))
+                      .map((p) => (
+                        <option key={p.fqdn} value={p.fqdn}>
+                          {p.fqdn} ({p.ip} · {p.site})
+                        </option>
+                      ))}
+                  </select>
+                </Field>
+              </div>
+              <div className="md:col-span-4">
+                <Field label="Or Custom Hostname / IP">
+                  <input
+                    type="text"
+                    placeholder="e.g., dc04.corp.example.com"
+                    value={customPeer}
+                    onChange={(e) => setCustomPeer(e.target.value)}
+                    className={inputCls}
+                  />
+                </Field>
+              </div>
+              <div className="md:col-span-3">
+                <Button type="submit" variant="primary" className="w-full" disabled={!canSyncSysvol || scanningDiff}>
+                  <ArrowLeftRight className="h-4 w-4" />
+                  {scanningDiff ? 'Scanning...' : 'Preview Diff'}
+                </Button>
+              </div>
+            </form>
+          </section>
+
+          {diff ? (
+            <section className="rounded-lg border border-[#E2E8F0] bg-white overflow-hidden">
+              <div className="flex flex-wrap items-center justify-between gap-3 border-b border-[#E2E8F0] bg-[#F9FAFB] px-5 py-3.5">
+                <div>
+                  <h2 className="text-sm font-semibold text-[#0F172A]">SYSVOL Diff vs {diff.peerDc}</h2>
+                  <p className="mt-0.5 text-xs text-[#64748B]">
+                    Scanned {formatDateTime(diff.scannedAt)} · {diff.counts.localOnly} local only · {diff.counts.peerOnly} peer only · {diff.counts.localNewer} local newer · {diff.counts.peerNewer} peer newer · {diff.counts.identical} identical
+                  </p>
+                </div>
+                <div className="flex flex-wrap items-center gap-2">
+                  <Button variant="secondary" size="sm" onClick={() => applyBatchMode('newest_wins')}>
+                    Newest Wins
+                  </Button>
+                  <Button variant="secondary" size="sm" onClick={() => applyBatchMode('push_all')}>
+                    Push All
+                  </Button>
+                  <Button variant="secondary" size="sm" onClick={() => applyBatchMode('pull_all')}>
+                    Pull All
+                  </Button>
+                  <Button
+                    variant="primary"
+                    size="sm"
+                    onClick={handleRunSync}
+                    disabled={!canSyncSysvol || syncing || (actionCounts.push + actionCounts.pull === 0)}
+                  >
+                    <FolderSync className="h-3.5 w-3.5" />
+                    {syncing ? 'Syncing...' : `Run Sync (${actionCounts.push}↑ / ${actionCounts.pull}↓)`}
+                  </Button>
+                </div>
+              </div>
+
+              <div className="px-5 py-3 border-b border-[#E2E8F0] flex flex-wrap items-center justify-between gap-3">
+                <TableSearchInput value={diffSearch} onChange={setDiffSearch} placeholder="Search SYSVOL paths..." />
+                <label className="inline-flex items-center gap-2 text-xs text-[#334155] cursor-pointer">
+                  <input
+                    type="checkbox"
+                    checked={runSysvolReset}
+                    onChange={(e) => setRunSysvolReset(e.target.checked)}
+                    className="rounded border-[#CBD5E1]"
+                  />
+                  Run <code className="font-mono">samba-tool ntacl sysvolreset</code> after pulling files
+                </label>
+              </div>
+
+              <div className="overflow-x-auto">
+                <table className="w-full text-left border-collapse">
+                  <thead className="bg-[#F9FAFB] border-b border-[#E2E8F0]">
+                    <tr>
+                      <SortableHeader label="SYSVOL Path" sortKey="relativePath" activeKey={diffTable.sortKey} sortDir={diffTable.sortDir} onSort={diffTable.toggleSort} />
+                      <SortableHeader label="Local" sortKey="mtimeLocal" activeKey={diffTable.sortKey} sortDir={diffTable.sortDir} onSort={diffTable.toggleSort} />
+                      <SortableHeader label="Peer" sortKey="mtimePeer" activeKey={diffTable.sortKey} sortDir={diffTable.sortDir} onSort={diffTable.toggleSort} />
+                      <SortableHeader label="Status" sortKey="status" activeKey={diffTable.sortKey} sortDir={diffTable.sortDir} onSort={diffTable.toggleSort} />
+                      <SortableHeader label="Action" sortKey="action" activeKey={diffTable.sortKey} sortDir={diffTable.sortDir} onSort={diffTable.toggleSort} />
+                    </tr>
+                  </thead>
+                  <tbody className="divide-y divide-[#E2E8F0] text-sm">
+                    {diffTable.visibleRows.map((item) => {
+                      const meta = SYSVOL_STATUS_LABEL[item.status];
+                      const chosen = actionsMap[item.relativePath] || item.defaultAction;
+                      return (
+                        <tr key={item.relativePath} className="hover:bg-[#F9FAFB]">
+                          <td className="px-5 py-2.5 font-mono text-xs text-[#0F172A] break-all">{item.relativePath}</td>
+                          <td className="px-5 py-2.5 text-xs text-[#334155] tabular-nums whitespace-nowrap">
+                            {item.mtimeLocal ? (
+                              <>
+                                <div>{formatRelativeTime(item.mtimeLocal)}</div>
+                                <div className="font-mono text-[11px] text-[#64748B]">{formatBytes(item.sizeLocal)}</div>
+                              </>
+                            ) : (
+                              <span className="text-[#94A3B8]">Missing</span>
+                            )}
+                          </td>
+                          <td className="px-5 py-2.5 text-xs text-[#334155] tabular-nums whitespace-nowrap">
+                            {item.mtimePeer ? (
+                              <>
+                                <div>{formatRelativeTime(item.mtimePeer)}</div>
+                                <div className="font-mono text-[11px] text-[#64748B]">{formatBytes(item.sizePeer)}</div>
+                              </>
+                            ) : (
+                              <span className="text-[#94A3B8]">Missing</span>
+                            )}
+                          </td>
+                          <td className={`px-5 py-2.5 text-xs font-medium whitespace-nowrap ${meta.className}`}>
+                            {meta.label}
+                          </td>
+                          <td className="px-5 py-2.5">
+                            <select
+                              value={chosen}
+                              aria-label={`Sync action for ${item.relativePath}`}
+                              onChange={(e) => {
+                                const val = e.target.value as SysvolDiffAction;
+                                setActionsMap((prev) => ({ ...prev, [item.relativePath]: val }));
+                                setDirectionMode('custom');
+                              }}
+                              className="rounded-md border border-[#CBD5E1] bg-white px-2.5 py-1.5 text-xs text-[#0F172A] min-w-[100px]"
+                            >
+                              {item.sizeLocal !== null ? <option value="push">Push →</option> : null}
+                              {item.sizePeer !== null ? <option value="pull">← Pull</option> : null}
+                              <option value="skip">Skip</option>
+                            </select>
+                          </td>
+                        </tr>
+                      );
+                    })}
+                  </tbody>
+                </table>
+              </div>
+              <TableFooter
+                startOffset={diffTable.startOffset}
+                visibleCount={diffTable.visibleRows.length}
+                total={diffTable.total}
+                hasMore={diffTable.hasMore}
+                currentPage={diffTable.currentPage}
+                totalPages={diffTable.totalPages}
+                onLoadMore={diffTable.loadMore}
+                onGoToPage={diffTable.goToPage}
+                sentinelRef={diffTable.sentinelRef}
+              />
+            </section>
+          ) : null}
+
+          <section className="rounded-lg border border-[#E2E8F0] bg-white overflow-hidden">
+            <div className="flex flex-wrap items-center justify-between gap-3 border-b border-[#E2E8F0] bg-[#F9FAFB] px-5 py-3.5">
+              <div>
+                <h2 className="text-sm font-semibold text-[#0F172A]">SYSVOL Sync History</h2>
+                <p className="mt-0.5 text-xs text-[#64748B]">
+                  Ensure NTP clock synchronization is active across Domain Controllers for accurate newest-wins comparisons.
+                </p>
+              </div>
+              <div className="flex items-center gap-2">
+                <History className="h-4 w-4 text-[#64748B]" />
+                <TableSearchInput value={runSearch} onChange={setRunSearch} placeholder="Search sync runs..." />
+              </div>
+            </div>
+            {(sysvolInfo?.runs.length || 0) === 0 ? (
+              <p className="text-sm text-[#64748B] px-5 py-6">No SYSVOL sync runs recorded yet.</p>
+            ) : (
+              <>
+                <div className="overflow-x-auto">
+                  <table className="w-full text-left border-collapse">
+                    <thead className="bg-[#F9FAFB] border-b border-[#E2E8F0]">
+                      <tr>
+                        <SortableHeader label="Completed" sortKey="completedAt" activeKey={runTable.sortKey} sortDir={runTable.sortDir} onSort={runTable.toggleSort} />
+                        <SortableHeader label="Peer DC" sortKey="peerDc" activeKey={runTable.sortKey} sortDir={runTable.sortDir} onSort={runTable.toggleSort} />
+                        <SortableHeader label="Actor" sortKey="actor" activeKey={runTable.sortKey} sortDir={runTable.sortDir} onSort={runTable.toggleSort} />
+                        <SortableHeader label="Pushed" sortKey="pushedCount" activeKey={runTable.sortKey} sortDir={runTable.sortDir} onSort={runTable.toggleSort} />
+                        <SortableHeader label="Pulled" sortKey="pulledCount" activeKey={runTable.sortKey} sortDir={runTable.sortDir} onSort={runTable.toggleSort} />
+                        <SortableHeader label="Result" sortKey="status" activeKey={runTable.sortKey} sortDir={runTable.sortDir} onSort={runTable.toggleSort} />
+                      </tr>
+                    </thead>
+                    <tbody className="divide-y divide-[#E2E8F0] text-sm">
+                      {runTable.visibleRows.map((run) => (
+                        <tr key={run.id} className="hover:bg-[#F9FAFB]">
+                          <td className="px-5 py-2.5 text-xs text-[#334155] tabular-nums whitespace-nowrap">{formatDateTime(run.completedAt)}</td>
+                          <td className="px-5 py-2.5 font-mono text-xs text-[#0F172A]">{run.peerDc}</td>
+                          <td className="px-5 py-2.5 font-mono text-xs text-[#475569]">{run.actor}</td>
+                          <td className="px-5 py-2.5 text-xs text-[#0052A3] tabular-nums">{run.pushedCount}</td>
+                          <td className="px-5 py-2.5 text-xs text-[#15803D] tabular-nums">{run.pulledCount}</td>
+                          <td className={`px-5 py-2.5 text-xs font-medium ${run.status === 'completed' ? 'text-[#15803D]' : 'text-[#DC2626]'}`}>
+                            {run.status === 'completed' ? 'Completed' : 'Errors'}
+                          </td>
+                        </tr>
+                      ))}
+                    </tbody>
+                  </table>
+                </div>
+                <TableFooter
+                  startOffset={runTable.startOffset}
+                  visibleCount={runTable.visibleRows.length}
+                  total={runTable.total}
+                  hasMore={runTable.hasMore}
+                  currentPage={runTable.currentPage}
+                  totalPages={runTable.totalPages}
+                  onLoadMore={runTable.loadMore}
+                  onGoToPage={runTable.goToPage}
+                  sentinelRef={runTable.sentinelRef}
+                />
+              </>
+            )}
+          </section>
+        </div>
+      )}
+    </div>
+  );
+}

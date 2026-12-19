@@ -1,0 +1,128 @@
+import type { PeerServer } from './types.ts';
+
+let memoryToken: string | null = null;
+let activePeer: PeerServer | null = null;
+let onUnauthorizedHandler: (() => void) | null = null;
+let onPeerAuthRequiredHandler: ((prompt: { peerId: string; peerName: string; error: string }) => void) | null = null;
+
+export function setAuthToken(token: string | null): void {
+  memoryToken = token;
+}
+
+export function getAuthToken(): string | null {
+  return memoryToken;
+}
+
+export function setActivePeer(peer: PeerServer | null): void {
+  activePeer = peer;
+}
+
+export function getActivePeer(): PeerServer | null {
+  return activePeer;
+}
+
+export function setUnauthorizedHandler(handler: (() => void) | null): void {
+  onUnauthorizedHandler = handler;
+}
+
+export function setPeerAuthRequiredHandler(
+  handler: ((prompt: { peerId: string; peerName: string; error: string }) => void) | null
+): void {
+  onPeerAuthRequiredHandler = handler;
+}
+
+export class ApiError extends Error {
+  status: number;
+  needsPeerAuth?: boolean;
+  constructor(message: string, status: number, needsPeerAuth?: boolean) {
+    super(message);
+    this.status = status;
+    this.needsPeerAuth = needsPeerAuth;
+  }
+}
+
+function shouldStayLocal(url: string): boolean {
+  return (
+    url.startsWith('/api/auth/') ||
+    url.startsWith('/api/peers') ||
+    url.startsWith('/api/settings/network') ||
+    url.startsWith('/api/system/status') && !activePeer
+  );
+}
+
+export async function apiFetch<T>(url: string, options: RequestInit = {}): Promise<T> {
+  const effectiveUrl =
+    activePeer && url.startsWith('/api/') && !shouldStayLocal(url)
+      ? `/api/peers/${encodeURIComponent(activePeer.id)}/proxy/${url.slice('/api/'.length)}`
+      : url;
+
+  const headers = new Headers(options.headers || {});
+  if (options.body && !headers.has('Content-Type')) {
+    headers.set('Content-Type', 'application/json');
+  }
+  if (memoryToken) {
+    headers.set('Authorization', `Bearer ${memoryToken}`);
+  }
+  const response = await fetch(effectiveUrl, { ...options, headers });
+  const contentType = response.headers.get('content-type') || '';
+  const data = contentType.includes('application/json') ? await response.json() : null;
+
+  if (response.status === 401 && data && data.needsPeerAuth && data.peerId) {
+    if (onPeerAuthRequiredHandler) {
+      onPeerAuthRequiredHandler({
+        peerId: String(data.peerId),
+        peerName: String(data.peerName || activePeer?.name || 'Peer Server'),
+        error: String(data.error || 'Authentication required on peer server.'),
+      });
+    }
+    throw new ApiError(String(data.error || 'Peer authentication required.'), 401, true);
+  }
+
+  if (response.status === 401 && memoryToken && !url.includes('/api/auth/login') && !url.includes('/api/auth/change-password')) {
+    memoryToken = null;
+    if (onUnauthorizedHandler) onUnauthorizedHandler();
+  }
+  if (!response.ok) {
+    const message = (data && typeof data.error === 'string' && data.error) || `Request failed (${response.status})`;
+    throw new ApiError(message, response.status);
+  }
+  return data as T;
+}
+
+export function formatRoleLabel(role: string): string {
+  if (role === 'ad_dc') return 'AD Domain Controller';
+  if (role === 'member') return 'AD Member Server';
+  return 'Standalone Server';
+}
+
+export function formatRelativeTime(iso: string | null): string {
+  if (!iso) return 'Never';
+  const date = new Date(iso);
+  if (Number.isNaN(date.getTime())) return iso;
+  const diffSec = Math.floor((Date.now() - date.getTime()) / 1000);
+  if (diffSec < 60) return `${Math.max(1, diffSec)}s ago`;
+  const diffMin = Math.floor(diffSec / 60);
+  if (diffMin < 60) return `${diffMin}m ago`;
+  const diffHr = Math.floor(diffMin / 60);
+  if (diffHr < 24) return `${diffHr}h ago`;
+  return date.toLocaleDateString('en-US', { month: 'short', day: 'numeric', year: 'numeric' });
+}
+
+export function formatDateTime(iso: string): string {
+  const date = new Date(iso);
+  if (Number.isNaN(date.getTime())) return iso;
+  return date.toLocaleString('en-US', {
+    month: 'short',
+    day: 'numeric',
+    hour: '2-digit',
+    minute: '2-digit',
+    second: '2-digit',
+  });
+}
+
+export function formatBytes(bytes: number | null): string {
+  if (bytes === null || bytes === undefined) return '—';
+  if (bytes < 1024) return `${bytes} B`;
+  if (bytes < 1024 * 1024) return `${(bytes / 1024).toFixed(1)} KB`;
+  return `${(bytes / (1024 * 1024)).toFixed(2)} MB`;
+}

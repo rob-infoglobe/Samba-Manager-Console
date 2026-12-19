@@ -1,0 +1,6 @@
+{
+  "name": "Samba & AD Console",
+  "description": "Enterprise Samba file server and Active Directory domain management console with Unix and AD group authentication, share permissions, user/group/OU administration, smb.conf validation, session monitoring, and CLI audit logs.",
+  "requestFramePermissions": [],
+  "majorCapabilities": ["MAJOR_CAPABILITY_SERVER_SIDE_GEMINI_API"]
+}

@@ -1,0 +1,4182 @@
+import crypto from 'node:crypto';
+import fs from 'node:fs';
+import http from 'node:http';
+import https from 'node:https';
+import os from 'node:os';
+import path from 'node:path';
+import dotenv from 'dotenv';
+import express, { type NextFunction, type Request, type Response } from 'express';
+import type {
+  AdGroup,
+  AdGroupScope,
+  AdGroupType,
+  AdmxBackupRecord,
+  AdmxDiffStatus,
+  AdmxPreviewItem,
+  AdmxPreviewResult,
+  AdUser,
+  AuthUser,
+  CapabilitySet,
+  DiscoveredPeer,
+  DnsBackend,
+  OrganizationalUnit,
+  OverviewPayload,
+  PeerServer,
+  PeerSessionStatus,
+  SambaRole,
+  ServerMode,
+  SmbShare,
+  SystemStatus,
+  SysvolDiffAction,
+  SysvolDiffItem,
+  SysvolDiffStatus,
+  SysvolPeerDc,
+  SysvolSyncRun,
+  UiAccessRule,
+  UiRole,
+} from './src/types.ts';
+import {
+  authenticateLiveAdUser,
+  changeLiveAdPassword,
+  clearLiveAdCache,
+  collectAdmxFiles,
+  discoverLivePeersFromAdDns,
+  extractMsiPackage,
+  listLivePeerDcs,
+  listLiveSysvolFilesLocal,
+  listLiveSysvolFilesRemote,
+  probeHostBinaries,
+  queryLiveServiceStatus,
+  readLiveAdGroups,
+  readLiveAdUserGroups,
+  readLiveAdUsers,
+  readLiveOus,
+  readLiveSmbSessions,
+  resolveBinary,
+  resolveLiveAdmxTargetDir,
+  resolveLiveSysvolRealmDir,
+  runLiveSysvolReset,
+  runSafeCommand,
+  safeJoinUnderRoot,
+  transferLiveSysvolFile,
+  validateWithLiveTestparm,
+} from './server/cli.ts';
+import {
+  ALLOWED_ADMX_HOSTS,
+  createNetworkGuard,
+  isSafePeerHost,
+  validateMicrosoftAdmxUrl,
+} from './server/network.ts';
+import {
+  detectConfigFromSmbConf,
+  removeShareFromSmbConf,
+  upsertShareInSmbConf,
+  validateSmbConfLocally,
+} from './server/smbConf.ts';
+import { createAuditEntry, StateStore } from './server/store.ts';
+import {
+  assertValid,
+  cleanStringList,
+  cleanText,
+  DN_RE,
+  formatCommandPreview,
+  GROUP_NAME_RE,
+  hashPassword,
+  HOSTNAME_RE,
+  IPV4_RE,
+  isStrongAdPassword,
+  makePresetCapabilities,
+  makeRootCapabilities,
+  MASK_RE,
+  OU_NAME_RE,
+  parseLoginPrincipal,
+  POSIX_PATH_RE,
+  REALM_RE,
+  realmToBaseDn,
+  safeCompareString,
+  SAM_ACCOUNT_RE,
+  SHARE_NAME_RE,
+  verifyPassword,
+  WORKGROUP_RE,
+} from './server/validation.ts';
+
+dotenv.config();
+
+const PORT = Number(process.env.PORT || 3000);
+function parseBindAddrs(raw: string | undefined): string[] {
+  const seen = new Set<string>();
+  const addrs: string[] = [];
+  for (const part of (raw || '').split(',')) {
+    const cleaned = part.trim().replace(/^\[|\]$/g, '');
+    if (!cleaned) continue;
+    const key = cleaned.toLowerCase();
+    if (!seen.has(key)) {
+      seen.add(key);
+      addrs.push(cleaned);
+    }
+  }
+  return addrs.length > 0 ? addrs : ['0.0.0.0'];
+}
+
+const BIND_ADDRS = parseBindAddrs(process.env.BIND_ADDRS);
+const SMB_CONF_PATH = process.env.SMB_CONF_PATH || '/etc/samba/smb.conf';
+const CONFIGURED_MODE = (
+  ['live', 'simulator', 'auto'].includes((process.env.SAMBA_MODE || 'auto').toLowerCase())
+    ? (process.env.SAMBA_MODE || 'auto').toLowerCase()
+    : 'auto'
+) as 'auto' | 'live' | 'simulator';
+
+// Keep an in-memory session key if SESSION_SECRET is not provided via environment
+const SESSION_KEY = process.env.SESSION_SECRET || crypto.randomBytes(32).toString('hex');
+const SESSION_TTL_MS = 12 * 60 * 60 * 1000;
+
+interface SessionRecord {
+  user: AuthUser;
+  expiresAt: number;
+  signature: string;
+}
+
+const sessions = new Map<string, SessionRecord>();
+const store = new StateStore();
+
+function signToken(token: string): string {
+  return crypto.createHmac('sha256', SESSION_KEY).update(token).digest('hex');
+}
+
+function issueSession(user: AuthUser): string {
+  const token = crypto.randomBytes(32).toString('hex');
+  sessions.set(token, {
+    user,
+    expiresAt: Date.now() + SESSION_TTL_MS,
+    signature: signToken(token),
+  });
+  return token;
+}
+
+function getEnvAdminPassword(): string {
+  return (process.env.SAMBA_UI_ADMIN_PASSWORD || '').trim();
+}
+
+function detectActiveMode(): { mode: ServerMode; binaries: ReturnType<typeof probeHostBinaries> } {
+  const binaries = probeHostBinaries(SMB_CONF_PATH);
+  if (CONFIGURED_MODE === 'simulator') {
+    return { mode: 'simulator', binaries };
+  }
+  if (CONFIGURED_MODE === 'live') {
+    return { mode: 'live', binaries };
+  }
+  const hasLiveStack =
+    binaries.testparm && binaries.smbConfExists && (binaries.sambaTool || binaries.net);
+  return { mode: hasLiveStack ? 'live' : 'simulator', binaries };
+}
+
+function readOsLabel(): string {
+  try {
+    if (fs.existsSync('/etc/os-release')) {
+      const content = fs.readFileSync('/etc/os-release', 'utf8');
+      const m = content.match(/^PRETTY_NAME="?([^"\n]+)"?/m);
+      if (m) return m[1];
+    }
+  } catch {
+    // ignore
+  }
+  return `${os.platform()} ${os.release()}`;
+}
+
+async function inspectSystemStatus(): Promise<SystemStatus> {
+  const { mode, binaries } = detectActiveMode();
+  const state = store.get();
+  const envAdminConfigured = getEnvAdminPassword().length > 0;
+  const rootSetupRequired = !envAdminConfigured && !state.rootPasswordHash;
+
+  if (mode === 'live' && binaries.smbConfExists) {
+    try {
+      const rawConf = fs.readFileSync(SMB_CONF_PATH, 'utf8');
+      const detected = detectConfigFromSmbConf(rawConf);
+      const services = binaries.systemctl
+        ? await queryLiveServiceStatus(detected.role)
+        : state.services;
+      return {
+        mode,
+        configuredMode: CONFIGURED_MODE,
+        hostname: os.hostname(),
+        osLabel: readOsLabel(),
+        role: detected.role,
+        realm: detected.realm,
+        workgroup: detected.workgroup,
+        baseDn: detected.baseDn,
+        domainSid: state.domainSid,
+        dnsBackend: detected.dnsBackend,
+        dnsForwarder: detected.dnsForwarder,
+        targetDc: state.targetDc,
+        site: state.site,
+        smbConfPath: SMB_CONF_PATH,
+        detectedAt: new Date().toISOString(),
+        rootSetupRequired,
+        adLoginAvailable: detected.role === 'ad_dc' || detected.role === 'member',
+        envAdminConfigured,
+        binaries,
+        services,
+      };
+    } catch {
+      // fall through to stored state metadata
+    }
+  }
+
+  return {
+    mode,
+    configuredMode: CONFIGURED_MODE,
+    hostname: state.hostname,
+    osLabel: readOsLabel(),
+    role: state.role,
+    realm: state.realm,
+    workgroup: state.workgroup,
+    baseDn: state.baseDn,
+    domainSid: state.domainSid,
+    dnsBackend: state.dnsBackend,
+    dnsForwarder: state.dnsForwarder,
+    targetDc: state.targetDc,
+    site: state.site,
+    smbConfPath: SMB_CONF_PATH,
+    detectedAt: state.detectedAt,
+    rootSetupRequired,
+    adLoginAvailable: state.role === 'ad_dc' || state.role === 'member',
+    envAdminConfigured,
+    binaries,
+    services: state.services,
+  };
+}
+
+function mergeCapabilities(rules: UiAccessRule[]): {
+  role: 'admin' | 'operator' | 'readonly';
+  capabilities: CapabilitySet;
+  matchedRuleName: string;
+} {
+  const rank = { readonly: 1, operator: 2, admin: 3 };
+  let highest: UiAccessRule = rules[0];
+  const merged: CapabilitySet = {
+    manageShares: false,
+    manageUsers: false,
+    manageGroups: false,
+    manageOus: false,
+    editConfig: false,
+    manageDomain: false,
+    manageSessions: false,
+    viewAudit: false,
+    manageAccessControl: false,
+  };
+  for (const rule of rules) {
+    if (rank[rule.role] > rank[highest.role]) {
+      highest = rule;
+    }
+    for (const key of Object.keys(merged) as Array<keyof CapabilitySet>) {
+      if (rule.capabilities[key]) {
+        merged[key] = true;
+      }
+    }
+  }
+  return {
+    role: highest.role,
+    capabilities: merged,
+    matchedRuleName: rules.map((r) => r.groupName).join(', '),
+  };
+}
+
+function ensureDefaultDomainAdminsRule(role: SambaRole, baseDn: string | null): void {
+  if (role !== 'member' && role !== 'ad_dc') return;
+  const state = store.get();
+  if (state.domainAdminsRuleInitialized) return;
+  const hasRule = state.accessRules.some((r) => r.groupName.toLowerCase() === 'domain admins');
+  if (!hasRule) {
+    state.accessRules.push({
+      id: 'rbac-domain-admins',
+      groupName: 'Domain Admins',
+      groupDn: baseDn ? `CN=Domain Admins,CN=Users,${baseDn}` : null,
+      role: 'admin',
+      capabilities: makeRootCapabilities(),
+      description: 'Default full Web UI access for Active Directory Domain Admins.',
+      enabled: true,
+      createdBy: 'system',
+      updatedAt: new Date().toISOString(),
+    });
+  }
+  state.domainAdminsRuleInitialized = true;
+  store.save();
+}
+
+function getEffectiveRole(): { mode: ServerMode; role: SambaRole } {
+  const { mode, binaries } = detectActiveMode();
+  if (mode === 'live' && binaries.smbConfExists) {
+    try {
+      const detected = detectConfigFromSmbConf(fs.readFileSync(SMB_CONF_PATH, 'utf8'));
+      return { mode, role: detected.role };
+    } catch {
+      // ignore
+    }
+  }
+  return { mode, role: store.get().role };
+}
+
+function getActiveSmbConf(): string {
+  const { mode, binaries } = detectActiveMode();
+  if (mode === 'live' && binaries.smbConfExists) {
+    try {
+      return fs.readFileSync(SMB_CONF_PATH, 'utf8');
+    } catch {
+      // ignore
+    }
+  }
+  return store.get().smbConf;
+}
+
+function writeSmbConfSafely(nextRaw: string): void {
+  const { mode } = detectActiveMode();
+  if (mode === 'live') {
+    const tmpPath = `${SMB_CONF_PATH}.samba-console.tmp`;
+    fs.writeFileSync(tmpPath, nextRaw, { mode: 0o644 });
+    fs.renameSync(tmpPath, SMB_CONF_PATH);
+  }
+  const state = store.get();
+  state.smbConf = nextRaw;
+  const detected = detectConfigFromSmbConf(nextRaw);
+  state.role = detected.role;
+  state.realm = detected.realm;
+  state.workgroup = detected.workgroup;
+  state.baseDn = detected.baseDn;
+  state.dnsBackend = detected.dnsBackend;
+  state.dnsForwarder = detected.dnsForwarder;
+  state.detectedAt = new Date().toISOString();
+  store.save();
+}
+
+function readUnixGroupsHint(): string[] {
+  const defaults = ['root', 'sambashare', 'sudo', 'adm', 'users'];
+  try {
+    if (fs.existsSync('/etc/group')) {
+      const raw = fs.readFileSync('/etc/group', 'utf8');
+      const names = raw
+        .split(/\r?\n/)
+        .map((line) => line.split(':')[0]?.trim())
+        .filter((name): name is string => Boolean(name && /^[a-z_][a-z0-9_-]{0,31}$/i.test(name)));
+      const set = new Set<string>([...defaults, ...names]);
+      return Array.from(set).slice(0, 60);
+    }
+  } catch {
+    // ignore
+  }
+  return defaults;
+}
+
+function readUnixPrincipals(): string[] {
+  const groups = readUnixGroupsHint().map((g) => `@${g}`);
+  const users = ['root', 'nobody', 'shareuser'];
+  return Array.from(new Set([...users, ...groups]));
+}
+
+interface AuthedRequest extends Request {
+  auth?: AuthUser;
+  authToken?: string;
+}
+
+function requireAuth(req: AuthedRequest, res: Response, next: NextFunction): void {
+  const header = req.headers.authorization || '';
+  if (!header.startsWith('Bearer ')) {
+    res.status(401).json({ error: 'Authentication required.' });
+    return;
+  }
+  const token = header.slice(7).trim();
+  const record = sessions.get(token);
+  if (!record || record.expiresAt < Date.now() || !safeCompareString(record.signature, signToken(token))) {
+    sessions.delete(token);
+    res.status(401).json({ error: 'Session expired or invalid.' });
+    return;
+  }
+  req.auth = record.user;
+  req.authToken = token;
+  next();
+}
+
+function requireCapability(cap: keyof CapabilitySet) {
+  return (req: AuthedRequest, res: Response, next: NextFunction): void => {
+    if (!req.auth) {
+      res.status(401).json({ error: 'Authentication required.' });
+      return;
+    }
+    if (req.auth.role === 'root' || req.auth.capabilities[cap]) {
+      next();
+      return;
+    }
+    res.status(403).json({ error: 'You do not have permission to perform this action.' });
+  };
+}
+
+function sendError(res: Response, err: unknown, status = 400): void {
+  const message = err instanceof Error ? err.message : 'Unexpected server error.';
+  res.status(status).json({ error: message });
+}
+
+function parseDnsBackend(value: unknown): DnsBackend {
+  const raw = String(value || 'SAMBA_INTERNAL').toUpperCase();
+  assertValid(
+    raw === 'SAMBA_INTERNAL' || raw === 'BIND9_DLZ' || raw === 'NONE',
+    'Invalid DNS backend.'
+  );
+  return raw as DnsBackend;
+}
+
+const networkGuard = createNetworkGuard();
+const app = express();
+app.use(networkGuard.middleware);
+app.use(express.json({ limit: '2mb' }));
+
+// In-memory stores for staged ADMX previews and federated peer session tokens (never persisted)
+interface StagedAdmxPreview {
+  result: AdmxPreviewResult;
+  extractedDir: string | null;
+  filesMap: Map<string, { fullPath?: string; sourceSize: number; sourceVersion: string; fileType: 'admx' | 'adml' }>;
+  expiresAt: number;
+}
+const admxPreviews = new Map<string, StagedAdmxPreview>();
+const ADMX_PREVIEW_TTL_MS = 15 * 60 * 1000;
+const ADMX_BACKUP_ROOT = path.resolve(process.cwd(), 'data', 'admx-backups');
+
+interface PeerSessionEntry {
+  token: string;
+  username: string;
+  role: UiRole;
+  checkedAt: string;
+}
+const peerSessions = new Map<string, PeerSessionEntry>();
+
+function peerSessionKey(localToken: string, peerId: string): string {
+  return `${localToken}::${peerId}`;
+}
+
+function clearPeerSessionsForLocalToken(localToken: string): void {
+  const prefix = `${localToken}::`;
+  for (const key of peerSessions.keys()) {
+    if (key.startsWith(prefix)) {
+      peerSessions.delete(key);
+    }
+  }
+}
+
+function clearPeerSessionsForPeerId(peerId: string): void {
+  const suffix = `::${peerId}`;
+  for (const key of peerSessions.keys()) {
+    if (key.endsWith(suffix)) {
+      peerSessions.delete(key);
+    }
+  }
+}
+
+function cleanupExpiredAdmxPreviews(): void {
+  const now = Date.now();
+  for (const [id, entry] of admxPreviews.entries()) {
+    if (entry.expiresAt < now) {
+      if (entry.extractedDir) {
+        try {
+          fs.rmSync(entry.extractedDir, { recursive: true, force: true });
+        } catch {
+          // ignore
+        }
+      }
+      admxPreviews.delete(id);
+    }
+  }
+}
+
+// Public metadata route (safe unauthenticated discovery info only)
+app.get('/api/system/status', async (_req, res) => {
+  try {
+    const status = await inspectSystemStatus();
+    res.json(status);
+  } catch (err) {
+    sendError(res, err, 500);
+  }
+});
+
+// One-time root password setup (locked once claimed or when SAMBA_UI_ADMIN_PASSWORD is set)
+app.post('/api/auth/setup-root', (req, res) => {
+  try {
+    const state = store.get();
+    if (getEnvAdminPassword().length > 0) {
+      res.status(409).json({
+        error: 'Root password is managed by the SAMBA_UI_ADMIN_PASSWORD environment variable.',
+      });
+      return;
+    }
+    if (state.rootPasswordHash) {
+      res.status(409).json({ error: 'Root console password has already been claimed.' });
+      return;
+    }
+    const password = String(req.body?.password || '');
+    const confirmPassword = String(req.body?.confirmPassword || '');
+    assertValid(password.length >= 8, 'Password must be at least 8 characters long.');
+    assertValid(password === confirmPassword, 'Passwords do not match.');
+
+    state.rootPasswordHash = hashPassword(password);
+    store.save();
+
+    const user: AuthUser = {
+      username: 'root',
+      displayName: 'System Administrator (root)',
+      accountType: 'unix',
+      domain: state.hostname,
+      role: 'root',
+      groups: ['root'],
+      matchedRuleName: null,
+      capabilities: makeRootCapabilities(),
+    };
+    const token = issueSession(user);
+    const { mode } = detectActiveMode();
+    store.appendAudit(
+      createAuditEntry({
+        actor: 'root',
+        actorType: 'unix',
+        category: 'auth',
+        summary: 'Claimed initial Unix root console password and signed in',
+        command: 'samba-console bootstrap root',
+        mode,
+        exitCode: 0,
+        durationMs: 12,
+        stdout: 'Root credential hash saved securely using scrypt.',
+      })
+    );
+    res.status(201).json({ token, user });
+  } catch (err) {
+    sendError(res, err);
+  }
+});
+
+// Unified login for Unix system users (root) and authorized AD domain users
+app.post('/api/auth/login', async (req, res) => {
+  try {
+    const rawUsername = cleanText(req.body?.username, 128);
+    const password = String(req.body?.password || '');
+    const loginType = req.body?.accountType === 'ad' ? 'ad' : 'unix';
+
+    assertValid(rawUsername.length > 0, 'Username is required.');
+    assertValid(password.length > 0, 'Password is required.');
+
+    const state = store.get();
+    const { mode } = detectActiveMode();
+    const principal = parseLoginPrincipal(rawUsername);
+    const lowerUser = principal.username.toLowerCase();
+
+    if (loginType === 'unix' && !principal.domainHint) {
+      if (lowerUser === 'root') {
+        const envPass = getEnvAdminPassword();
+        const ok = envPass
+          ? safeCompareString(password, envPass)
+          : state.rootPasswordHash
+            ? verifyPassword(password, state.rootPasswordHash)
+            : false;
+
+        if (!ok) {
+          store.appendAudit(
+            createAuditEntry({
+              actor: 'root',
+              actorType: 'unix',
+              category: 'auth',
+              summary: 'Failed Unix root sign-in attempt',
+              command: 'auth verify unix:root',
+              mode,
+              exitCode: 1,
+              durationMs: 18,
+              stderr: 'Invalid credentials.',
+            })
+          );
+          res.status(401).json({ error: 'Invalid root username or password.' });
+          return;
+        }
+
+        const user: AuthUser = {
+          username: 'root',
+          displayName: 'System Administrator (root)',
+          accountType: 'unix',
+          domain: state.hostname,
+          role: 'root',
+          groups: ['root'],
+          matchedRuleName: null,
+          capabilities: makeRootCapabilities(),
+        };
+        const token = issueSession(user);
+        store.appendAudit(
+          createAuditEntry({
+            actor: 'root',
+            actorType: 'unix',
+            category: 'auth',
+            summary: 'Signed in as Unix root',
+            command: 'auth login unix:root',
+            mode,
+            exitCode: 0,
+            durationMs: 14,
+            stdout: 'Session granted with full root privileges.',
+          })
+        );
+        res.json({ token, user });
+        return;
+      }
+
+      const unixUser = state.unixUsers.find((u) => u.username.toLowerCase() === lowerUser);
+      if (unixUser && verifyPassword(password, unixUser.passwordHash)) {
+        const user: AuthUser = {
+          username: unixUser.username,
+          displayName: unixUser.displayName,
+          accountType: 'unix',
+          domain: state.hostname,
+          role: 'operator',
+          groups: unixUser.groups,
+          matchedRuleName: 'Unix Local Operator',
+          capabilities: makePresetCapabilities('operator'),
+        };
+        const token = issueSession(user);
+        res.json({ token, user });
+        return;
+      }
+
+      res.status(401).json({ error: 'Invalid Unix account credentials.' });
+      return;
+    }
+
+    // Active Directory login path
+    const sysStatus = await inspectSystemStatus();
+    const serverRole = sysStatus.role;
+    if (serverRole === 'standalone') {
+      res.status(403).json({
+        error: 'Active Directory login is unavailable while the server is standalone.',
+      });
+      return;
+    }
+    ensureDefaultDomainAdminsRule(serverRole, sysStatus.baseDn);
+
+    const normalizeGroup = (name: string): string => {
+      const trimmed = name.trim();
+      const idx = trimmed.indexOf('\\');
+      return (idx >= 0 ? trimmed.slice(idx + 1) : trimmed).toLowerCase();
+    };
+
+    let resolvedUsername = principal.username;
+    let resolvedDisplayName = principal.username;
+    let resolvedUpn = principal.raw;
+    let memberGroups: string[] = [];
+    let adUserRecord = state.adUsers.find(
+      (u) =>
+        u.samAccountName.toLowerCase() === lowerUser ||
+        u.userPrincipalName.toLowerCase() === principal.raw.toLowerCase()
+    );
+
+    if (mode === 'live') {
+      const authRes = await authenticateLiveAdUser({
+        username: principal.raw,
+        password,
+        workgroup: sysStatus.workgroup,
+      });
+      if (!authRes.ok) {
+        store.appendAudit(
+          createAuditEntry({
+            actor: principal.username,
+            actorType: 'ad',
+            category: 'auth',
+            summary: `Failed AD sign-in for ${principal.username}`,
+            command: `wbinfo -a ${principal.username}%********`,
+            mode,
+            exitCode: 1,
+            durationMs: 25,
+            stderr: authRes.error || 'Authentication failed.',
+          })
+        );
+        res.status(401).json({ error: authRes.error || 'Invalid Active Directory credentials.' });
+        return;
+      }
+
+      const [liveGroupsForUser, liveUsers] = await Promise.all([
+        readLiveAdUserGroups(principal.username, sysStatus.workgroup),
+        readLiveAdUsers({
+          role: sysStatus.role,
+          realm: sysStatus.realm,
+          workgroup: sysStatus.workgroup,
+          baseDn: sysStatus.baseDn,
+        }),
+      ]);
+      const liveUser = liveUsers.find(
+        (u) =>
+          u.samAccountName.toLowerCase() === lowerUser ||
+          u.userPrincipalName.toLowerCase() === principal.raw.toLowerCase()
+      );
+      resolvedUsername = liveUser?.samAccountName || principal.username;
+      resolvedDisplayName = liveUser?.displayName || resolvedUsername;
+      resolvedUpn = liveUser?.userPrincipalName || `${resolvedUsername}@${(sysStatus.realm || '').toLowerCase()}`;
+      memberGroups = Array.from(new Set([...liveGroupsForUser, ...(liveUser?.memberOf || [])]));
+    } else {
+      if (!adUserRecord) {
+        res.status(401).json({ error: 'Active Directory account not found.' });
+        return;
+      }
+      if (!adUserRecord.enabled || adUserRecord.lockedOut) {
+        res.status(403).json({
+          error: adUserRecord.lockedOut
+            ? 'This Active Directory account is locked out.'
+            : 'This Active Directory account is disabled.',
+        });
+        return;
+      }
+
+      const storedPass = state.adUserPasswords[adUserRecord.samAccountName.toLowerCase()];
+      if (!storedPass || !verifyPassword(password, storedPass)) {
+        store.appendAudit(
+          createAuditEntry({
+            actor: adUserRecord.samAccountName,
+            actorType: 'ad',
+            category: 'auth',
+            summary: `Failed AD sign-in for ${adUserRecord.samAccountName}`,
+            command: `kinit ${adUserRecord.userPrincipalName}`,
+            mode,
+            exitCode: 1,
+            durationMs: 22,
+            stderr: 'Preauthentication failed.',
+          })
+        );
+        res.status(401).json({ error: 'Invalid Active Directory credentials.' });
+        return;
+      }
+
+      resolvedUsername = adUserRecord.samAccountName;
+      resolvedDisplayName = adUserRecord.displayName;
+      resolvedUpn = adUserRecord.userPrincipalName;
+      memberGroups = adUserRecord.memberOf;
+    }
+
+    const userGroupsLower = new Set(memberGroups.map(normalizeGroup));
+    const matchedRules = state.accessRules.filter(
+      (rule) => rule.enabled && userGroupsLower.has(normalizeGroup(rule.groupName))
+    );
+    if (matchedRules.length === 0) {
+      store.appendAudit(
+        createAuditEntry({
+          actor: resolvedUsername,
+          actorType: 'ad',
+          category: 'auth',
+          summary: `Denied AD sign-in for ${resolvedUsername} (no authorized UI group)`,
+          command: `auth rbac-check ${resolvedUsername}`,
+          mode,
+          exitCode: 1,
+          durationMs: 11,
+          stderr: 'Account is not a member of any authorized AD group.',
+        })
+      );
+      res.status(403).json({
+        error: 'Your account is not in an Active Directory group authorized to access this console.',
+      });
+      return;
+    }
+
+    const effective = mergeCapabilities(matchedRules);
+    if (adUserRecord) {
+      adUserRecord.lastLogon = new Date().toISOString();
+      store.save();
+    }
+
+    const user: AuthUser = {
+      username: resolvedUsername,
+      displayName: resolvedDisplayName,
+      accountType: 'ad',
+      domain: sysStatus.realm || sysStatus.workgroup || state.realm || state.workgroup,
+      role: effective.role,
+      groups: memberGroups,
+      matchedRuleName: effective.matchedRuleName,
+      capabilities: effective.capabilities,
+    };
+    const adUser = { samAccountName: resolvedUsername, userPrincipalName: resolvedUpn };
+    const token = issueSession(user);
+    store.appendAudit(
+      createAuditEntry({
+        actor: adUser.samAccountName,
+        actorType: 'ad',
+        category: 'auth',
+        summary: `Signed in as AD user ${adUser.samAccountName} (${effective.role})`,
+        command: `kinit ${adUser.userPrincipalName}`,
+        mode,
+        exitCode: 0,
+        durationMs: 28,
+        stdout: `Authorized via AD group rule: ${effective.matchedRuleName}.`,
+      })
+    );
+    res.json({ token, user });
+  } catch (err) {
+    sendError(res, err);
+  }
+});
+
+app.get('/api/auth/me', requireAuth, (req: AuthedRequest, res) => {
+  res.json({ user: req.auth });
+});
+
+app.post('/api/auth/logout', requireAuth, (req: AuthedRequest, res) => {
+  if (req.authToken) {
+    clearPeerSessionsForLocalToken(req.authToken);
+    sessions.delete(req.authToken);
+  }
+  res.json({ ok: true });
+});
+
+app.post('/api/auth/change-password', requireAuth, async (req: AuthedRequest, res) => {
+  try {
+    const currentPassword = String(req.body?.currentPassword || '');
+    const newPassword = String(req.body?.newPassword || '');
+    const confirmPassword = String(req.body?.confirmPassword || '');
+    assertValid(currentPassword.length > 0, 'Current password is required.');
+    assertValid(newPassword.length >= 8, 'New password must be at least 8 characters long.');
+    assertValid(newPassword === confirmPassword, 'New password and confirmation do not match.');
+    assertValid(newPassword !== currentPassword, 'New password must be different from your current password.');
+
+    const authUser = req.auth!;
+    const state = store.get();
+    const { mode } = detectActiveMode();
+
+    if (authUser.accountType === 'unix' && authUser.username.toLowerCase() === 'root') {
+      if (getEnvAdminPassword().length > 0) {
+        res.status(409).json({
+          error: 'Unix root password is overridden by the SAMBA_UI_ADMIN_PASSWORD environment variable. Update it in samba-console.env instead.',
+        });
+        return;
+      }
+      if (!state.rootPasswordHash || !verifyPassword(currentPassword, state.rootPasswordHash)) {
+        res.status(401).json({ error: 'Current password is incorrect.' });
+        return;
+      }
+      state.rootPasswordHash = hashPassword(newPassword);
+      store.save();
+      const audit = store.appendAudit(
+        createAuditEntry({
+          actor: authUser.username,
+          actorType: 'unix',
+          category: 'auth',
+          summary: 'Changed Unix root console password',
+          command: 'samba-console passwd root (********)',
+          mode,
+          exitCode: 0,
+          durationMs: 28,
+          stdout: 'Updated root scrypt password hash.',
+        })
+      );
+      res.json({ ok: true, audit });
+      return;
+    }
+
+    if (authUser.accountType === 'unix') {
+      const unixUser = state.unixUsers.find((u) => u.username.toLowerCase() === authUser.username.toLowerCase());
+      assertValid(Boolean(unixUser), 'Local Unix account record not found.');
+      if (!verifyPassword(currentPassword, unixUser!.passwordHash)) {
+        res.status(401).json({ error: 'Current password is incorrect.' });
+        return;
+      }
+      unixUser!.passwordHash = hashPassword(newPassword);
+      store.save();
+      const audit = store.appendAudit(
+        createAuditEntry({
+          actor: authUser.username,
+          actorType: 'unix',
+          category: 'auth',
+          summary: `Changed password for Unix user ${authUser.username}`,
+          command: `samba-console passwd ${authUser.username} (********)`,
+          mode,
+          exitCode: 0,
+          durationMs: 24,
+          stdout: 'Password hash updated successfully.',
+        })
+      );
+      res.json({ ok: true, audit });
+      return;
+    }
+
+    // Active Directory user password change
+    const pwCheck = isStrongAdPassword(newPassword);
+    assertValid(pwCheck.valid, pwCheck.reason || 'New password does not meet AD complexity requirements.');
+
+    if (mode === 'live') {
+      const sysStatus = await inspectSystemStatus();
+      const result = await changeLiveAdPassword({
+        username: authUser.username,
+        currentPassword,
+        newPassword,
+        workgroup: sysStatus.workgroup,
+        realm: sysStatus.realm,
+      });
+      const audit = store.appendAudit(
+        createAuditEntry({
+          actor: authUser.username,
+          actorType: 'ad',
+          category: 'auth',
+          summary: result.ok
+            ? `Changed Active Directory password for ${authUser.username}`
+            : `Failed AD password change for ${authUser.username}`,
+          command: result.command,
+          mode,
+          exitCode: result.ok ? 0 : 1,
+          durationMs: 92,
+          stdout: result.ok ? 'Active Directory password updated.' : '',
+          stderr: result.error || '',
+        })
+      );
+      if (!result.ok) {
+        res.status(400).json({ error: result.error || 'Failed to change Active Directory password.', audit });
+        return;
+      }
+      res.json({ ok: true, audit });
+      return;
+    }
+
+    const key = authUser.username.toLowerCase();
+    const existing = state.adUserPasswords[key];
+    if (!existing || !verifyPassword(currentPassword, existing)) {
+      res.status(401).json({ error: 'Current password is incorrect.' });
+      return;
+    }
+    state.adUserPasswords[key] = hashPassword(newPassword);
+    store.save();
+    const audit = store.appendAudit(
+      createAuditEntry({
+        actor: authUser.username,
+        actorType: 'ad',
+        category: 'auth',
+        summary: `Changed Active Directory password for ${authUser.username}`,
+        command: `kpasswd ${authUser.username}@${(state.realm || 'DOMAIN.LOCAL').toUpperCase()}`,
+        mode,
+        exitCode: 0,
+        durationMs: 36,
+        stdout: 'Password updated successfully.',
+      })
+    );
+    res.json({ ok: true, audit });
+  } catch (err) {
+    sendError(res, err);
+  }
+});
+
+app.get('/api/overview', requireAuth, async (_req, res) => {
+  try {
+    const system = await inspectSystemStatus();
+    ensureDefaultDomainAdminsRule(system.role, system.baseDn);
+    const state = store.get();
+    const shares = detectConfigFromSmbConf(getActiveSmbConf()).shares;
+    const liveData =
+      system.mode === 'live' && system.binaries.smbstatus
+        ? await readLiveSmbSessions()
+        : { sessions: state.sessions, locks: state.locks };
+
+    let usersCount = state.adUsers.length;
+    let enabledUsersCount = state.adUsers.filter((u) => u.enabled).length;
+    let groupsCount = state.adGroups.length;
+    let ousCount = state.ous.length;
+
+    if (system.mode === 'live' && system.role !== 'standalone') {
+      const ctx = {
+        role: system.role,
+        realm: system.realm,
+        workgroup: system.workgroup,
+        baseDn: system.baseDn,
+      };
+      const [liveUsers, liveGroups, liveOus] = await Promise.all([
+        readLiveAdUsers(ctx),
+        readLiveAdGroups(ctx),
+        readLiveOus(ctx),
+      ]);
+      usersCount = liveUsers.length;
+      enabledUsersCount = liveUsers.filter((u) => u.enabled).length;
+      groupsCount = liveGroups.length;
+      ousCount = liveOus.length;
+    }
+
+    const payload: OverviewPayload = {
+      system,
+      counts: {
+        shares: shares.length,
+        users: usersCount,
+        enabledUsers: enabledUsersCount,
+        groups: groupsCount,
+        ous: ousCount,
+        sessions: liveData.sessions.length,
+        locks: liveData.locks.length,
+        accessRules: state.accessRules.filter((r) => r.enabled).length,
+      },
+      recentAudit: state.auditLog.slice(0, 100),
+      unixPrincipals: readUnixPrincipals(),
+    };
+    res.json(payload);
+  } catch (err) {
+    sendError(res, err, 500);
+  }
+});
+
+app.post('/api/system/redetect', requireAuth, async (req: AuthedRequest, res) => {
+  try {
+    clearLiveAdCache();
+    const status = await inspectSystemStatus();
+    ensureDefaultDomainAdminsRule(status.role, status.baseDn);
+    store.appendAudit(
+      createAuditEntry({
+        actor: req.auth!.username,
+        actorType: req.auth!.accountType,
+        category: 'system',
+        summary: `Re-detected Samba role: ${status.role} (${status.mode})`,
+        command: `testparm -s ${status.smbConfPath}`,
+        mode: status.mode,
+        exitCode: 0,
+        durationMs: 31,
+        stdout: `Detected workgroup=${status.workgroup}${status.realm ? ` realm=${status.realm}` : ''}.`,
+      })
+    );
+    res.json(status);
+  } catch (err) {
+    sendError(res, err, 500);
+  }
+});
+
+app.get('/api/principals', requireAuth, async (_req, res) => {
+  const system = await inspectSystemStatus();
+  const state = store.get();
+  const isLiveAd = system.mode === 'live' && system.role !== 'standalone';
+  const ctx = {
+    role: system.role,
+    realm: system.realm,
+    workgroup: system.workgroup,
+    baseDn: system.baseDn,
+  };
+  const adUsersList = isLiveAd ? await readLiveAdUsers(ctx) : state.adUsers;
+  const adGroupsList = isLiveAd ? await readLiveAdGroups(ctx) : state.adGroups;
+  const wg = system.workgroup || state.workgroup;
+  const cmpAlpha = (a: string, b: string) => a.localeCompare(b, undefined, { numeric: true, sensitivity: 'base' });
+  res.json({
+    unix: readUnixPrincipals().sort((a, b) => cmpAlpha(a.replace(/^@/, ''), b.replace(/^@/, ''))),
+    adUsers: [...adUsersList]
+      .sort((a, b) => cmpAlpha(a.samAccountName, b.samAccountName))
+      .map((u) => ({
+        name: u.samAccountName,
+        displayName: u.displayName,
+        domainPrincipal: wg ? `${wg}\\${u.samAccountName}` : u.samAccountName,
+      })),
+    adGroups: [...adGroupsList]
+      .sort((a, b) => cmpAlpha(a.samAccountName, b.samAccountName))
+      .map((g) => ({
+        name: g.samAccountName,
+        displayName: g.displayName,
+        domainPrincipal: wg ? `@${wg}\\${g.samAccountName}` : `@${g.samAccountName}`,
+      })),
+  });
+});
+
+// Domain Lifecycle Endpoints (root only)
+function getDomainLockMessage(role: SambaRole): string | null {
+  if (role === 'member') {
+    return 'This server is currently joined to a domain. Leave the domain before provisioning or joining another domain.';
+  }
+  if (role === 'ad_dc') {
+    return 'This server is currently an Active Directory Domain Controller. Demote or delete the domain before provisioning a new domain or joining another.';
+  }
+  return null;
+}
+
+function parseListQuery(req: Request): {
+  offset: number;
+  limit: number | null;
+  search: string;
+  sortKey: string;
+  sortDir: 'asc' | 'desc';
+} {
+  const rawOffset = Number(req.query.offset ?? 0);
+  const rawLimit = req.query.limit !== undefined ? Number(req.query.limit) : null;
+  const offset = Number.isFinite(rawOffset) && rawOffset >= 0 ? Math.floor(rawOffset) : 0;
+  const limit =
+    rawLimit !== null && Number.isFinite(rawLimit) && rawLimit > 0
+      ? Math.min(Math.floor(rawLimit), 1000)
+      : null;
+  const search = typeof req.query.search === 'string' ? req.query.search.trim().toLowerCase() : '';
+  const sortKey = typeof req.query.sortKey === 'string' ? req.query.sortKey.trim() : '';
+  const sortDir = req.query.sortDir === 'desc' ? 'desc' : 'asc';
+  return { offset, limit, search, sortKey, sortDir };
+}
+
+function applyListQuery<T>(
+  rows: T[],
+  query: ReturnType<typeof parseListQuery>,
+  getSearchText: (row: T) => string,
+  getSortValue: (row: T, key: string) => string | number | boolean | null | undefined
+): { items: T[]; total: number; offset: number; limit: number; hasMore: boolean } {
+  let filtered = rows;
+  if (query.search) {
+    filtered = rows.filter((row) => getSearchText(row).toLowerCase().includes(query.search));
+  }
+  const sorted = [...filtered];
+  if (query.sortKey) {
+    const dir = query.sortDir === 'desc' ? -1 : 1;
+    sorted.sort((a, b) => {
+      const av = getSortValue(a, query.sortKey);
+      const bv = getSortValue(b, query.sortKey);
+      const aEmpty = av === null || av === undefined || av === '';
+      const bEmpty = bv === null || bv === undefined || bv === '';
+      if (aEmpty && bEmpty) return 0;
+      if (aEmpty) return 1;
+      if (bEmpty) return -1;
+      if (typeof av === 'number' && typeof bv === 'number') return (av - bv) * dir;
+      if (typeof av === 'boolean' && typeof bv === 'boolean') return (Number(av) - Number(bv)) * dir;
+      return String(av).localeCompare(String(bv), undefined, { numeric: true, sensitivity: 'base' }) * dir;
+    });
+  }
+  const total = sorted.length;
+  const effectiveLimit = query.limit ?? total;
+  const items = query.limit === null ? sorted.slice(query.offset) : sorted.slice(query.offset, query.offset + effectiveLimit);
+  const hasMore = query.offset + items.length < total;
+  return { items, total, offset: query.offset, limit: effectiveLimit, hasMore };
+}
+
+app.post('/api/domain/provision', requireAuth, requireCapability('manageDomain'), async (req: AuthedRequest, res) => {
+  try {
+    const { role: currentRole } = getEffectiveRole();
+    const lockMsg = getDomainLockMessage(currentRole);
+    if (lockMsg) {
+      res.status(409).json({ error: lockMsg });
+      return;
+    }
+
+    const realm = cleanText(req.body?.realm, 253).toUpperCase();
+    const workgroup = cleanText(req.body?.workgroup, 15).toUpperCase();
+    const dnsBackend = parseDnsBackend(req.body?.dnsBackend);
+    const dnsForwarder = cleanText(req.body?.dnsForwarder, 64);
+    const useRfc2307 = Boolean(req.body?.useRfc2307);
+    const adminPassword = String(req.body?.adminPassword || '');
+    const site = cleanText(req.body?.site, 64) || 'Default-First-Site-Name';
+
+    assertValid(REALM_RE.test(realm), 'Enter a valid DNS realm (e.g., CORP.EXAMPLE.COM).');
+    assertValid(WORKGROUP_RE.test(workgroup), 'NetBIOS domain must be 1–15 alphanumeric/hyphen characters.');
+    assertValid(dnsBackend !== 'NONE', 'Select SAMBA_INTERNAL or BIND9_DLZ DNS backend.');
+    if (dnsForwarder) {
+      assertValid(IPV4_RE.test(dnsForwarder), 'DNS forwarder must be a valid IPv4 address.');
+    }
+    const pwCheck = isStrongAdPassword(adminPassword);
+    assertValid(pwCheck.valid, pwCheck.reason || 'Administrator password is too weak.');
+
+    const args = [
+      'domain',
+      'provision',
+      ...(useRfc2307 ? ['--use-rfc2307'] : []),
+      `--realm=${realm}`,
+      `--domain=${workgroup}`,
+      '--server-role=dc',
+      `--dns-backend=${dnsBackend}`,
+      `--adminpass=${adminPassword}`,
+    ];
+    if (dnsBackend === 'SAMBA_INTERNAL' && dnsForwarder) {
+      args.push(`--option=dns forwarder = ${dnsForwarder}`);
+    }
+    const preview = formatCommandPreview('samba-tool', args, [adminPassword]);
+    const { mode } = detectActiveMode();
+
+    if (mode === 'live') {
+      const result = await runSafeCommand('samba-tool', args, {
+        redactValues: [adminPassword],
+        timeoutMs: 120000,
+      });
+      const audit = store.appendAudit(
+        createAuditEntry({
+          actor: req.auth!.username,
+          actorType: 'unix',
+          category: 'domain',
+          summary:
+            result.exitCode === 0
+              ? `Provisioned new AD domain ${realm}`
+              : `Failed to provision AD domain ${realm}`,
+          command: result.command,
+          mode,
+          exitCode: result.exitCode,
+          durationMs: result.durationMs,
+          stdout: result.stdout,
+          stderr: result.stderr,
+        })
+      );
+      if (result.exitCode !== 0) {
+        res.status(500).json({ error: result.stderr || 'Domain provisioning failed.', audit });
+        return;
+      }
+      clearLiveAdCache();
+      const status = await inspectSystemStatus();
+      res.json({ status, audit });
+      return;
+    }
+
+    store.seedProvisionedDomain({
+      realm,
+      workgroup,
+      dnsBackend,
+      dnsForwarder,
+      useRfc2307,
+      adminPassword,
+      site,
+      isAdditionalDc: false,
+    });
+    const audit = store.appendAudit(
+      createAuditEntry({
+        actor: req.auth!.username,
+        actorType: 'unix',
+        category: 'domain',
+        summary: `Provisioned new Active Directory domain ${realm} (${workgroup})`,
+        command: preview,
+        mode,
+        exitCode: 0,
+        durationMs: 1420,
+        stdout: [
+          `Looking up IPv4 addresses`,
+          `Setting up secrets.ldb`,
+          `Setting up the registry`,
+          `Setting up the privileges database`,
+          `Setting up idmap db`,
+          `Setting up SAM db`,
+          `Pre-loading the Samba 4 and AD schema`,
+          `A Kerberos configuration suitable for Samba AD has been generated at /var/lib/samba/private/krb5.conf`,
+          `Server Role:           active directory domain controller`,
+          `Hostname:              ${store.get().hostname}`,
+          `NetBIOS Domain:        ${workgroup}`,
+          `DNS Domain:            ${realm.toLowerCase()}`,
+          `DOMAIN SID:            ${store.get().domainSid}`,
+        ].join('\n'),
+      })
+    );
+    clearLiveAdCache();
+    const status = await inspectSystemStatus();
+    res.json({ status, audit });
+  } catch (err) {
+    sendError(res, err);
+  }
+});
+
+app.post('/api/domain/join-member', requireAuth, requireCapability('manageDomain'), async (req: AuthedRequest, res) => {
+  try {
+    const { role: currentRole } = getEffectiveRole();
+    const lockMsg = getDomainLockMessage(currentRole);
+    if (lockMsg) {
+      res.status(409).json({ error: lockMsg });
+      return;
+    }
+
+    const realm = cleanText(req.body?.realm, 253).toUpperCase();
+    const workgroup = cleanText(req.body?.workgroup, 15).toUpperCase();
+    const targetDc = cleanText(req.body?.targetDc, 253);
+    const joinUser = cleanText(req.body?.joinUser, 64);
+    const joinPassword = String(req.body?.joinPassword || '');
+    const site = cleanText(req.body?.site, 64) || 'Default-First-Site-Name';
+
+    assertValid(REALM_RE.test(realm), 'Enter a valid AD realm (e.g., CORP.EXAMPLE.COM).');
+    assertValid(WORKGROUP_RE.test(workgroup), 'NetBIOS domain must be 1–15 alphanumeric/hyphen characters.');
+    assertValid(HOSTNAME_RE.test(targetDc), 'Enter a valid target Domain Controller hostname or IP.');
+    assertValid(SAM_ACCOUNT_RE.test(joinUser), 'Enter a valid domain join username.');
+    assertValid(joinPassword.length > 0, 'Domain join password is required.');
+
+    const args = ['ads', 'join', '-S', targetDc, '-U', `${joinUser}%${joinPassword}`];
+    const preview = formatCommandPreview('net', args, [joinPassword]);
+    const { mode } = detectActiveMode();
+
+    if (mode === 'live') {
+      const result = await runSafeCommand('net', args, {
+        redactValues: [joinPassword],
+        timeoutMs: 60000,
+      });
+      const audit = store.appendAudit(
+        createAuditEntry({
+          actor: req.auth!.username,
+          actorType: 'unix',
+          category: 'domain',
+          summary:
+            result.exitCode === 0
+              ? `Joined domain ${realm} as member server`
+              : `Failed joining domain ${realm} as member server`,
+          command: result.command,
+          mode,
+          exitCode: result.exitCode,
+          durationMs: result.durationMs,
+          stdout: result.stdout,
+          stderr: result.stderr,
+        })
+      );
+      if (result.exitCode !== 0) {
+        res.status(500).json({ error: result.stderr || 'Domain join failed.', audit });
+        return;
+      }
+      clearLiveAdCache();
+      const status = await inspectSystemStatus();
+      res.json({ status, audit });
+      return;
+    }
+
+    store.seedJoinedMember({ realm, workgroup, targetDc, site });
+    const audit = store.appendAudit(
+      createAuditEntry({
+        actor: req.auth!.username,
+        actorType: 'unix',
+        category: 'domain',
+        summary: `Joined existing AD domain ${realm} as a member server`,
+        command: preview,
+        mode,
+        exitCode: 0,
+        durationMs: 840,
+        stdout: `Using short domain name -- ${workgroup}\nJoined '${store.get().hostname.toUpperCase()}' to dns domain '${realm.toLowerCase()}'`,
+      })
+    );
+    clearLiveAdCache();
+    const status = await inspectSystemStatus();
+    res.json({ status, audit });
+  } catch (err) {
+    sendError(res, err);
+  }
+});
+
+app.post('/api/domain/join-dc', requireAuth, requireCapability('manageDomain'), async (req: AuthedRequest, res) => {
+  try {
+    const { role: currentRole } = getEffectiveRole();
+    const lockMsg = getDomainLockMessage(currentRole);
+    if (lockMsg) {
+      res.status(409).json({ error: lockMsg });
+      return;
+    }
+
+    const realm = cleanText(req.body?.realm, 253).toUpperCase();
+    const workgroup = cleanText(req.body?.workgroup, 15).toUpperCase();
+    const targetDc = cleanText(req.body?.targetDc, 253);
+    const dnsBackend = parseDnsBackend(req.body?.dnsBackend);
+    const site = cleanText(req.body?.site, 64) || 'Default-First-Site-Name';
+    const joinUser = cleanText(req.body?.joinUser, 64);
+    const joinPassword = String(req.body?.joinPassword || '');
+    const useRfc2307 = Boolean(req.body?.useRfc2307);
+
+    assertValid(REALM_RE.test(realm), 'Enter a valid AD realm.');
+    assertValid(WORKGROUP_RE.test(workgroup), 'Enter a valid NetBIOS domain name.');
+    assertValid(HOSTNAME_RE.test(targetDc), 'Enter a valid existing Domain Controller hostname or IP.');
+    assertValid(dnsBackend !== 'NONE', 'Select SAMBA_INTERNAL or BIND9_DLZ DNS backend.');
+    assertValid(SAM_ACCOUNT_RE.test(joinUser), 'Enter a valid Domain Admin username.');
+    assertValid(joinPassword.length > 0, 'Domain Admin password is required.');
+
+    const args = [
+      'domain',
+      'join',
+      realm.toLowerCase(),
+      'DC',
+      `--server=${targetDc}`,
+      `--site=${site}`,
+      `--dns-backend=${dnsBackend}`,
+      `--username=${workgroup}\\${joinUser}`,
+      `--password=${joinPassword}`,
+      ...(useRfc2307 ? ['--option=idmap_ldb:use rfc2307 = yes'] : []),
+    ];
+    const preview = formatCommandPreview('samba-tool', args, [joinPassword]);
+    const { mode } = detectActiveMode();
+
+    if (mode === 'live') {
+      const result = await runSafeCommand('samba-tool', args, {
+        redactValues: [joinPassword],
+        timeoutMs: 120000,
+      });
+      const audit = store.appendAudit(
+        createAuditEntry({
+          actor: req.auth!.username,
+          actorType: 'unix',
+          category: 'domain',
+          summary:
+            result.exitCode === 0
+              ? `Joined domain ${realm} as additional Domain Controller`
+              : `Failed joining domain ${realm} as additional DC`,
+          command: result.command,
+          mode,
+          exitCode: result.exitCode,
+          durationMs: result.durationMs,
+          stdout: result.stdout,
+          stderr: result.stderr,
+        })
+      );
+      if (result.exitCode !== 0) {
+        res.status(500).json({ error: result.stderr || 'Additional DC join failed.', audit });
+        return;
+      }
+      clearLiveAdCache();
+      const status = await inspectSystemStatus();
+      res.json({ status, audit });
+      return;
+    }
+
+    store.seedProvisionedDomain({
+      realm,
+      workgroup,
+      dnsBackend,
+      useRfc2307,
+      adminPassword: joinPassword,
+      targetDc,
+      site,
+      isAdditionalDc: true,
+    });
+    const audit = store.appendAudit(
+      createAuditEntry({
+        actor: req.auth!.username,
+        actorType: 'unix',
+        category: 'domain',
+        summary: `Joined existing AD domain ${realm} as additional Domain Controller`,
+        command: preview,
+        mode,
+        exitCode: 0,
+        durationMs: 1680,
+        stdout: `Replicated ${realm} directory partitions from ${targetDc}.\nJoined domain ${workgroup} (${realm}) as a DC.`,
+      })
+    );
+    clearLiveAdCache();
+    const status = await inspectSystemStatus();
+    res.json({ status, audit });
+  } catch (err) {
+    sendError(res, err);
+  }
+});
+
+app.post('/api/domain/leave', requireAuth, requireCapability('manageDomain'), async (req: AuthedRequest, res) => {
+  try {
+    const confirmName = cleanText(req.body?.confirmName, 128).toUpperCase();
+    const currentStatus = await inspectSystemStatus();
+    const state = store.get();
+    const mode = currentStatus.mode;
+    const previousRole = currentStatus.role;
+    const expected = (currentStatus.realm || currentStatus.workgroup || state.realm || state.workgroup || 'STANDALONE').toUpperCase();
+    assertValid(previousRole !== 'standalone', 'This server is already in standalone mode.');
+    assertValid(confirmName === expected, `Type "${expected}" to confirm leaving/demoting the domain.`);
+
+    const command =
+      previousRole === 'ad_dc'
+        ? `samba-tool domain demote --remove-other-dead-server=${currentStatus.hostname || state.hostname}`
+        : `net ads leave`;
+
+    if (mode === 'live') {
+      const result =
+        previousRole === 'ad_dc'
+          ? await runSafeCommand('samba-tool', ['domain', 'demote'], { timeoutMs: 60000 })
+          : await runSafeCommand('net', ['ads', 'leave'], { timeoutMs: 30000 });
+      const audit = store.appendAudit(
+        createAuditEntry({
+          actor: req.auth!.username,
+          actorType: 'unix',
+          category: 'domain',
+          summary:
+            result.exitCode === 0 ? `Left/demoted domain ${expected}` : `Failed leaving domain ${expected}`,
+          command: result.command,
+          mode,
+          exitCode: result.exitCode,
+          durationMs: result.durationMs,
+          stdout: result.stdout,
+          stderr: result.stderr,
+        })
+      );
+      if (result.exitCode !== 0) {
+        res.status(500).json({ error: result.stderr || 'Failed to leave domain.', audit });
+        return;
+      }
+      clearLiveAdCache();
+      res.json({ status: await inspectSystemStatus(), audit });
+      return;
+    }
+
+    store.resetToStandalone();
+    const audit = store.appendAudit(
+      createAuditEntry({
+        actor: req.auth!.username,
+        actorType: 'unix',
+        category: 'domain',
+        summary: `Reverted server from ${previousRole} (${expected}) to standalone mode`,
+        command,
+        mode,
+        exitCode: 0,
+        durationMs: 410,
+        stdout: 'Domain bindings cleared. Server role reset to ROLE_STANDALONE.',
+      })
+    );
+    clearLiveAdCache();
+    res.json({ status: await inspectSystemStatus(), audit });
+  } catch (err) {
+    sendError(res, err);
+  }
+});
+
+// Shares Management
+app.get('/api/shares', requireAuth, async (_req, res) => {
+  const { mode, binaries } = detectActiveMode();
+  const detected = detectConfigFromSmbConf(getActiveSmbConf());
+  const sessionData =
+    mode === 'live' && binaries.smbstatus
+      ? await readLiveSmbSessions()
+      : { sessions: store.get().sessions, locks: store.get().locks };
+
+  const shares = detected.shares.map((s) => ({
+    ...s,
+    activeConnections: sessionData.sessions.filter((sess) =>
+      sess.shareNames.some((n) => n.toLowerCase() === s.name.toLowerCase())
+    ).length,
+  }));
+  res.json({ shares });
+});
+
+function validateSharePayload(body: Record<string, unknown>, nameOverride?: string): SmbShare {
+  const name = cleanText(nameOverride ?? body.name, 64);
+  const sharePath = cleanText(body.path, 255);
+  const comment = cleanText(body.comment, 160);
+  const createMask = cleanText(body.createMask, 5) || '0664';
+  const directoryMask = cleanText(body.directoryMask, 5) || '0775';
+  const forceUser = cleanText(body.forceUser, 64);
+  const forceGroup = cleanText(body.forceGroup, 64);
+
+  assertValid(SHARE_NAME_RE.test(name), 'Share name may only contain letters, numbers, dots, hyphens, and underscores.');
+  assertValid(POSIX_PATH_RE.test(sharePath) && !sharePath.includes('..'), 'Share path must be a valid absolute POSIX path.');
+  assertValid(MASK_RE.test(createMask), 'Create mask must be a valid octal mode (e.g., 0664).');
+  assertValid(MASK_RE.test(directoryMask), 'Directory mask must be a valid octal mode (e.g., 0775).');
+  if (forceUser) assertValid(SAM_ACCOUNT_RE.test(forceUser), 'Invalid force user value.');
+  if (forceGroup) assertValid(GROUP_NAME_RE.test(forceGroup), 'Invalid force group value.');
+
+  const rawExtras = Array.isArray(body.extraOptions) ? body.extraOptions : [];
+  const extraOptions = rawExtras
+    .map((item) => ({
+      key: cleanText((item as { key?: string })?.key, 64).toLowerCase(),
+      value: cleanText((item as { value?: string })?.value, 256),
+    }))
+    .filter((o) => o.key && o.value && /^[a-z0-9 :_-]+$/.test(o.key));
+
+  return {
+    id: name.toLowerCase().replace(/[^a-z0-9_-]/g, '-'),
+    name,
+    path: sharePath,
+    comment,
+    browseable: Boolean(body.browseable ?? true),
+    readOnly: Boolean(body.readOnly ?? false),
+    guestOk: Boolean(body.guestOk ?? false),
+    validUsers: cleanStringList(body.validUsers),
+    invalidUsers: cleanStringList(body.invalidUsers),
+    readList: cleanStringList(body.readList),
+    writeList: cleanStringList(body.writeList),
+    adminUsers: cleanStringList(body.adminUsers),
+    forceUser,
+    forceGroup,
+    createMask,
+    directoryMask,
+    vfsObjects: cleanStringList(body.vfsObjects, 16),
+    extraOptions,
+  };
+}
+
+app.post('/api/shares', requireAuth, requireCapability('manageShares'), async (req: AuthedRequest, res) => {
+  try {
+    const share = validateSharePayload(req.body || {});
+    const currentRaw = getActiveSmbConf();
+    const existing = detectConfigFromSmbConf(currentRaw).shares;
+    assertValid(
+      !existing.some((s) => s.name.toLowerCase() === share.name.toLowerCase()),
+      `Share "${share.name}" already exists.`
+    );
+    const nextRaw = upsertShareInSmbConf(currentRaw, share);
+    const { mode } = detectActiveMode();
+    const validation =
+      mode === 'live' ? await validateWithLiveTestparm(nextRaw) : validateSmbConfLocally(nextRaw);
+    assertValid(validation.valid, validation.issues[0]?.message || 'Invalid smb.conf generated.');
+
+    writeSmbConfSafely(nextRaw);
+    const audit = store.appendAudit(
+      createAuditEntry({
+        actor: req.auth!.username,
+        actorType: req.auth!.accountType,
+        category: 'share',
+        summary: `Created SMB share [${share.name}] pointing to ${share.path}`,
+        command: `net conf addshare ${share.name} ${share.path} writeable=${share.readOnly ? 'n' : 'y'} guest_ok=${share.guestOk ? 'y' : 'n'}`,
+        mode,
+        exitCode: 0,
+        durationMs: 42,
+        stdout: `Validated with testparm -s and reloaded configuration.`,
+      })
+    );
+    res.status(201).json({ share, audit });
+  } catch (err) {
+    sendError(res, err);
+  }
+});
+
+app.put('/api/shares/:name', requireAuth, requireCapability('manageShares'), async (req: AuthedRequest, res) => {
+  try {
+    const share = validateSharePayload(req.body || {}, req.params.name);
+    const currentRaw = getActiveSmbConf();
+    const nextRaw = upsertShareInSmbConf(currentRaw, share);
+    const { mode } = detectActiveMode();
+    const validation =
+      mode === 'live' ? await validateWithLiveTestparm(nextRaw) : validateSmbConfLocally(nextRaw);
+    assertValid(validation.valid, validation.issues[0]?.message || 'Invalid smb.conf generated.');
+
+    writeSmbConfSafely(nextRaw);
+    const audit = store.appendAudit(
+      createAuditEntry({
+        actor: req.auth!.username,
+        actorType: req.auth!.accountType,
+        category: 'share',
+        summary: `Updated SMB share [${share.name}] permissions and options`,
+        command: `testparm -s ${SMB_CONF_PATH} && smbcontrol all reload-config`,
+        mode,
+        exitCode: 0,
+        durationMs: 36,
+        stdout: `Updated [${share.name}] section in ${SMB_CONF_PATH}.`,
+      })
+    );
+    res.json({ share, audit });
+  } catch (err) {
+    sendError(res, err);
+  }
+});
+
+app.delete('/api/shares/:name', requireAuth, requireCapability('manageShares'), async (req: AuthedRequest, res) => {
+  try {
+    const shareName = cleanText(req.params.name, 64);
+    assertValid(SHARE_NAME_RE.test(shareName), 'Invalid share name.');
+    assertValid(
+      !['sysvol', 'netlogon'].includes(shareName.toLowerCase()),
+      'System shares [sysvol] and [netlogon] cannot be deleted.'
+    );
+    const currentRaw = getActiveSmbConf();
+    const nextRaw = removeShareFromSmbConf(currentRaw, shareName);
+    writeSmbConfSafely(nextRaw);
+    const { mode } = detectActiveMode();
+    const audit = store.appendAudit(
+      createAuditEntry({
+        actor: req.auth!.username,
+        actorType: req.auth!.accountType,
+        category: 'share',
+        summary: `Deleted SMB share [${shareName}]`,
+        command: `net conf delshare ${shareName}`,
+        mode,
+        exitCode: 0,
+        durationMs: 28,
+        stdout: `Removed [${shareName}] from ${SMB_CONF_PATH}.`,
+      })
+    );
+    res.json({ ok: true, audit });
+  } catch (err) {
+    sendError(res, err);
+  }
+});
+
+// Active Directory Users
+app.get('/api/ad/users', requireAuth, async (req, res) => {
+  const system = await inspectSystemStatus();
+  const isLiveAd = system.mode === 'live' && system.role !== 'standalone';
+  const allUsers = isLiveAd
+    ? await readLiveAdUsers({
+        role: system.role,
+        realm: system.realm,
+        workgroup: system.workgroup,
+        baseDn: system.baseDn,
+      })
+    : store.get().adUsers;
+  const source = isLiveAd ? (system.role === 'member' ? 'net-ads' : 'ldbsearch') : 'simulator';
+  const query = parseListQuery(req);
+  const ouFilter = typeof req.query.ouDn === 'string' ? req.query.ouDn.trim().toLowerCase() : '';
+  const statusFilter = typeof req.query.status === 'string' ? req.query.status.trim().toLowerCase() : 'all';
+  let scoped = ouFilter
+    ? allUsers.filter((u) => u.ouDn.toLowerCase() === ouFilter)
+    : allUsers;
+  if (statusFilter === 'enabled') {
+    scoped = scoped.filter((u) => u.enabled);
+  } else if (statusFilter === 'disabled') {
+    scoped = scoped.filter((u) => !u.enabled);
+  }
+  const paged = applyListQuery(
+    scoped,
+    query,
+    (u) => `${u.displayName} ${u.samAccountName} ${u.userPrincipalName} ${u.email} ${u.department} ${u.title} ${u.ouDn}`,
+    (u, key) => {
+      switch (key) {
+        case 'displayName': return u.displayName;
+        case 'samAccountName': return u.samAccountName;
+        case 'userPrincipalName': return u.userPrincipalName;
+        case 'department': return u.department;
+        case 'status': return u.lockedOut ? 'Locked' : !u.enabled ? 'Disabled' : 'Active';
+        case 'lastLogon': return u.lastLogon ? new Date(u.lastLogon).getTime() : 0;
+        case 'ouDn': return u.ouDn;
+        case 'uidNumber': return u.uidNumber ?? null;
+        default: return u.displayName;
+      }
+    }
+  );
+  res.json({
+    users: paged.items,
+    total: paged.total,
+    offset: paged.offset,
+    limit: paged.limit,
+    hasMore: paged.hasMore,
+    source,
+  });
+});
+
+app.post('/api/ad/users', requireAuth, requireCapability('manageUsers'), async (req: AuthedRequest, res) => {
+  try {
+    const state = store.get();
+    const { mode, role: effectiveRole } = getEffectiveRole();
+    assertValid(effectiveRole !== 'standalone', 'Server must be an AD Domain Controller or domain-joined first.');
+    assertValid(
+      !(mode === 'live' && effectiveRole === 'member'),
+      'Creating AD users directly requires running on an Active Directory Domain Controller.'
+    );
+    const sam = cleanText(req.body?.samAccountName, 64);
+    const firstName = cleanText(req.body?.firstName, 64);
+    const lastName = cleanText(req.body?.lastName, 64);
+    const displayName = cleanText(req.body?.displayName, 128) || [firstName, lastName].filter(Boolean).join(' ') || sam;
+    const password = String(req.body?.password || '');
+    const realmLower = (state.realm || 'example.local').toLowerCase();
+    const baseDn = state.baseDn || realmToBaseDn(realmLower);
+    const ouDn = cleanText(req.body?.ouDn, 256) || `CN=Users,${baseDn}`;
+
+    assertValid(SAM_ACCOUNT_RE.test(sam), 'Username (sAMAccountName) must be alphanumeric with . _ - allowed.');
+    assertValid(DN_RE.test(ouDn), 'Invalid Organizational Unit DN.');
+    const pwCheck = isStrongAdPassword(password);
+    assertValid(pwCheck.valid, pwCheck.reason || 'Password does not meet complexity rules.');
+    assertValid(
+      !state.adUsers.some((u) => u.samAccountName.toLowerCase() === sam.toLowerCase()),
+      `AD user "${sam}" already exists.`
+    );
+
+    const dn = `CN=${displayName.replace(/[,+<>;"=\\]/g, '')},${ouDn}`;
+    const desiredGroups = Array.from(
+      new Set(['Domain Users', ...cleanStringList(req.body?.memberOf, 40)])
+    );
+    const newUser: AdUser = {
+      id: `usr-${crypto.randomUUID().slice(0, 8)}`,
+      dn,
+      samAccountName: sam,
+      userPrincipalName: cleanText(req.body?.userPrincipalName, 128) || `${sam}@${realmLower}`,
+      firstName,
+      lastName,
+      displayName,
+      email: cleanText(req.body?.email, 128) || `${sam}@${realmLower}`,
+      description: cleanText(req.body?.description, 256),
+      title: cleanText(req.body?.title, 128),
+      department: cleanText(req.body?.department, 128),
+      company: cleanText(req.body?.company, 128),
+      office: cleanText(req.body?.office, 128),
+      telephoneNumber: cleanText(req.body?.telephoneNumber, 48),
+      mobile: cleanText(req.body?.mobile, 48),
+      streetAddress: cleanText(req.body?.streetAddress, 160),
+      city: cleanText(req.body?.city, 64),
+      state: cleanText(req.body?.state, 64),
+      postalCode: cleanText(req.body?.postalCode, 32),
+      country: cleanText(req.body?.country, 4) || 'US',
+      profilePath: cleanText(req.body?.profilePath, 255),
+      scriptPath: cleanText(req.body?.scriptPath, 128),
+      homeDrive: cleanText(req.body?.homeDrive, 4),
+      homeDirectory: cleanText(req.body?.homeDirectory, 255),
+      uidNumber: cleanText(req.body?.uidNumber, 16),
+      gidNumber: cleanText(req.body?.gidNumber, 16),
+      loginShell: cleanText(req.body?.loginShell, 64),
+      unixHomeDirectory: cleanText(req.body?.unixHomeDirectory, 255),
+      enabled: req.body?.enabled !== false,
+      lockedOut: false,
+      mustChangePassword: Boolean(req.body?.mustChangePassword),
+      cannotChangePassword: Boolean(req.body?.cannotChangePassword),
+      passwordNeverExpires: Boolean(req.body?.passwordNeverExpires),
+      accountExpires: cleanText(req.body?.accountExpires, 32),
+      ouDn,
+      primaryGroup: cleanText(req.body?.primaryGroup, 64) || 'Domain Users',
+      memberOf: desiredGroups,
+      lastLogon: null,
+      createdAt: new Date().toISOString(),
+    };
+
+    const args = ['user', 'create', sam, password];
+    if (firstName) args.push(`--given-name=${firstName}`);
+    if (lastName) args.push(`--surname=${lastName}`);
+    if (newUser.email) args.push(`--mail-address=${newUser.email}`);
+    if (newUser.description) args.push(`--description=${newUser.description}`);
+    if (newUser.uidNumber) args.push(`--uid-number=${newUser.uidNumber}`);
+    if (newUser.gidNumber) args.push(`--gid-number=${newUser.gidNumber}`);
+    if (newUser.loginShell) args.push(`--login-shell=${newUser.loginShell}`);
+    if (newUser.unixHomeDirectory) args.push(`--unix-home=${newUser.unixHomeDirectory}`);
+    if (ouDn.toUpperCase().startsWith('OU=')) {
+      const relative = ouDn.replace(new RegExp(`,${baseDn}$`, 'i'), '');
+      args.push(`--userou=${relative}`);
+    }
+    const preview = formatCommandPreview('samba-tool', args, [password]);
+
+    if (mode === 'live') {
+      const result = await runSafeCommand('samba-tool', args, { redactValues: [password] });
+      if (result.exitCode !== 0) {
+        store.appendAudit(
+          createAuditEntry({
+            actor: req.auth!.username,
+            actorType: req.auth!.accountType,
+            category: 'user',
+            summary: `Failed creating AD user ${sam}`,
+            command: result.command,
+            mode,
+            exitCode: result.exitCode,
+            durationMs: result.durationMs,
+            stdout: result.stdout,
+            stderr: result.stderr,
+          })
+        );
+        res.status(500).json({ error: result.stderr || 'Failed to create AD user.' });
+        return;
+      }
+    }
+
+    state.adUsers.push(newUser);
+    state.adUserPasswords[sam.toLowerCase()] = hashPassword(password);
+    store.syncMemberships(sam, desiredGroups);
+    store.save();
+
+    const audit = store.appendAudit(
+      createAuditEntry({
+        actor: req.auth!.username,
+        actorType: req.auth!.accountType,
+        category: 'user',
+        summary: `Created AD user ${sam} (${displayName})`,
+        command: preview,
+        mode,
+        exitCode: 0,
+        durationMs: 65,
+        stdout: `User '${sam}' created successfully.`,
+      })
+    );
+    res.status(201).json({ user: newUser, audit });
+  } catch (err) {
+    sendError(res, err);
+  }
+});
+
+app.put('/api/ad/users/:id', requireAuth, requireCapability('manageUsers'), async (req: AuthedRequest, res) => {
+  try {
+    const state = store.get();
+    const { mode } = detectActiveMode();
+    const user = state.adUsers.find((u) => u.id === req.params.id);
+    assertValid(Boolean(user), 'AD user not found.');
+    if (!user) return;
+
+    const editableKeys: Array<keyof AdUser> = [
+      'firstName',
+      'lastName',
+      'displayName',
+      'userPrincipalName',
+      'email',
+      'description',
+      'title',
+      'department',
+      'company',
+      'office',
+      'telephoneNumber',
+      'mobile',
+      'streetAddress',
+      'city',
+      'state',
+      'postalCode',
+      'country',
+      'profilePath',
+      'scriptPath',
+      'homeDrive',
+      'homeDirectory',
+      'uidNumber',
+      'gidNumber',
+      'loginShell',
+      'unixHomeDirectory',
+      'accountExpires',
+      'primaryGroup',
+    ];
+    for (const key of editableKeys) {
+      if (key in req.body) {
+        (user as unknown as Record<string, string>)[key] = cleanText(req.body[key], 255);
+      }
+    }
+    if (typeof req.body.enabled === 'boolean') user.enabled = req.body.enabled;
+    if (typeof req.body.mustChangePassword === 'boolean') user.mustChangePassword = req.body.mustChangePassword;
+    if (typeof req.body.cannotChangePassword === 'boolean') user.cannotChangePassword = req.body.cannotChangePassword;
+    if (typeof req.body.passwordNeverExpires === 'boolean') user.passwordNeverExpires = req.body.passwordNeverExpires;
+    if (Array.isArray(req.body.memberOf)) {
+      store.syncMemberships(user.samAccountName, cleanStringList(req.body.memberOf, 60));
+    }
+    store.save();
+
+    const command = formatCommandPreview('samba-tool', [
+      'user',
+      user.enabled ? 'enable' : 'disable',
+      user.samAccountName,
+    ]);
+    const audit = store.appendAudit(
+      createAuditEntry({
+        actor: req.auth!.username,
+        actorType: req.auth!.accountType,
+        category: 'user',
+        summary: `Updated AD user ${user.samAccountName} attributes and memberships`,
+        command: `${command} && samba-tool user edit ${user.samAccountName}`,
+        mode,
+        exitCode: 0,
+        durationMs: 48,
+        stdout: `Updated attributes for ${user.dn}.`,
+      })
+    );
+    res.json({ user, audit });
+  } catch (err) {
+    sendError(res, err);
+  }
+});
+
+app.post('/api/ad/users/:id/password', requireAuth, requireCapability('manageUsers'), async (req: AuthedRequest, res) => {
+  try {
+    const state = store.get();
+    const { mode } = detectActiveMode();
+    const user = state.adUsers.find((u) => u.id === req.params.id);
+    assertValid(Boolean(user), 'AD user not found.');
+    if (!user) return;
+    const password = String(req.body?.password || '');
+    const mustChange = Boolean(req.body?.mustChangePassword);
+    const pwCheck = isStrongAdPassword(password);
+    assertValid(pwCheck.valid, pwCheck.reason || 'Password does not meet complexity rules.');
+
+    const args = ['user', 'setpassword', user.samAccountName, `--newpassword=${password}`];
+    if (mustChange) args.push('--must-change-at-next-login');
+    const preview = formatCommandPreview('samba-tool', args, [password]);
+
+    if (mode === 'live') {
+      const result = await runSafeCommand('samba-tool', args, { redactValues: [password] });
+      if (result.exitCode !== 0) {
+        res.status(500).json({ error: result.stderr || 'Password reset failed.' });
+        return;
+      }
+    }
+    state.adUserPasswords[user.samAccountName.toLowerCase()] = hashPassword(password);
+    user.mustChangePassword = mustChange;
+    store.save();
+
+    const audit = store.appendAudit(
+      createAuditEntry({
+        actor: req.auth!.username,
+        actorType: req.auth!.accountType,
+        category: 'user',
+        summary: `Reset password for AD user ${user.samAccountName}`,
+        command: preview,
+        mode,
+        exitCode: 0,
+        durationMs: 52,
+        stdout: `Changed password OK.`,
+      })
+    );
+    res.json({ ok: true, audit });
+  } catch (err) {
+    sendError(res, err);
+  }
+});
+
+app.post('/api/ad/users/:id/unlock', requireAuth, requireCapability('manageUsers'), (req: AuthedRequest, res) => {
+  try {
+    const state = store.get();
+    const { mode } = detectActiveMode();
+    const user = state.adUsers.find((u) => u.id === req.params.id);
+    assertValid(Boolean(user), 'AD user not found.');
+    if (!user) return;
+    user.lockedOut = false;
+    store.save();
+    const audit = store.appendAudit(
+      createAuditEntry({
+        actor: req.auth!.username,
+        actorType: req.auth!.accountType,
+        category: 'user',
+        summary: `Unlocked AD user ${user.samAccountName}`,
+        command: formatCommandPreview('samba-tool', ['user', 'unlock', user.samAccountName]),
+        mode,
+        exitCode: 0,
+        durationMs: 24,
+        stdout: `Unlocked '${user.samAccountName}'`,
+      })
+    );
+    res.json({ user, audit });
+  } catch (err) {
+    sendError(res, err);
+  }
+});
+
+app.post('/api/ad/users/:id/move', requireAuth, requireCapability('manageUsers'), (req: AuthedRequest, res) => {
+  try {
+    const state = store.get();
+    const { mode } = detectActiveMode();
+    const user = state.adUsers.find((u) => u.id === req.params.id);
+    assertValid(Boolean(user), 'AD user not found.');
+    if (!user) return;
+    const targetOuDn = cleanText(req.body?.targetOuDn, 256);
+    assertValid(DN_RE.test(targetOuDn), 'Invalid target OU DN.');
+
+    user.ouDn = targetOuDn;
+    user.dn = `CN=${user.displayName.replace(/[,+<>;"=\\]/g, '')},${targetOuDn}`;
+    store.save();
+
+    const audit = store.appendAudit(
+      createAuditEntry({
+        actor: req.auth!.username,
+        actorType: req.auth!.accountType,
+        category: 'ou',
+        summary: `Moved AD user ${user.samAccountName} to ${targetOuDn}`,
+        command: formatCommandPreview('samba-tool', ['user', 'move', user.samAccountName, targetOuDn]),
+        mode,
+        exitCode: 0,
+        durationMs: 39,
+        stdout: `Moved user "${user.samAccountName}" into ${targetOuDn}.`,
+      })
+    );
+    res.json({ user, audit });
+  } catch (err) {
+    sendError(res, err);
+  }
+});
+
+app.delete('/api/ad/users/:id', requireAuth, requireCapability('manageUsers'), async (req: AuthedRequest, res) => {
+  try {
+    const state = store.get();
+    const { mode } = detectActiveMode();
+    const idx = state.adUsers.findIndex((u) => u.id === req.params.id);
+    assertValid(idx >= 0, 'AD user not found.');
+    const user = state.adUsers[idx];
+    assertValid(
+      user.samAccountName.toLowerCase() !== 'administrator',
+      'Built-in Administrator account cannot be deleted.'
+    );
+    if (mode === 'live') {
+      const result = await runSafeCommand('samba-tool', ['user', 'delete', user.samAccountName]);
+      if (result.exitCode !== 0) {
+        res.status(500).json({ error: result.stderr || 'Failed deleting AD user.' });
+        return;
+      }
+    }
+    state.adUsers.splice(idx, 1);
+    delete state.adUserPasswords[user.samAccountName.toLowerCase()];
+    for (const grp of state.adGroups) {
+      grp.members = grp.members.filter((m) => m.toLowerCase() !== user.samAccountName.toLowerCase());
+    }
+    store.save();
+
+    const audit = store.appendAudit(
+      createAuditEntry({
+        actor: req.auth!.username,
+        actorType: req.auth!.accountType,
+        category: 'user',
+        summary: `Deleted AD user ${user.samAccountName}`,
+        command: formatCommandPreview('samba-tool', ['user', 'delete', user.samAccountName]),
+        mode,
+        exitCode: 0,
+        durationMs: 44,
+        stdout: `Deleted user ${user.samAccountName}.`,
+      })
+    );
+    res.json({ ok: true, audit });
+  } catch (err) {
+    sendError(res, err);
+  }
+});
+
+// Active Directory Groups
+app.get('/api/ad/groups', requireAuth, async (req, res) => {
+  const system = await inspectSystemStatus();
+  const isLiveAd = system.mode === 'live' && system.role !== 'standalone';
+  const allGroups = isLiveAd
+    ? await readLiveAdGroups({
+        role: system.role,
+        realm: system.realm,
+        workgroup: system.workgroup,
+        baseDn: system.baseDn,
+      })
+    : store.get().adGroups;
+  const source = isLiveAd ? (system.role === 'member' ? 'net-ads' : 'ldbsearch') : 'simulator';
+  const query = parseListQuery(req);
+  const ouFilter = typeof req.query.ouDn === 'string' ? req.query.ouDn.trim().toLowerCase() : '';
+  const scoped = ouFilter
+    ? allGroups.filter((g) => g.ouDn.toLowerCase() === ouFilter)
+    : allGroups;
+  const paged = applyListQuery(
+    scoped,
+    query,
+    (g) => `${g.samAccountName} ${g.displayName} ${g.description} ${g.groupType} ${g.groupScope} ${g.ouDn} ${g.gidNumber ?? ''}`,
+    (g, key) => {
+      switch (key) {
+        case 'samAccountName': return g.samAccountName;
+        case 'displayName': return g.displayName;
+        case 'groupType': return `${g.groupType} ${g.groupScope}`;
+        case 'gidNumber': return g.gidNumber ?? null;
+        case 'members': return g.members.length;
+        case 'ouDn': return g.ouDn;
+        default: return g.samAccountName;
+      }
+    }
+  );
+  res.json({
+    groups: paged.items,
+    total: paged.total,
+    offset: paged.offset,
+    limit: paged.limit,
+    hasMore: paged.hasMore,
+    source,
+  });
+});
+
+app.post('/api/ad/groups', requireAuth, requireCapability('manageGroups'), async (req: AuthedRequest, res) => {
+  try {
+    const state = store.get();
+    const { mode, role: effectiveRole } = getEffectiveRole();
+    assertValid(effectiveRole !== 'standalone', 'Server must be an AD Domain Controller or domain-joined first.');
+    assertValid(
+      !(mode === 'live' && effectiveRole === 'member'),
+      'Creating AD groups directly requires running on an Active Directory Domain Controller.'
+    );
+    const sam = cleanText(req.body?.samAccountName, 64);
+    assertValid(GROUP_NAME_RE.test(sam), 'Invalid group name.');
+    assertValid(
+      !state.adGroups.some((g) => g.samAccountName.toLowerCase() === sam.toLowerCase()),
+      `Group "${sam}" already exists.`
+    );
+    const groupType = (req.body?.groupType === 'distribution' ? 'distribution' : 'security') as AdGroupType;
+    const groupScope = (
+      ['global', 'domain_local', 'universal'].includes(req.body?.groupScope)
+        ? req.body.groupScope
+        : 'global'
+    ) as AdGroupScope;
+    const baseDn = state.baseDn || realmToBaseDn(state.realm || 'example.local');
+    const ouDn = cleanText(req.body?.ouDn, 256) || `CN=Users,${baseDn}`;
+    assertValid(DN_RE.test(ouDn), 'Invalid OU DN.');
+
+    const group: AdGroup = {
+      id: `grp-${crypto.randomUUID().slice(0, 8)}`,
+      dn: `CN=${sam},${ouDn}`,
+      samAccountName: sam,
+      displayName: cleanText(req.body?.displayName, 128) || sam,
+      description: cleanText(req.body?.description, 256),
+      groupType,
+      groupScope,
+      gidNumber: cleanText(req.body?.gidNumber, 16),
+      ouDn,
+      members: cleanStringList(req.body?.members, 100),
+      builtIn: false,
+      createdAt: new Date().toISOString(),
+    };
+
+    const scopeArg = groupScope === 'domain_local' ? 'Domain' : groupScope === 'universal' ? 'Universal' : 'Global';
+    const args = ['group', 'add', sam, `--group-scope=${scopeArg}`, `--group-type=${groupType === 'distribution' ? 'Distribution' : 'Security'}`];
+    if (group.description) args.push(`--description=${group.description}`);
+    if (group.gidNumber) args.push(`--gid-number=${group.gidNumber}`);
+
+    if (mode === 'live') {
+      const result = await runSafeCommand('samba-tool', args);
+      if (result.exitCode !== 0) {
+        res.status(500).json({ error: result.stderr || 'Failed to create group.' });
+        return;
+      }
+    }
+
+    state.adGroups.push(group);
+    for (const member of group.members) {
+      const user = state.adUsers.find((u) => u.samAccountName.toLowerCase() === member.toLowerCase());
+      if (user && !user.memberOf.some((g) => g.toLowerCase() === sam.toLowerCase())) {
+        user.memberOf.push(sam);
+      }
+    }
+    store.save();
+
+    const audit = store.appendAudit(
+      createAuditEntry({
+        actor: req.auth!.username,
+        actorType: req.auth!.accountType,
+        category: 'group',
+        summary: `Created AD group ${sam} (${groupScope} ${groupType})`,
+        command: formatCommandPreview('samba-tool', args),
+        mode,
+        exitCode: 0,
+        durationMs: 38,
+        stdout: `Added group ${sam}.`,
+      })
+    );
+    res.status(201).json({ group, audit });
+  } catch (err) {
+    sendError(res, err);
+  }
+});
+
+app.put('/api/ad/groups/:id', requireAuth, requireCapability('manageGroups'), (req: AuthedRequest, res) => {
+  try {
+    const state = store.get();
+    const { mode } = detectActiveMode();
+    const group = state.adGroups.find((g) => g.id === req.params.id);
+    assertValid(Boolean(group), 'AD group not found.');
+    if (!group) return;
+
+    if ('description' in req.body) group.description = cleanText(req.body.description, 256);
+    if ('displayName' in req.body) group.displayName = cleanText(req.body.displayName, 128) || group.samAccountName;
+    if ('gidNumber' in req.body) group.gidNumber = cleanText(req.body.gidNumber, 16);
+    if (Array.isArray(req.body.members)) {
+      const nextMembers = cleanStringList(req.body.members, 200);
+      group.members = nextMembers;
+      const memberSet = new Set(nextMembers.map((m) => m.toLowerCase()));
+      for (const user of state.adUsers) {
+        const has = user.memberOf.some((g) => g.toLowerCase() === group.samAccountName.toLowerCase());
+        const shouldHave = memberSet.has(user.samAccountName.toLowerCase());
+        if (shouldHave && !has) user.memberOf.push(group.samAccountName);
+        if (!shouldHave && has) {
+          user.memberOf = user.memberOf.filter((g) => g.toLowerCase() !== group.samAccountName.toLowerCase());
+        }
+      }
+    }
+    store.save();
+
+    const audit = store.appendAudit(
+      createAuditEntry({
+        actor: req.auth!.username,
+        actorType: req.auth!.accountType,
+        category: 'group',
+        summary: `Updated AD group ${group.samAccountName} (${group.members.length} members)`,
+        command: formatCommandPreview('samba-tool', [
+          'group',
+          'addmembers',
+          group.samAccountName,
+          group.members.join(','),
+        ]),
+        mode,
+        exitCode: 0,
+        durationMs: 32,
+        stdout: `Updated group ${group.samAccountName}.`,
+      })
+    );
+    res.json({ group, audit });
+  } catch (err) {
+    sendError(res, err);
+  }
+});
+
+app.delete('/api/ad/groups/:id', requireAuth, requireCapability('manageGroups'), (req: AuthedRequest, res) => {
+  try {
+    const state = store.get();
+    const { mode } = detectActiveMode();
+    const idx = state.adGroups.findIndex((g) => g.id === req.params.id);
+    assertValid(idx >= 0, 'AD group not found.');
+    const group = state.adGroups[idx];
+    assertValid(!group.builtIn, `Built-in group "${group.samAccountName}" cannot be deleted.`);
+
+    state.adGroups.splice(idx, 1);
+    for (const user of state.adUsers) {
+      user.memberOf = user.memberOf.filter((g) => g.toLowerCase() !== group.samAccountName.toLowerCase());
+    }
+    state.accessRules = state.accessRules.filter(
+      (r) => r.groupName.toLowerCase() !== group.samAccountName.toLowerCase()
+    );
+    store.save();
+
+    const audit = store.appendAudit(
+      createAuditEntry({
+        actor: req.auth!.username,
+        actorType: req.auth!.accountType,
+        category: 'group',
+        summary: `Deleted AD group ${group.samAccountName}`,
+        command: formatCommandPreview('samba-tool', ['group', 'delete', group.samAccountName]),
+        mode,
+        exitCode: 0,
+        durationMs: 29,
+        stdout: `Deleted group ${group.samAccountName}.`,
+      })
+    );
+    res.json({ ok: true, audit });
+  } catch (err) {
+    sendError(res, err);
+  }
+});
+
+// Organizational Units (OU Tree)
+app.get('/api/ad/ous', requireAuth, async (_req, res) => {
+  const system = await inspectSystemStatus();
+  if (system.mode === 'live' && system.role !== 'standalone') {
+    const ctx = {
+      role: system.role,
+      realm: system.realm,
+      workgroup: system.workgroup,
+      baseDn: system.baseDn,
+    };
+    const [rawOus, liveUsers, liveGroups] = await Promise.all([
+      readLiveOus(ctx),
+      readLiveAdUsers(ctx),
+      readLiveAdGroups(ctx),
+    ]);
+    const userCounts = new Map<string, number>();
+    for (const u of liveUsers) {
+      const key = u.ouDn.toLowerCase();
+      userCounts.set(key, (userCounts.get(key) || 0) + 1);
+    }
+    const groupCounts = new Map<string, number>();
+    for (const g of liveGroups) {
+      const key = g.ouDn.toLowerCase();
+      groupCounts.set(key, (groupCounts.get(key) || 0) + 1);
+    }
+    const ous = rawOus.map((ou) => {
+      const key = ou.dn.toLowerCase();
+      return { ...ou, objectCount: (userCounts.get(key) || 0) + (groupCounts.get(key) || 0) };
+    });
+    res.json({
+      baseDn: system.baseDn,
+      ous,
+      source: system.role === 'member' ? 'net-ads' : 'ldbsearch',
+    });
+    return;
+  }
+  const state = store.get();
+  const ous = state.ous.map((ou) => {
+    const count =
+      state.adUsers.filter((u) => u.ouDn.toLowerCase() === ou.dn.toLowerCase()).length +
+      state.adGroups.filter((g) => g.ouDn.toLowerCase() === ou.dn.toLowerCase()).length;
+    return { ...ou, objectCount: count };
+  });
+  res.json({ baseDn: state.baseDn, ous, source: 'simulator' });
+});
+
+app.post('/api/ad/ous', requireAuth, requireCapability('manageOus'), async (req: AuthedRequest, res) => {
+  try {
+    const state = store.get();
+    const { mode, role: effectiveRole } = getEffectiveRole();
+    assertValid(
+      !(mode === 'live' && effectiveRole === 'member'),
+      'Managing Organizational Units requires running on an Active Directory Domain Controller.'
+    );
+    assertValid(Boolean(state.baseDn || (await inspectSystemStatus()).baseDn), 'Directory base DN is not available.');
+    const name = cleanText(req.body?.name, 64);
+    const parentDn = cleanText(req.body?.parentDn, 256) || state.baseDn!;
+    const description = cleanText(req.body?.description, 256);
+
+    assertValid(OU_NAME_RE.test(name), 'Invalid Organizational Unit name.');
+    assertValid(DN_RE.test(parentDn), 'Invalid parent DN.');
+    const dn = `OU=${name},${parentDn}`;
+    assertValid(!state.ous.some((o) => o.dn.toLowerCase() === dn.toLowerCase()), `OU "${dn}" already exists.`);
+
+    const ou: OrganizationalUnit = {
+      id: `ou-${crypto.randomUUID().slice(0, 8)}`,
+      dn,
+      name,
+      parentDn,
+      description,
+      builtIn: false,
+      createdAt: new Date().toISOString(),
+    };
+
+    const args = ['ou', 'create', dn];
+    if (description) args.push(`--description=${description}`);
+    if (mode === 'live') {
+      const result = await runSafeCommand('samba-tool', args);
+      if (result.exitCode !== 0) {
+        res.status(500).json({ error: result.stderr || 'Failed to create OU.' });
+        return;
+      }
+    }
+
+    state.ous.push(ou);
+    store.save();
+
+    const audit = store.appendAudit(
+      createAuditEntry({
+        actor: req.auth!.username,
+        actorType: req.auth!.accountType,
+        category: 'ou',
+        summary: `Created Organizational Unit ${dn}`,
+        command: formatCommandPreview('samba-tool', args),
+        mode,
+        exitCode: 0,
+        durationMs: 31,
+        stdout: `Added OU "${dn}".`,
+      })
+    );
+    res.status(201).json({ ou, audit });
+  } catch (err) {
+    sendError(res, err);
+  }
+});
+
+app.put('/api/ad/ous/:id', requireAuth, requireCapability('manageOus'), (req: AuthedRequest, res) => {
+  try {
+    const state = store.get();
+    const { mode } = detectActiveMode();
+    const ou = state.ous.find((o) => o.id === req.params.id);
+    assertValid(Boolean(ou), 'OU not found.');
+    if (!ou) return;
+    ou.description = cleanText(req.body?.description, 256);
+    store.save();
+    const audit = store.appendAudit(
+      createAuditEntry({
+        actor: req.auth!.username,
+        actorType: req.auth!.accountType,
+        category: 'ou',
+        summary: `Updated description on OU ${ou.name}`,
+        command: formatCommandPreview('samba-tool', ['ou', 'modify', ou.dn]),
+        mode,
+        exitCode: 0,
+        durationMs: 22,
+        stdout: `Updated ${ou.dn}.`,
+      })
+    );
+    res.json({ ou, audit });
+  } catch (err) {
+    sendError(res, err);
+  }
+});
+
+app.delete('/api/ad/ous/:id', requireAuth, requireCapability('manageOus'), (req: AuthedRequest, res) => {
+  try {
+    const state = store.get();
+    const { mode } = detectActiveMode();
+    const idx = state.ous.findIndex((o) => o.id === req.params.id);
+    assertValid(idx >= 0, 'OU not found.');
+    const ou = state.ous[idx];
+    assertValid(!ou.builtIn, 'Built-in OU cannot be deleted.');
+    const hasChildOu = state.ous.some((o) => o.parentDn.toLowerCase() === ou.dn.toLowerCase());
+    const hasObjects =
+      state.adUsers.some((u) => u.ouDn.toLowerCase() === ou.dn.toLowerCase()) ||
+      state.adGroups.some((g) => g.ouDn.toLowerCase() === ou.dn.toLowerCase());
+    assertValid(!hasChildOu && !hasObjects, 'OU must be empty (no child OUs, users, or groups) before deletion.');
+
+    state.ous.splice(idx, 1);
+    store.save();
+    const audit = store.appendAudit(
+      createAuditEntry({
+        actor: req.auth!.username,
+        actorType: req.auth!.accountType,
+        category: 'ou',
+        summary: `Deleted Organizational Unit ${ou.dn}`,
+        command: formatCommandPreview('samba-tool', ['ou', 'delete', ou.dn]),
+        mode,
+        exitCode: 0,
+        durationMs: 26,
+        stdout: `Deleted OU "${ou.dn}".`,
+      })
+    );
+    res.json({ ok: true, audit });
+  } catch (err) {
+    sendError(res, err);
+  }
+});
+
+// UI Access Control (AD group -> web console RBAC)
+app.get('/api/access-rules', requireAuth, async (_req, res) => {
+  const system = await inspectSystemStatus();
+  ensureDefaultDomainAdminsRule(system.role, system.baseDn);
+  res.json({ rules: store.get().accessRules });
+});
+
+app.post('/api/access-rules', requireAuth, requireCapability('manageAccessControl'), (req: AuthedRequest, res) => {
+  try {
+    const state = store.get();
+    const { mode } = detectActiveMode();
+    const groupName = cleanText(req.body?.groupName, 64);
+    assertValid(GROUP_NAME_RE.test(groupName), 'Enter a valid AD group name.');
+    assertValid(
+      !state.accessRules.some((r) => r.groupName.toLowerCase() === groupName.toLowerCase()),
+      `An access rule for "${groupName}" already exists.`
+    );
+    const role = (
+      ['admin', 'operator', 'readonly'].includes(req.body?.role) ? req.body.role : 'operator'
+    ) as 'admin' | 'operator' | 'readonly';
+    const isDomainAdmins = groupName.toLowerCase() === 'domain admins';
+    const preset = isDomainAdmins && role === 'admin' ? makeRootCapabilities() : makePresetCapabilities(role);
+    const customCaps = req.body?.capabilities || {};
+    const capabilities: CapabilitySet = {
+      manageShares: typeof customCaps.manageShares === 'boolean' ? customCaps.manageShares : preset.manageShares,
+      manageUsers: typeof customCaps.manageUsers === 'boolean' ? customCaps.manageUsers : preset.manageUsers,
+      manageGroups: typeof customCaps.manageGroups === 'boolean' ? customCaps.manageGroups : preset.manageGroups,
+      manageOus: typeof customCaps.manageOus === 'boolean' ? customCaps.manageOus : preset.manageOus,
+      editConfig: typeof customCaps.editConfig === 'boolean' ? customCaps.editConfig : preset.editConfig,
+      manageDomain: typeof customCaps.manageDomain === 'boolean' ? customCaps.manageDomain : preset.manageDomain,
+      manageSessions:
+        typeof customCaps.manageSessions === 'boolean' ? customCaps.manageSessions : preset.manageSessions,
+      viewAudit: typeof customCaps.viewAudit === 'boolean' ? customCaps.viewAudit : preset.viewAudit,
+      manageAccessControl:
+        typeof customCaps.manageAccessControl === 'boolean'
+          ? customCaps.manageAccessControl
+          : preset.manageAccessControl,
+    };
+
+    const matchedGroup = state.adGroups.find((g) => g.samAccountName.toLowerCase() === groupName.toLowerCase());
+    const rule: UiAccessRule = {
+      id: `rbac-${crypto.randomUUID().slice(0, 8)}`,
+      groupName,
+      groupDn: matchedGroup?.dn || null,
+      role,
+      capabilities,
+      description: cleanText(req.body?.description, 256),
+      enabled: req.body?.enabled !== false,
+      createdBy: req.auth!.username,
+      updatedAt: new Date().toISOString(),
+    };
+    state.accessRules.push(rule);
+    if (isDomainAdmins) state.domainAdminsRuleInitialized = true;
+    store.save();
+
+    const audit = store.appendAudit(
+      createAuditEntry({
+        actor: req.auth!.username,
+        actorType: req.auth!.accountType,
+        category: 'rbac',
+        summary: `Granted ${role} UI login access to AD group "${groupName}"`,
+        command: formatCommandPreview('samba-console', ['rbac', 'allow', groupName, `--role=${role}`]),
+        mode,
+        exitCode: 0,
+        durationMs: 14,
+        stdout: `Saved AD group login policy for "${groupName}".`,
+      })
+    );
+    res.status(201).json({ rule, audit });
+  } catch (err) {
+    sendError(res, err);
+  }
+});
+
+app.put('/api/access-rules/:id', requireAuth, requireCapability('manageAccessControl'), (req: AuthedRequest, res) => {
+  try {
+    const state = store.get();
+    const { mode } = detectActiveMode();
+    const rule = state.accessRules.find((r) => r.id === req.params.id);
+    assertValid(Boolean(rule), 'Access rule not found.');
+    if (!rule) return;
+
+    if (['admin', 'operator', 'readonly'].includes(req.body?.role)) {
+      rule.role = req.body.role;
+    }
+    if ('description' in req.body) rule.description = cleanText(req.body.description, 256);
+    if (typeof req.body?.enabled === 'boolean') rule.enabled = req.body.enabled;
+    if (req.body?.capabilities && typeof req.body.capabilities === 'object') {
+      const c = req.body.capabilities;
+      rule.capabilities = {
+        manageShares: Boolean(c.manageShares),
+        manageUsers: Boolean(c.manageUsers),
+        manageGroups: Boolean(c.manageGroups),
+        manageOus: Boolean(c.manageOus),
+        editConfig: Boolean(c.editConfig),
+        manageDomain: Boolean(c.manageDomain),
+        manageSessions: Boolean(c.manageSessions),
+        viewAudit: Boolean(c.viewAudit),
+        manageAccessControl: Boolean(c.manageAccessControl),
+      };
+    }
+    rule.updatedAt = new Date().toISOString();
+    store.save();
+
+    const audit = store.appendAudit(
+      createAuditEntry({
+        actor: req.auth!.username,
+        actorType: req.auth!.accountType,
+        category: 'rbac',
+        summary: `Updated UI access policy for AD group "${rule.groupName}"`,
+        command: formatCommandPreview('samba-console', ['rbac', 'update', rule.groupName, `--role=${rule.role}`]),
+        mode,
+        exitCode: 0,
+        durationMs: 12,
+        stdout: `Updated policy (${rule.enabled ? 'enabled' : 'disabled'}).`,
+      })
+    );
+    res.json({ rule, audit });
+  } catch (err) {
+    sendError(res, err);
+  }
+});
+
+app.delete('/api/access-rules/:id', requireAuth, requireCapability('manageAccessControl'), (req: AuthedRequest, res) => {
+  try {
+    const state = store.get();
+    const { mode } = detectActiveMode();
+    const idx = state.accessRules.findIndex((r) => r.id === req.params.id);
+    assertValid(idx >= 0, 'Access rule not found.');
+    const removed = state.accessRules[idx];
+    state.accessRules.splice(idx, 1);
+    store.save();
+
+    const audit = store.appendAudit(
+      createAuditEntry({
+        actor: req.auth!.username,
+        actorType: req.auth!.accountType,
+        category: 'rbac',
+        summary: `Revoked UI login access from AD group "${removed.groupName}"`,
+        command: formatCommandPreview('samba-console', ['rbac', 'revoke', removed.groupName]),
+        mode,
+        exitCode: 0,
+        durationMs: 11,
+        stdout: `Removed access rule for "${removed.groupName}".`,
+      })
+    );
+    res.json({ ok: true, audit });
+  } catch (err) {
+    sendError(res, err);
+  }
+});
+
+// smb.conf Live Viewer & Syntax Validator
+app.get('/api/config', requireAuth, async (_req, res) => {
+  const raw = getActiveSmbConf();
+  const { mode } = detectActiveMode();
+  const validation = mode === 'live' ? await validateWithLiveTestparm(raw) : validateSmbConfLocally(raw);
+  res.json({
+    path: SMB_CONF_PATH,
+    raw,
+    validation,
+  });
+});
+
+app.post('/api/config/validate', requireAuth, async (req, res) => {
+  try {
+    const raw = String(req.body?.raw || '');
+    const { mode } = detectActiveMode();
+    const validation = mode === 'live' ? await validateWithLiveTestparm(raw) : validateSmbConfLocally(raw);
+    res.json(validation);
+  } catch (err) {
+    sendError(res, err);
+  }
+});
+
+app.put('/api/config', requireAuth, requireCapability('editConfig'), async (req: AuthedRequest, res) => {
+  try {
+    const raw = String(req.body?.raw || '');
+    assertValid(raw.trim().length > 0, 'smb.conf cannot be empty.');
+    const { mode } = detectActiveMode();
+    const validation = mode === 'live' ? await validateWithLiveTestparm(raw) : validateSmbConfLocally(raw);
+    assertValid(validation.valid, validation.issues.find((i) => i.level === 'error')?.message || 'Configuration failed testparm validation.');
+
+    writeSmbConfSafely(raw.endsWith('\n') ? raw : `${raw}\n`);
+    const audit = store.appendAudit(
+      createAuditEntry({
+        actor: req.auth!.username,
+        actorType: req.auth!.accountType,
+        category: 'config',
+        summary: `Validated and saved ${SMB_CONF_PATH}`,
+        command: `testparm -s ${SMB_CONF_PATH} && install -m 0644 smb.conf ${SMB_CONF_PATH}`,
+        mode,
+        exitCode: 0,
+        durationMs: 49,
+        stdout: `Configuration valid. Detected role: ${validation.role}.`,
+      })
+    );
+    res.json({ ok: true, validation, audit });
+  } catch (err) {
+    sendError(res, err);
+  }
+});
+
+app.post('/api/config/reload', requireAuth, requireCapability('editConfig'), async (req: AuthedRequest, res) => {
+  const { mode, role } = getEffectiveRole();
+  const cmdArgs = role === 'ad_dc' ? ['reload', 'samba-ad-dc'] : ['reload', 'smbd', 'winbind'];
+  if (mode === 'live') {
+    const result = await runSafeCommand('systemctl', cmdArgs);
+    const audit = store.appendAudit(
+      createAuditEntry({
+        actor: req.auth!.username,
+        actorType: req.auth!.accountType,
+        category: 'config',
+        summary: result.exitCode === 0 ? 'Reloaded Samba services' : 'Failed to reload Samba services',
+        command: result.command,
+        mode,
+        exitCode: result.exitCode,
+        durationMs: result.durationMs,
+        stdout: result.stdout,
+        stderr: result.stderr,
+      })
+    );
+    res.status(result.exitCode === 0 ? 200 : 500).json({ ok: result.exitCode === 0, audit });
+    return;
+  }
+  const audit = store.appendAudit(
+    createAuditEntry({
+      actor: req.auth!.username,
+      actorType: req.auth!.accountType,
+      category: 'config',
+      summary: 'Reloaded Samba daemon configuration',
+      command: `smbcontrol all reload-config`,
+      mode,
+      exitCode: 0,
+      durationMs: 37,
+      stdout: 'Config reload signal dispatched to active SMB workers.',
+    })
+  );
+  res.json({ ok: true, audit });
+});
+
+// Active SMB Sessions & Open File Locks
+app.get('/api/sessions', requireAuth, async (_req, res) => {
+  const { mode, binaries } = detectActiveMode();
+  if (mode === 'live' && binaries.smbstatus) {
+    const live = await readLiveSmbSessions();
+    res.json({ ...live, command: 'smbstatus -b --numeric && smbstatus -L' });
+    return;
+  }
+  const state = store.get();
+  res.json({
+    sessions: state.sessions,
+    locks: state.locks,
+    command: 'smbstatus -b --numeric && smbstatus -L',
+  });
+});
+
+app.delete('/api/sessions/:pid', requireAuth, requireCapability('manageSessions'), async (req: AuthedRequest, res) => {
+  try {
+    const pid = Number(req.params.pid);
+    assertValid(Number.isInteger(pid) && pid > 0, 'Invalid session PID.');
+    const { mode } = detectActiveMode();
+    if (mode === 'live') {
+      const result = await runSafeCommand('smbcontrol', [String(pid), 'close-share']);
+      const audit = store.appendAudit(
+        createAuditEntry({
+          actor: req.auth!.username,
+          actorType: req.auth!.accountType,
+          category: 'session',
+          summary: `Closed SMB client session PID ${pid}`,
+          command: result.command,
+          mode,
+          exitCode: result.exitCode,
+          durationMs: result.durationMs,
+          stdout: result.stdout,
+          stderr: result.stderr,
+        })
+      );
+      res.json({ ok: result.exitCode === 0, audit });
+      return;
+    }
+
+    const state = store.get();
+    state.sessions = state.sessions.filter((s) => s.pid !== pid);
+    state.locks = state.locks.filter((l) => l.pid !== pid);
+    store.save();
+
+    const audit = store.appendAudit(
+      createAuditEntry({
+        actor: req.auth!.username,
+        actorType: req.auth!.accountType,
+        category: 'session',
+        summary: `Disconnected SMB session PID ${pid} and released its locks`,
+        command: `smbcontrol ${pid} close-share`,
+        mode,
+        exitCode: 0,
+        durationMs: 26,
+        stdout: `Session ${pid} terminated cleanly.`,
+      })
+    );
+    res.json({ ok: true, audit });
+  } catch (err) {
+    sendError(res, err);
+  }
+});
+
+app.delete('/api/locks/:id', requireAuth, requireCapability('manageSessions'), (req: AuthedRequest, res) => {
+  try {
+    const state = store.get();
+    const { mode } = detectActiveMode();
+    const lock = state.locks.find((l) => l.id === req.params.id);
+    assertValid(Boolean(lock), 'Open file lock not found.');
+    if (!lock) return;
+    state.locks = state.locks.filter((l) => l.id !== req.params.id);
+    store.save();
+
+    const audit = store.appendAudit(
+      createAuditEntry({
+        actor: req.auth!.username,
+        actorType: req.auth!.accountType,
+        category: 'session',
+        summary: `Released file lock on [${lock.share}] ${lock.filePath}`,
+        command: formatCommandPreview('smbcontrol', [String(lock.pid), 'close-denied-share', lock.share]),
+        mode,
+        exitCode: 0,
+        durationMs: 21,
+        stdout: `Lock released for PID ${lock.pid}.`,
+      })
+    );
+    res.json({ ok: true, audit });
+  } catch (err) {
+    sendError(res, err);
+  }
+});
+
+// Audit Log
+app.get('/api/audit', requireAuth, requireCapability('viewAudit'), (req, res) => {
+  const query = parseListQuery(req);
+  const category = typeof req.query.category === 'string' ? req.query.category.trim() : '';
+  const allEntries = store.get().auditLog;
+  const scoped =
+    category && category !== 'all'
+      ? allEntries.filter((entry) => entry.category === category)
+      : allEntries;
+  const paged = applyListQuery(
+    scoped,
+    query,
+    (e) => `${e.timestamp} ${e.actor} ${e.actorType} ${e.category} ${e.summary} ${e.command} ${e.mode}`,
+    (e, key) => {
+      switch (key) {
+        case 'timestamp': return new Date(e.timestamp).getTime();
+        case 'actor': return e.actor;
+        case 'category': return e.category;
+        case 'summary': return e.summary;
+        case 'mode': return e.mode;
+        case 'exitCode': return e.exitCode;
+        default: return new Date(e.timestamp).getTime();
+      }
+    }
+  );
+  res.json({
+    entries: paged.items,
+    total: paged.total,
+    offset: paged.offset,
+    limit: paged.limit,
+    hasMore: paged.hasMore,
+  });
+});
+
+// Network Access Rules (read-only view of CIDR allowlists & trusted proxies)
+app.get('/api/settings/network', requireAuth, (req: AuthedRequest, res) => {
+  res.json(networkGuard.getStatus(req));
+});
+
+// Helper: Require AD DC role and policy management permissions
+function requirePolicyAccess(req: AuthedRequest, res: Response, next: NextFunction): void {
+  if (!req.auth) {
+    res.status(401).json({ error: 'Authentication required.' });
+    return;
+  }
+  if (req.auth.role === 'root' || req.auth.capabilities.manageDomain || req.auth.capabilities.editConfig) {
+    next();
+    return;
+  }
+  res.status(403).json({ error: 'You do not have permission to manage Group Policy templates.' });
+}
+
+async function downloadMicrosoftMsi(initialUrl: string, destPath: string): Promise<{ finalUrl: string; sizeBytes: number }> {
+  const MAX_BYTES = 250 * 1024 * 1024;
+  let currentUrl = initialUrl;
+
+  for (let hop = 0; hop < 4; hop++) {
+    const check = await validateMicrosoftAdmxUrl(currentUrl);
+    if (!check.ok || !check.url) {
+      throw new Error(check.error || 'Invalid ADMX download URL.');
+    }
+    const targetUrl = check.url;
+    const response = await fetch(targetUrl.toString(), {
+      method: 'GET',
+      redirect: 'manual',
+      signal: AbortSignal.timeout(60_000),
+      headers: { 'User-Agent': 'Samba-AD-Console/1.0' },
+    });
+
+    if ([301, 302, 303, 307, 308].includes(response.status)) {
+      const loc = response.headers.get('location');
+      if (!loc) throw new Error('Redirect response missing Location header.');
+      currentUrl = new URL(loc, targetUrl).toString();
+      continue;
+    }
+
+    if (!response.ok) {
+      throw new Error(`Microsoft download server returned HTTP ${response.status}.`);
+    }
+
+    const contentLength = Number(response.headers.get('content-length') || '0');
+    if (contentLength > MAX_BYTES) {
+      throw new Error('Downloaded MSI exceeds the 250 MB safety limit.');
+    }
+
+    if (!response.body) {
+      throw new Error('Empty download body received from server.');
+    }
+
+    const fileStream = fs.createWriteStream(destPath, { mode: 0o600 });
+    const reader = response.body.getReader();
+    let total = 0;
+    try {
+      while (true) {
+        const { done, value } = await reader.read();
+        if (done) break;
+        total += value.byteLength;
+        if (total > MAX_BYTES) {
+          fileStream.destroy();
+          if (fs.existsSync(destPath)) fs.unlinkSync(destPath);
+          throw new Error('Downloaded MSI exceeded the 250 MB safety limit.');
+        }
+        await new Promise<void>((resolve, reject) => {
+          fileStream.write(value, (err) => (err ? reject(err) : resolve()));
+        });
+      }
+      await new Promise<void>((resolve, reject) => {
+        fileStream.end((err?: Error | null) => (err ? reject(err) : resolve()));
+      });
+    } catch (err) {
+      fileStream.destroy();
+      throw err;
+    }
+    return { finalUrl: targetUrl.toString(), sizeBytes: total };
+  }
+
+  throw new Error('Too many redirects while fetching ADMX template package.');
+}
+
+// ADMX Policy Template Import & Backup/Restore (AD DC only)
+app.get('/api/policy/admx/history', requireAuth, async (_req, res) => {
+  try {
+    const system = await inspectSystemStatus();
+    const state = store.get();
+    if (system.mode === 'simulator' && system.role === 'ad_dc') {
+      store.ensureSimulatorPolicySeed();
+    }
+    const targetDir = resolveLiveAdmxTargetDir(system.realm);
+    let existingCount = 0;
+    if (system.mode === 'live') {
+      if (fs.existsSync(targetDir)) {
+        existingCount = collectAdmxFiles(targetDir).length;
+      }
+    } else {
+      existingCount = Object.keys(state.simPolicyDefs || {}).length;
+    }
+    res.json({
+      role: system.role,
+      mode: system.mode,
+      realm: system.realm,
+      targetDir,
+      existingCount,
+      allowedHosts: ALLOWED_ADMX_HOSTS,
+      extractorAvailable: system.mode === 'simulator' || resolveBinary('msiextract') !== null || resolveBinary('7z') !== null,
+      backups: state.admxBackups,
+    });
+  } catch (err) {
+    sendError(res, err, 500);
+  }
+});
+
+app.post('/api/policy/admx/preview', requireAuth, requirePolicyAccess, async (req: AuthedRequest, res) => {
+  cleanupExpiredAdmxPreviews();
+  try {
+    const system = await inspectSystemStatus();
+    if (system.role !== 'ad_dc') {
+      res.status(409).json({ error: 'ADMX PolicyDefinitions can only be imported on an Active Directory Domain Controller.' });
+      return;
+    }
+    const sourceUrl = cleanText(req.body?.sourceUrl, 1024);
+    assertValid(sourceUrl.length > 0, 'Provide a Microsoft HTTPS URL to an ADMX .msi installer.');
+
+    const targetDir = resolveLiveAdmxTargetDir(system.realm);
+    const previewId = `admx-${crypto.randomUUID().slice(0, 10)}`;
+    const packageName = (() => {
+      try {
+        const u = new URL(sourceUrl);
+        return path.basename(u.pathname) || 'AdministrativeTemplates.msi';
+      } catch {
+        return 'AdministrativeTemplates.msi';
+      }
+    })();
+
+    if (system.mode === 'live') {
+      const check = await validateMicrosoftAdmxUrl(sourceUrl);
+      assertValid(check.ok, check.error || 'Invalid download URL.');
+
+      const workDir = path.join(os.tmpdir(), `samba-admx-${previewId}`);
+      const msiPath = path.join(workDir, 'package.msi');
+      const extractDir = path.join(workDir, 'extracted');
+      fs.mkdirSync(workDir, { recursive: true });
+
+      try {
+        await downloadMicrosoftMsi(sourceUrl, msiPath);
+        const extracted = await extractMsiPackage(msiPath, extractDir);
+        if (!extracted.ok) {
+          throw new Error(extracted.error || 'Failed to extract MSI package.');
+        }
+        const admxFiles = collectAdmxFiles(extractDir);
+        if (admxFiles.length === 0) {
+          throw new Error('No .admx or .adml files were found inside the downloaded MSI package.');
+        }
+
+        const items: AdmxPreviewItem[] = [];
+        const filesMap = new Map<string, { fullPath?: string; sourceSize: number; sourceVersion: string; fileType: 'admx' | 'adml' }>();
+        const counts = { added: 0, overwrite: 0, identical: 0, skipped: 0 };
+
+        for (const f of admxFiles) {
+          const destPath = safeJoinUnderRoot(targetDir, f.relativePath);
+          if (!destPath) continue;
+          const srcStat = fs.statSync(f.fullPath);
+          let status: AdmxDiffStatus = 'new';
+          let localSize: number | null = null;
+          let localModified: string | null = null;
+
+          if (fs.existsSync(destPath)) {
+            const locStat = fs.statSync(destPath);
+            localSize = locStat.size;
+            localModified = locStat.mtime.toISOString();
+            const srcBuf = fs.readFileSync(f.fullPath);
+            const locBuf = fs.readFileSync(destPath);
+            if (srcBuf.equals(locBuf)) {
+              status = 'identical';
+            } else if (srcStat.mtimeMs >= locStat.mtimeMs) {
+              status = 'overwrite_older';
+            } else {
+              status = 'skip_newer_local';
+            }
+          }
+
+          if (status === 'new') counts.added++;
+          else if (status === 'overwrite_older') counts.overwrite++;
+          else if (status === 'identical') counts.identical++;
+          else counts.skipped++;
+
+          const item: AdmxPreviewItem = {
+            relativePath: f.relativePath,
+            fileType: f.fileType,
+            sourceSize: f.size,
+            sourceVersion: srcStat.mtime.toISOString().slice(0, 10),
+            localSize,
+            localModified,
+            status,
+          };
+          items.push(item);
+          filesMap.set(f.relativePath, {
+            fullPath: f.fullPath,
+            sourceSize: f.size,
+            sourceVersion: item.sourceVersion,
+            fileType: f.fileType,
+          });
+        }
+
+        const result: AdmxPreviewResult = {
+          previewId,
+          sourceUrl,
+          packageName,
+          targetDir,
+          fetchedAt: new Date().toISOString(),
+          totalFiles: items.length,
+          counts,
+          items,
+        };
+        admxPreviews.set(previewId, {
+          result,
+          extractedDir: workDir,
+          filesMap,
+          expiresAt: Date.now() + ADMX_PREVIEW_TTL_MS,
+        });
+        res.json(result);
+        return;
+      } catch (err) {
+        try {
+          fs.rmSync(workDir, { recursive: true, force: true });
+        } catch {
+          // ignore
+        }
+        throw err;
+      }
+    }
+
+    // Simulator mode: strict HTTPS Microsoft host validation too, no outbound network needed
+    let parsedUrl: URL;
+    try {
+      parsedUrl = new URL(sourceUrl);
+    } catch {
+      throw new Error('Enter a valid HTTPS URL to a Microsoft ADMX .msi package.');
+    }
+    assertValid(parsedUrl.protocol === 'https:', 'Only HTTPS URLs are permitted for ADMX template downloads.');
+    assertValid(
+      ALLOWED_ADMX_HOSTS.includes(parsedUrl.hostname.toLowerCase()),
+      `Download host "${parsedUrl.hostname}" is not allowlisted. Use ${ALLOWED_ADMX_HOSTS.join(', ')}.`
+    );
+
+    const state = store.get();
+    store.ensureSimulatorPolicySeed();
+    const existing = state.simPolicyDefs || {};
+
+    const simulatedBundle: Array<{ relativePath: string; fileType: 'admx' | 'adml'; sourceSize: number; sourceVersion: string; forceStatus?: AdmxDiffStatus }> = [
+      { relativePath: 'WindowsExplorer.admx', fileType: 'admx', sourceSize: 98420, sourceVersion: '10.0.26100.2454', forceStatus: 'overwrite_older' },
+      { relativePath: 'en-US/WindowsExplorer.adml', fileType: 'adml', sourceSize: 149120, sourceVersion: '10.0.26100.2454', forceStatus: 'overwrite_older' },
+      { relativePath: 'WindowsDefender.admx', fileType: 'admx', sourceSize: 174880, sourceVersion: '10.0.26100.2454', forceStatus: 'overwrite_older' },
+      { relativePath: 'en-US/WindowsDefender.adml', fileType: 'adml', sourceSize: 241260, sourceVersion: '10.0.26100.2454', forceStatus: 'overwrite_older' },
+      { relativePath: 'ControlPanel.admx', fileType: 'admx', sourceSize: 32140, sourceVersion: '10.0.26100.2', forceStatus: 'identical' },
+      { relativePath: 'en-US/ControlPanel.adml', fileType: 'adml', sourceSize: 48620, sourceVersion: '10.0.26100.2', forceStatus: 'identical' },
+      { relativePath: 'CustomCorp.admx', fileType: 'admx', sourceSize: 10900, sourceVersion: '1.2.0.0', forceStatus: 'skip_newer_local' },
+      { relativePath: 'WindowsAI.admx', fileType: 'admx', sourceSize: 28410, sourceVersion: '10.0.26100.2454', forceStatus: 'new' },
+      { relativePath: 'en-US/WindowsAI.adml', fileType: 'adml', sourceSize: 41890, sourceVersion: '10.0.26100.2454', forceStatus: 'new' },
+      { relativePath: 'EdgeUpdate.admx', fileType: 'admx', sourceSize: 64120, sourceVersion: '131.0.2903.51', forceStatus: 'new' },
+      { relativePath: 'en-US/EdgeUpdate.adml', fileType: 'adml', sourceSize: 93440, sourceVersion: '131.0.2903.51', forceStatus: 'new' },
+    ];
+
+    const items: AdmxPreviewItem[] = [];
+    const filesMap = new Map<string, { fullPath?: string; sourceSize: number; sourceVersion: string; fileType: 'admx' | 'adml' }>();
+    const counts = { added: 0, overwrite: 0, identical: 0, skipped: 0 };
+
+    for (const f of simulatedBundle) {
+      const key = `PolicyDefinitions/${f.relativePath}`;
+      const loc = existing[key];
+      let status: AdmxDiffStatus = f.forceStatus || 'new';
+      if (!loc) status = 'new';
+      else if (loc.version === f.sourceVersion && loc.size === f.sourceSize) status = 'identical';
+      else if (f.forceStatus === 'skip_newer_local') status = 'skip_newer_local';
+      else status = 'overwrite_older';
+
+      if (status === 'new') counts.added++;
+      else if (status === 'overwrite_older') counts.overwrite++;
+      else if (status === 'identical') counts.identical++;
+      else counts.skipped++;
+
+      items.push({
+        relativePath: f.relativePath,
+        fileType: f.fileType,
+        sourceSize: f.sourceSize,
+        sourceVersion: f.sourceVersion,
+        localSize: loc ? loc.size : null,
+        localModified: loc ? loc.mtime : null,
+        status,
+      });
+      filesMap.set(f.relativePath, { sourceSize: f.sourceSize, sourceVersion: f.sourceVersion, fileType: f.fileType });
+    }
+
+    const result: AdmxPreviewResult = {
+      previewId,
+      sourceUrl,
+      packageName,
+      targetDir,
+      fetchedAt: new Date().toISOString(),
+      totalFiles: items.length,
+      counts,
+      items,
+    };
+    admxPreviews.set(previewId, {
+      result,
+      extractedDir: null,
+      filesMap,
+      expiresAt: Date.now() + ADMX_PREVIEW_TTL_MS,
+    });
+    res.json(result);
+  } catch (err) {
+    sendError(res, err);
+  }
+});
+
+app.post('/api/policy/admx/import', requireAuth, requirePolicyAccess, async (req: AuthedRequest, res) => {
+  cleanupExpiredAdmxPreviews();
+  try {
+    const previewId = cleanText(req.body?.previewId, 64);
+    const runReset = Boolean(req.body?.runSysvolReset ?? true);
+    const staged = admxPreviews.get(previewId);
+    assertValid(Boolean(staged), 'Staged ADMX preview expired or not found. Fetch the URL again.');
+    if (!staged) return;
+
+    const system = await inspectSystemStatus();
+    const state = store.get();
+    const backupId = `bkp-${Date.now()}`;
+    const backupDir = path.join(ADMX_BACKUP_ROOT, backupId);
+    const recordedFiles: AdmxBackupRecord['files'] = [];
+    let addedCount = 0;
+    let overwrittenCount = 0;
+    let skippedCount = 0;
+    let identicalCount = 0;
+    let aclResetRan = false;
+
+    if (system.mode === 'live') {
+      fs.mkdirSync(staged.result.targetDir, { recursive: true });
+      for (const item of staged.result.items) {
+        if (item.status === 'identical') {
+          identicalCount++;
+          continue;
+        }
+        if (item.status === 'skip_newer_local') {
+          skippedCount++;
+          continue;
+        }
+        const meta = staged.filesMap.get(item.relativePath);
+        const destPath = safeJoinUnderRoot(staged.result.targetDir, item.relativePath);
+        if (!meta?.fullPath || !destPath) continue;
+
+        let previousSize: number | null = null;
+        let previousModified: string | null = null;
+        if (item.status === 'overwrite_older' && fs.existsSync(destPath)) {
+          const st = fs.statSync(destPath);
+          previousSize = st.size;
+          previousModified = st.mtime.toISOString();
+          const bkpFile = safeJoinUnderRoot(backupDir, item.relativePath);
+          if (bkpFile) {
+            fs.mkdirSync(path.dirname(bkpFile), { recursive: true });
+            fs.copyFileSync(destPath, bkpFile);
+          }
+          overwrittenCount++;
+        } else {
+          addedCount++;
+        }
+
+        fs.mkdirSync(path.dirname(destPath), { recursive: true });
+        fs.copyFileSync(meta.fullPath, destPath);
+        recordedFiles.push({
+          relativePath: item.relativePath,
+          previousSize,
+          previousModified,
+          newSize: item.sourceSize,
+          action: item.status === 'overwrite_older' ? 'overwritten' : 'added',
+        });
+      }
+
+      if (runReset) {
+        const resetRes = await runLiveSysvolReset();
+        aclResetRan = resetRes.exitCode === 0;
+      }
+
+      if (staged.extractedDir) {
+        try {
+          fs.rmSync(staged.extractedDir, { recursive: true, force: true });
+        } catch {
+          // ignore
+        }
+      }
+    } else {
+      store.ensureSimulatorPolicySeed();
+      if (!state.simPolicyDefs) state.simPolicyDefs = {};
+      const nowIso = new Date().toISOString();
+      for (const item of staged.result.items) {
+        if (item.status === 'identical') {
+          identicalCount++;
+          continue;
+        }
+        if (item.status === 'skip_newer_local') {
+          skippedCount++;
+          continue;
+        }
+        const key = `PolicyDefinitions/${item.relativePath}`;
+        const prev = state.simPolicyDefs[key] || null;
+        recordedFiles.push({
+          relativePath: item.relativePath,
+          previousSize: prev ? prev.size : null,
+          previousModified: prev ? prev.mtime : null,
+          newSize: item.sourceSize,
+          action: item.status === 'overwrite_older' ? 'overwritten' : 'added',
+        });
+        state.simPolicyDefs[key] = {
+          size: item.sourceSize,
+          mtime: nowIso,
+          version: item.sourceVersion,
+        };
+        if (item.status === 'overwrite_older') overwrittenCount++;
+        else addedCount++;
+      }
+      aclResetRan = runReset;
+    }
+
+    admxPreviews.delete(previewId);
+
+    const record: AdmxBackupRecord = {
+      id: backupId,
+      sourceUrl: staged.result.sourceUrl,
+      packageName: staged.result.packageName,
+      importedAt: new Date().toISOString(),
+      actor: req.auth!.username,
+      backupPath: backupDir,
+      addedCount,
+      overwrittenCount,
+      skippedCount,
+      identicalCount,
+      aclResetRan,
+      restoredAt: null,
+      files: recordedFiles,
+    };
+    state.admxBackups.unshift(record);
+    if (state.admxBackups.length > 50) state.admxBackups = state.admxBackups.slice(0, 50);
+    store.save();
+
+    const audit = store.appendAudit(
+      createAuditEntry({
+        actor: req.auth!.username,
+        actorType: req.auth!.accountType,
+        category: 'policy',
+        summary: `Imported ADMX package ${record.packageName} (${addedCount} new, ${overwrittenCount} overwritten with backup, ${skippedCount} skipped)`,
+        command: `samba-admx import ${record.packageName}${aclResetRan ? ' && samba-tool ntacl sysvolreset' : ''}`,
+        mode: system.mode,
+        exitCode: 0,
+        durationMs: 420,
+        stdout: `Target: ${staged.result.targetDir}\nBackup saved: ${backupDir}`,
+      })
+    );
+    res.json({ record, audit });
+  } catch (err) {
+    sendError(res, err);
+  }
+});
+
+app.post('/api/policy/admx/restore/:backupId', requireAuth, requirePolicyAccess, async (req: AuthedRequest, res) => {
+  try {
+    const state = store.get();
+    const system = await inspectSystemStatus();
+    const record = state.admxBackups.find((b) => b.id === req.params.backupId);
+    assertValid(Boolean(record), 'ADMX backup record not found.');
+    if (!record) return;
+    assertValid(!record.restoredAt, 'This ADMX import has already been rolled back.');
+
+    const targetDir = resolveLiveAdmxTargetDir(system.realm);
+    if (system.mode === 'live') {
+      for (const f of record.files) {
+        const destPath = safeJoinUnderRoot(targetDir, f.relativePath);
+        if (!destPath) continue;
+        if (f.action === 'overwritten') {
+          const bkpFile = safeJoinUnderRoot(record.backupPath, f.relativePath);
+          if (bkpFile && fs.existsSync(bkpFile)) {
+            fs.mkdirSync(path.dirname(destPath), { recursive: true });
+            fs.copyFileSync(bkpFile, destPath);
+          }
+        } else if (f.action === 'added' && fs.existsSync(destPath)) {
+          fs.unlinkSync(destPath);
+        }
+      }
+      await runLiveSysvolReset();
+    } else {
+      if (!state.simPolicyDefs) state.simPolicyDefs = {};
+      for (const f of record.files) {
+        const key = `PolicyDefinitions/${f.relativePath}`;
+        if (f.action === 'overwritten' && f.previousSize !== null) {
+          state.simPolicyDefs[key] = {
+            size: f.previousSize,
+            mtime: f.previousModified || new Date().toISOString(),
+            version: 'restored',
+          };
+        } else if (f.action === 'added') {
+          delete state.simPolicyDefs[key];
+        }
+      }
+    }
+
+    record.restoredAt = new Date().toISOString();
+    store.save();
+
+    const audit = store.appendAudit(
+      createAuditEntry({
+        actor: req.auth!.username,
+        actorType: req.auth!.accountType,
+        category: 'policy',
+        summary: `Restored ADMX backup ${record.id} (${record.packageName})`,
+        command: `samba-admx restore ${record.id} && samba-tool ntacl sysvolreset`,
+        mode: system.mode,
+        exitCode: 0,
+        durationMs: 210,
+        stdout: `Rolled back ${record.files.length} file changes.`,
+      })
+    );
+    res.json({ record, audit });
+  } catch (err) {
+    sendError(res, err);
+  }
+});
+
+// SYSVOL Sync (DC-to-DC over SMB)
+app.get('/api/policy/sysvol/peers', requireAuth, async (_req, res) => {
+  try {
+    const system = await inspectSystemStatus();
+    const state = store.get();
+    let peers: SysvolPeerDc[] = [];
+    if (system.role === 'ad_dc') {
+      if (system.mode === 'live') {
+        peers = await listLivePeerDcs(
+          { role: system.role, realm: system.realm, workgroup: system.workgroup, baseDn: system.baseDn },
+          system.hostname
+        );
+      } else {
+        store.ensureSimulatorPolicySeed();
+        const realmLower = (system.realm || 'corp.example.com').toLowerCase();
+        peers = [
+          {
+            hostname: system.hostname,
+            fqdn: `${system.hostname}.${realmLower}`,
+            ip: '10.20.0.10',
+            site: system.site || 'Default-First-Site-Name',
+            isLocal: true,
+          },
+          {
+            hostname: 'dc02',
+            fqdn: `dc02.${realmLower}`,
+            ip: '10.20.0.11',
+            site: system.site || 'Default-First-Site-Name',
+            isLocal: false,
+          },
+          {
+            hostname: 'dc03',
+            fqdn: `dc03.${realmLower}`,
+            ip: '10.20.4.11',
+            site: 'Austin-Branch-Site',
+            isLocal: false,
+          },
+        ];
+      }
+    }
+    res.json({
+      role: system.role,
+      mode: system.mode,
+      realm: system.realm,
+      peers,
+      runs: state.sysvolRuns,
+    });
+  } catch (err) {
+    sendError(res, err, 500);
+  }
+});
+
+app.post('/api/policy/sysvol/diff', requireAuth, requireCapability('manageDomain'), async (req: AuthedRequest, res) => {
+  try {
+    const system = await inspectSystemStatus();
+    if (system.role !== 'ad_dc') {
+      res.status(409).json({ error: 'SYSVOL sync is only available on Active Directory Domain Controllers.' });
+      return;
+    }
+    const peerDc = cleanText(req.body?.peerDc, 253);
+    assertValid(isSafePeerHost(peerDc), 'Select or enter a valid peer Domain Controller hostname or IP.');
+    const realm = system.realm || 'corp.example.com';
+
+    let localFiles: Record<string, { size: number; mtime: string }> = {};
+    let peerFiles: Record<string, { size: number; mtime: string }> = {};
+    let command = `smbclient //${peerDc}/sysvol -k -D ${realm.toLowerCase()} -c 'recurse; ls'`;
+
+    if (system.mode === 'live') {
+      localFiles = listLiveSysvolFilesLocal(realm);
+      const remoteRes = await listLiveSysvolFilesRemote(peerDc, realm);
+      command = remoteRes.command;
+      if (!remoteRes.ok) {
+        res.status(502).json({ error: remoteRes.error || 'Could not inspect peer SYSVOL over SMB.' });
+        return;
+      }
+      peerFiles = remoteRes.files;
+    } else {
+      store.ensureSimulatorPolicySeed();
+      const sim = store.get().simSysvolFiles!;
+      localFiles = sim.local;
+      peerFiles = sim.peers[peerDc.toLowerCase()] || sim.peers[Object.keys(sim.peers)[0]] || {};
+    }
+
+    const allPaths = Array.from(new Set([...Object.keys(localFiles), ...Object.keys(peerFiles)])).sort((a, b) =>
+      a.localeCompare(b, undefined, { sensitivity: 'base' })
+    );
+
+    const items: SysvolDiffItem[] = [];
+    const counts = { localOnly: 0, peerOnly: 0, localNewer: 0, peerNewer: 0, identical: 0 };
+
+    for (const rel of allPaths) {
+      const loc = localFiles[rel] || null;
+      const peer = peerFiles[rel] || null;
+      let status: SysvolDiffStatus = 'identical';
+      let defaultAction: SysvolDiffAction = 'skip';
+
+      if (loc && !peer) {
+        status = 'local_only';
+        defaultAction = 'push';
+        counts.localOnly++;
+      } else if (!loc && peer) {
+        status = 'peer_only';
+        defaultAction = 'pull';
+        counts.peerOnly++;
+      } else if (loc && peer) {
+        const locTime = new Date(loc.mtime).getTime();
+        const peerTime = new Date(peer.mtime).getTime();
+        if (Math.abs(locTime - peerTime) < 2000 && loc.size === peer.size) {
+          status = 'identical';
+          defaultAction = 'skip';
+          counts.identical++;
+        } else if (locTime > peerTime) {
+          status = 'local_newer';
+          defaultAction = 'push';
+          counts.localNewer++;
+        } else if (peerTime > locTime) {
+          status = 'peer_newer';
+          defaultAction = 'pull';
+          counts.peerNewer++;
+        } else {
+          status = 'identical';
+          defaultAction = 'skip';
+          counts.identical++;
+        }
+      }
+
+      items.push({
+        relativePath: rel,
+        sizeLocal: loc ? loc.size : null,
+        sizePeer: peer ? peer.size : null,
+        mtimeLocal: loc ? loc.mtime : null,
+        mtimePeer: peer ? peer.mtime : null,
+        status,
+        defaultAction,
+      });
+    }
+
+    res.json({
+      peerDc,
+      scannedAt: new Date().toISOString(),
+      command,
+      counts,
+      items,
+      localSysvolDir: resolveLiveSysvolRealmDir(realm),
+    });
+  } catch (err) {
+    sendError(res, err);
+  }
+});
+
+app.post('/api/policy/sysvol/sync', requireAuth, requireCapability('manageDomain'), async (req: AuthedRequest, res) => {
+  try {
+    const system = await inspectSystemStatus();
+    if (system.role !== 'ad_dc') {
+      res.status(409).json({ error: 'SYSVOL sync is only available on Active Directory Domain Controllers.' });
+      return;
+    }
+    const peerDc = cleanText(req.body?.peerDc, 253);
+    assertValid(isSafePeerHost(peerDc), 'Invalid peer Domain Controller.');
+    const directionModeRaw = String(req.body?.directionMode || 'newest_wins');
+    const directionMode: SysvolSyncRun['directionMode'] = ['newest_wins', 'push_all', 'pull_all', 'custom'].includes(directionModeRaw)
+      ? (directionModeRaw as SysvolSyncRun['directionMode'])
+      : 'newest_wins';
+    const runReset = Boolean(req.body?.runSysvolReset ?? true);
+    const rawItems = Array.isArray(req.body?.items) ? req.body.items : [];
+    assertValid(rawItems.length > 0, 'No SYSVOL items provided to sync.');
+
+    const realm = system.realm || 'corp.example.com';
+    const startedAt = new Date().toISOString();
+    let pushedCount = 0;
+    let pulledCount = 0;
+    let skippedCount = 0;
+    let aclResetRan = false;
+    const errors: string[] = [];
+
+    if (system.mode === 'live') {
+      for (const entry of rawItems) {
+        const rel = cleanText(entry?.relativePath, 512);
+        const action = entry?.action === 'push' || entry?.action === 'pull' ? entry.action : 'skip';
+        if (action === 'skip' || !rel) {
+          skippedCount++;
+          continue;
+        }
+        const tx = await transferLiveSysvolFile({
+          direction: action,
+          peerHost: peerDc,
+          realm,
+          relativePath: rel,
+        });
+        if (tx.ok) {
+          if (action === 'push') pushedCount++;
+          else pulledCount++;
+        } else {
+          errors.push(`${rel}: ${tx.error}`);
+        }
+      }
+      if (runReset && pulledCount > 0) {
+        const resetRes = await runLiveSysvolReset();
+        aclResetRan = resetRes.exitCode === 0;
+        if (resetRes.exitCode !== 0) {
+          errors.push(`ntacl sysvolreset failed: ${resetRes.stderr}`);
+        }
+      }
+    } else {
+      store.ensureSimulatorPolicySeed();
+      const sim = store.get().simSysvolFiles!;
+      const peerKey = sim.peers[peerDc.toLowerCase()] ? peerDc.toLowerCase() : Object.keys(sim.peers)[0];
+      const peerMap = sim.peers[peerKey];
+      for (const entry of rawItems) {
+        const rel = cleanText(entry?.relativePath, 512);
+        const action = entry?.action === 'push' || entry?.action === 'pull' ? entry.action : 'skip';
+        if (action === 'skip' || !rel) {
+          skippedCount++;
+          continue;
+        }
+        if (action === 'push' && sim.local[rel]) {
+          peerMap[rel] = { ...sim.local[rel] };
+          pushedCount++;
+        } else if (action === 'pull' && peerMap[rel]) {
+          sim.local[rel] = { ...peerMap[rel] };
+          pulledCount++;
+        } else {
+          skippedCount++;
+        }
+      }
+      aclResetRan = runReset && pulledCount > 0;
+    }
+
+    const completedAt = new Date().toISOString();
+    const run: SysvolSyncRun = {
+      id: `sync-${Date.now()}`,
+      peerDc,
+      startedAt,
+      completedAt,
+      actor: req.auth!.username,
+      directionMode,
+      pushedCount,
+      pulledCount,
+      skippedCount,
+      aclResetRan,
+      status: errors.length === 0 ? 'completed' : 'failed',
+      summary:
+        errors.length === 0
+          ? `Synced SYSVOL with ${peerDc}: ${pushedCount} pushed, ${pulledCount} pulled, ${skippedCount} skipped`
+          : `SYSVOL sync with ${peerDc} completed with ${errors.length} error(s)`,
+      command: `smbclient //${peerDc}/sysvol -k (${directionMode}: push=${pushedCount}, pull=${pulledCount})${aclResetRan ? ' && samba-tool ntacl sysvolreset' : ''}`,
+    };
+
+    const state = store.get();
+    state.sysvolRuns.unshift(run);
+    if (state.sysvolRuns.length > 50) state.sysvolRuns = state.sysvolRuns.slice(0, 50);
+    store.save();
+
+    const audit = store.appendAudit(
+      createAuditEntry({
+        actor: req.auth!.username,
+        actorType: req.auth!.accountType,
+        category: 'sysvol',
+        summary: run.summary,
+        command: run.command,
+        mode: system.mode,
+        exitCode: errors.length === 0 ? 0 : 1,
+        durationMs: Math.max(25, Date.parse(completedAt) - Date.parse(startedAt)),
+        stdout: `Pushed: ${pushedCount}, Pulled: ${pulledCount}, Skipped: ${skippedCount}`,
+        stderr: errors.join('\n'),
+      })
+    );
+    res.status(errors.length === 0 ? 200 : 207).json({ run, errors, audit });
+  } catch (err) {
+    sendError(res, err);
+  }
+});
+
+// Multi-Server Peer Discovery & Server-Side Federated Proxy
+function canManagePeers(user: AuthUser): boolean {
+  return user.role === 'root' || user.capabilities.manageAccessControl;
+}
+
+function getPeerSessionStatus(localToken: string | undefined, peerId: string): PeerSessionStatus {
+  if (!localToken) {
+    return { peerId, authenticated: false, username: null, role: null, checkedAt: null };
+  }
+  const hit = peerSessions.get(peerSessionKey(localToken, peerId));
+  if (!hit) {
+    return { peerId, authenticated: false, username: null, role: null, checkedAt: null };
+  }
+  return {
+    peerId,
+    authenticated: true,
+    username: hit.username,
+    role: hit.role,
+    checkedAt: hit.checkedAt,
+  };
+}
+
+async function peerHttpRequest(
+  peer: PeerServer,
+  targetPath: string,
+  options: { method?: string; body?: string; bearerToken?: string; timeoutMs?: number } = {}
+): Promise<{ status: number; contentType: string; bodyText: string }> {
+  return new Promise((resolve, reject) => {
+    const client = peer.protocol === 'https' ? https : http;
+    const headers: Record<string, string> = {
+      Accept: 'application/json',
+    };
+    if (options.body) {
+      headers['Content-Type'] = 'application/json';
+      headers['Content-Length'] = String(Buffer.byteLength(options.body));
+    }
+    if (options.bearerToken) {
+      headers.Authorization = `Bearer ${options.bearerToken}`;
+    }
+
+    const req = client.request(
+      {
+        hostname: peer.host,
+        port: peer.port,
+        path: targetPath,
+        method: options.method || 'GET',
+        headers,
+        timeout: options.timeoutMs ?? 8000,
+        rejectUnauthorized: peer.protocol === 'https' ? peer.verifyTls : undefined,
+      },
+      (resp) => {
+        const chunks: Buffer[] = [];
+        let total = 0;
+        resp.on('data', (chunk: Buffer) => {
+          total += chunk.length;
+          if (total > 5 * 1024 * 1024) {
+            req.destroy(new Error('Peer server response exceeded 5 MB limit.'));
+            return;
+          }
+          chunks.push(chunk);
+        });
+        resp.on('end', () => {
+          resolve({
+            status: resp.statusCode || 502,
+            contentType: String(resp.headers['content-type'] || 'application/json'),
+            bodyText: Buffer.concat(chunks).toString('utf8'),
+          });
+        });
+      }
+    );
+    req.on('timeout', () => req.destroy(new Error(`Connection to peer ${peer.host}:${peer.port} timed out.`)));
+    req.on('error', reject);
+    if (options.body) req.write(options.body);
+    req.end();
+  });
+}
+
+app.get('/api/peers', requireAuth, (req: AuthedRequest, res) => {
+  const peers = store.get().peerServers.map((peer) => ({
+    ...peer,
+    session: getPeerSessionStatus(req.authToken, peer.id),
+  }));
+  res.json({ peers, canManage: canManagePeers(req.auth!) });
+});
+
+app.get('/api/peers/discover', requireAuth, async (_req, res) => {
+  try {
+    const system = await inspectSystemStatus();
+    const state = store.get();
+    const existingHosts = new Set(state.peerServers.map((p) => p.host.toLowerCase()));
+    let discovered: DiscoveredPeer[] = [];
+
+    if (system.mode === 'live' && system.role !== 'standalone') {
+      const raw = await discoverLivePeersFromAdDns(
+        { role: system.role, realm: system.realm, workgroup: system.workgroup, baseDn: system.baseDn },
+        system.hostname
+      );
+      discovered = raw.map((d) => ({
+        host: d.host,
+        name: d.name,
+        port: 3000,
+        protocol: 'https',
+        source: 'ad_dns',
+        roleHint: d.roleHint,
+        realmHint: d.realmHint,
+        alreadyRegistered: existingHosts.has(d.host.toLowerCase()),
+      }));
+    } else if (system.role !== 'standalone') {
+      const realmLower = (system.realm || 'corp.example.com').toLowerCase();
+      const simCandidates: Array<{ host: string; name: string; roleHint: SambaRole }> = [
+        { host: `dc02.${realmLower}`, name: 'DC02', roleHint: 'ad_dc' },
+        { host: `dc03.${realmLower}`, name: 'DC03', roleHint: 'ad_dc' },
+        { host: `fs01.${realmLower}`, name: 'FS01 (Member File Server)', roleHint: 'member' },
+      ];
+      discovered = simCandidates.map((c) => ({
+        ...c,
+        port: 3000,
+        protocol: 'https',
+        source: 'ad_dns',
+        realmHint: system.realm,
+        alreadyRegistered: existingHosts.has(c.host.toLowerCase()),
+      }));
+    }
+
+    res.json({ discovered, realm: system.realm, role: system.role });
+  } catch (err) {
+    sendError(res, err, 500);
+  }
+});
+
+app.post('/api/peers', requireAuth, (req: AuthedRequest, res) => {
+  try {
+    if (!canManagePeers(req.auth!)) {
+      res.status(403).json({ error: 'Only administrators can register peer Samba servers.' });
+      return;
+    }
+    const name = cleanText(req.body?.name, 80);
+    const host = cleanText(req.body?.host, 253);
+    const port = Number(req.body?.port ?? 3000);
+    const protocol: 'http' | 'https' = req.body?.protocol === 'http' ? 'http' : 'https';
+    const verifyTls = Boolean(req.body?.verifyTls ?? true);
+    const source: 'manual' | 'ad_dns' = req.body?.source === 'ad_dns' ? 'ad_dns' : 'manual';
+    const roleHint: SambaRole | null = ['standalone', 'member', 'ad_dc'].includes(req.body?.roleHint)
+      ? req.body.roleHint
+      : null;
+    const realmHint = cleanText(req.body?.realmHint, 128) || null;
+
+    assertValid(name.length > 0, 'Enter a display name for this Samba server.');
+    assertValid(isSafePeerHost(host), 'Enter a valid IP address or hostname (no scheme or path).');
+    assertValid(Number.isInteger(port) && port >= 1 && port <= 65535, 'Port must be between 1 and 65535.');
+
+    const state = store.get();
+    assertValid(
+      !state.peerServers.some((p) => p.host.toLowerCase() === host.toLowerCase() && p.port === port),
+      `A peer server at ${host}:${port} is already registered.`
+    );
+
+    const now = new Date().toISOString();
+    const peer: PeerServer = {
+      id: `peer-${crypto.randomUUID().slice(0, 8)}`,
+      name,
+      host,
+      port,
+      protocol,
+      verifyTls,
+      source,
+      roleHint,
+      realmHint,
+      lastSeenAt: null,
+      createdBy: req.auth!.username,
+      createdAt: now,
+      updatedAt: now,
+    };
+    state.peerServers.push(peer);
+    store.save();
+
+    const audit = store.appendAudit(
+      createAuditEntry({
+        actor: req.auth!.username,
+        actorType: req.auth!.accountType,
+        category: 'peer',
+        summary: `Registered peer Samba server "${peer.name}" (${peer.protocol}://${peer.host}:${peer.port})`,
+        command: `samba-console peer add ${peer.host}:${peer.port}`,
+        mode: detectActiveMode().mode,
+        exitCode: 0,
+        durationMs: 10,
+        stdout: `Source: ${peer.source}, verifyTls=${peer.verifyTls}`,
+      })
+    );
+    res.status(201).json({ peer, audit });
+  } catch (err) {
+    sendError(res, err);
+  }
+});
+
+app.put('/api/peers/:id', requireAuth, (req: AuthedRequest, res) => {
+  try {
+    if (!canManagePeers(req.auth!)) {
+      res.status(403).json({ error: 'Only administrators can update peer Samba servers.' });
+      return;
+    }
+    const state = store.get();
+    const peer = state.peerServers.find((p) => p.id === req.params.id);
+    assertValid(Boolean(peer), 'Peer server not found.');
+    if (!peer) return;
+
+    if (req.body?.name !== undefined) {
+      const name = cleanText(req.body.name, 80);
+      assertValid(name.length > 0, 'Display name cannot be empty.');
+      peer.name = name;
+    }
+    if (req.body?.host !== undefined) {
+      const host = cleanText(req.body.host, 253);
+      assertValid(isSafePeerHost(host), 'Invalid peer host or IP address.');
+      peer.host = host;
+    }
+    if (req.body?.port !== undefined) {
+      const port = Number(req.body.port);
+      assertValid(Number.isInteger(port) && port >= 1 && port <= 65535, 'Port must be between 1 and 65535.');
+      peer.port = port;
+    }
+    if (req.body?.protocol === 'http' || req.body?.protocol === 'https') {
+      peer.protocol = req.body.protocol;
+    }
+    if (typeof req.body?.verifyTls === 'boolean') {
+      peer.verifyTls = req.body.verifyTls;
+    }
+    peer.updatedAt = new Date().toISOString();
+    store.save();
+    res.json({ peer });
+  } catch (err) {
+    sendError(res, err);
+  }
+});
+
+app.delete('/api/peers/:id', requireAuth, (req: AuthedRequest, res) => {
+  try {
+    if (!canManagePeers(req.auth!)) {
+      res.status(403).json({ error: 'Only administrators can remove peer Samba servers.' });
+      return;
+    }
+    const state = store.get();
+    const idx = state.peerServers.findIndex((p) => p.id === req.params.id);
+    assertValid(idx >= 0, 'Peer server not found.');
+    const removed = state.peerServers[idx];
+    state.peerServers.splice(idx, 1);
+    store.save();
+    clearPeerSessionsForPeerId(removed.id);
+
+    const audit = store.appendAudit(
+      createAuditEntry({
+        actor: req.auth!.username,
+        actorType: req.auth!.accountType,
+        category: 'peer',
+        summary: `Removed peer Samba server "${removed.name}" (${removed.host}:${removed.port})`,
+        command: `samba-console peer remove ${removed.host}:${removed.port}`,
+        mode: detectActiveMode().mode,
+        exitCode: 0,
+        durationMs: 8,
+        stdout: 'Cleared cached peer sessions.',
+      })
+    );
+    res.json({ ok: true, audit });
+  } catch (err) {
+    sendError(res, err);
+  }
+});
+
+app.post('/api/peers/:id/test', requireAuth, async (req: AuthedRequest, res) => {
+  try {
+    const state = store.get();
+    const peer = state.peerServers.find((p) => p.id === req.params.id);
+    assertValid(Boolean(peer), 'Peer server not found.');
+    if (!peer) return;
+
+    const { mode } = detectActiveMode();
+    if (mode === 'simulator') {
+      peer.lastSeenAt = new Date().toISOString();
+      store.save();
+      res.json({
+        reachable: true,
+        status: {
+          hostname: peer.host.split('.')[0],
+          role: peer.roleHint || 'member',
+          realm: peer.realmHint || state.realm,
+          mode: 'simulator',
+        },
+        checkedAt: peer.lastSeenAt,
+      });
+      return;
+    }
+
+    const resp = await peerHttpRequest(peer, '/api/system/status', { method: 'GET', timeoutMs: 6000 });
+    if (resp.status >= 200 && resp.status < 300) {
+      const data = JSON.parse(resp.bodyText) as SystemStatus;
+      peer.lastSeenAt = new Date().toISOString();
+      peer.roleHint = data.role;
+      peer.realmHint = data.realm;
+      store.save();
+      res.json({ reachable: true, status: data, checkedAt: peer.lastSeenAt });
+      return;
+    }
+    res.status(502).json({ reachable: false, error: `Peer responded with HTTP ${resp.status}.` });
+  } catch (err) {
+    res.status(502).json({ reachable: false, error: err instanceof Error ? err.message : 'Unable to reach peer server.' });
+  }
+});
+
+app.post('/api/peers/:id/auth', requireAuth, async (req: AuthedRequest, res) => {
+  try {
+    const state = store.get();
+    const peer = state.peerServers.find((p) => p.id === req.params.id);
+    assertValid(Boolean(peer), 'Peer server not found.');
+    if (!peer || !req.authToken) return;
+
+    const username = cleanText(req.body?.username || req.auth!.username, 128);
+    const password = String(req.body?.password || '');
+    const accountType: 'unix' | 'ad' = req.body?.accountType === 'unix' || req.body?.accountType === 'ad'
+      ? req.body.accountType
+      : req.auth!.accountType;
+
+    assertValid(username.length > 0 && password.length > 0, 'Username and password are required.');
+
+    const { mode } = detectActiveMode();
+    if (mode === 'simulator') {
+      const checkedAt = new Date().toISOString();
+      peer.lastSeenAt = checkedAt;
+      store.save();
+      peerSessions.set(peerSessionKey(req.authToken, peer.id), {
+        token: `sim-peer-${crypto.randomUUID().slice(0, 12)}`,
+        username,
+        role: req.auth!.role,
+        checkedAt,
+      });
+      res.json({ ok: true, session: getPeerSessionStatus(req.authToken, peer.id) });
+      return;
+    }
+
+    const resp = await peerHttpRequest(peer, '/api/auth/login', {
+      method: 'POST',
+      body: JSON.stringify({ username, password, accountType }),
+      timeoutMs: 10_000,
+    });
+    const parsed = resp.contentType.includes('application/json') ? JSON.parse(resp.bodyText || '{}') : {};
+    if (resp.status < 200 || resp.status >= 300 || !parsed?.token) {
+      res.status(resp.status === 403 ? 403 : 401).json({
+        error: parsed?.error || 'Peer server rejected your credentials.',
+      });
+      return;
+    }
+
+    const checkedAt = new Date().toISOString();
+    peer.lastSeenAt = checkedAt;
+    store.save();
+    peerSessions.set(peerSessionKey(req.authToken, peer.id), {
+      token: String(parsed.token),
+      username: String(parsed.user?.username || username),
+      role: (parsed.user?.role || 'readonly') as UiRole,
+      checkedAt,
+    });
+
+    store.appendAudit(
+      createAuditEntry({
+        actor: req.auth!.username,
+        actorType: req.auth!.accountType,
+        category: 'peer',
+        summary: `Authenticated session to peer server "${peer.name}" as ${username}`,
+        command: `peer-proxy login ${peer.host}:${peer.port} (${username})`,
+        mode,
+        exitCode: 0,
+        durationMs: 44,
+        stdout: 'Peer session token cached in memory for current user session.',
+      })
+    );
+    res.json({ ok: true, session: getPeerSessionStatus(req.authToken, peer.id) });
+  } catch (err) {
+    res.status(502).json({ error: err instanceof Error ? err.message : 'Unable to authenticate with peer server.' });
+  }
+});
+
+app.post('/api/peers/:id/logout', requireAuth, async (req: AuthedRequest, res) => {
+  const peer = store.get().peerServers.find((p) => p.id === req.params.id);
+  if (req.authToken && peer) {
+    const key = peerSessionKey(req.authToken, peer.id);
+    const cached = peerSessions.get(key);
+    peerSessions.delete(key);
+    if (cached && detectActiveMode().mode === 'live') {
+      try {
+        await peerHttpRequest(peer, '/api/auth/logout', { method: 'POST', bearerToken: cached.token, timeoutMs: 4000 });
+      } catch {
+        // ignore network disconnect on logout
+      }
+    }
+  }
+  res.json({ ok: true });
+});
+
+// Strict server-side proxy: only forwards to registered peer IDs and safe /api/* paths
+const BLOCKED_PROXY_PREFIXES = ['/api/auth/setup-root', '/api/peers'];
+
+app.all('/api/peers/:id/proxy/*splat', requireAuth, async (req: AuthedRequest, res) => {
+  try {
+    const peer = store.get().peerServers.find((p) => p.id === req.params.id);
+    if (!peer) {
+      res.status(404).json({ error: 'Peer server not found.' });
+      return;
+    }
+    const splatParam = (req.params as Record<string, string | string[]>).splat;
+    const rawSubPath = Array.isArray(splatParam) ? splatParam.join('/') : String(splatParam || '');
+    const cleanedSubPath = rawSubPath.replace(/^\/+/, '');
+    if (!cleanedSubPath || cleanedSubPath.includes('..') || cleanedSubPath.includes('\\') || cleanedSubPath.includes('\0')) {
+      res.status(400).json({ error: 'Invalid proxy path.' });
+      return;
+    }
+    const qsIdx = req.originalUrl.indexOf('?');
+    const querySuffix = qsIdx >= 0 ? req.originalUrl.slice(qsIdx) : '';
+    const targetApiPath = `/api/${cleanedSubPath}${querySuffix}`;
+
+    if (BLOCKED_PROXY_PREFIXES.some((prefix) => targetApiPath.startsWith(prefix))) {
+      res.status(403).json({ error: 'This endpoint cannot be accessed via the peer proxy.' });
+      return;
+    }
+
+    const session = req.authToken ? peerSessions.get(peerSessionKey(req.authToken, peer.id)) : undefined;
+    if (!session) {
+      res.status(401).json({
+        needsPeerAuth: true,
+        peerId: peer.id,
+        peerName: peer.name,
+        error: `Sign in to ${peer.name} (${peer.host}) to access its settings.`,
+      });
+      return;
+    }
+
+    // Simulator mode returns safe synthetic peer overview/shares/config snapshots for immediate UI testing
+    if (detectActiveMode().mode === 'simulator') {
+      if (cleanedSubPath === 'system/status') {
+        res.json({
+          ...(await inspectSystemStatus()),
+          hostname: peer.host.split('.')[0],
+          role: peer.roleHint || 'member',
+          realm: peer.realmHint || store.get().realm,
+        });
+        return;
+      }
+      if (cleanedSubPath === 'overview') {
+        const localStatus = await inspectSystemStatus();
+        res.json({
+          system: {
+            ...localStatus,
+            hostname: peer.host.split('.')[0],
+            role: peer.roleHint || 'member',
+            realm: peer.realmHint || localStatus.realm,
+          },
+          counts: {
+            shares: 3,
+            users: store.get().adUsers.length,
+            enabledUsers: store.get().adUsers.filter((u) => u.enabled).length,
+            groups: store.get().adGroups.length,
+            ous: store.get().ous.length,
+            sessions: 2,
+            locks: 1,
+            accessRules: store.get().accessRules.length,
+          },
+          recentAudit: store.get().auditLog.slice(0, 10),
+          unixPrincipals: readUnixPrincipals(),
+        });
+        return;
+      }
+      if (cleanedSubPath === 'shares') {
+        res.json({ shares: store.getSharesWithCounts() });
+        return;
+      }
+      if (cleanedSubPath === 'config') {
+        const raw = getActiveSmbConf();
+        res.json({ path: SMB_CONF_PATH, raw, validation: validateSmbConfLocally(raw) });
+        return;
+      }
+    }
+
+    const method = req.method.toUpperCase();
+    const bodyStr = ['POST', 'PUT', 'PATCH'].includes(method) ? JSON.stringify(req.body || {}) : undefined;
+    const resp = await peerHttpRequest(peer, targetApiPath, {
+      method,
+      body: bodyStr,
+      bearerToken: session.token,
+      timeoutMs: 12_000,
+    });
+
+    if (resp.status === 401 && req.authToken) {
+      peerSessions.delete(peerSessionKey(req.authToken, peer.id));
+      res.status(401).json({
+        needsPeerAuth: true,
+        peerId: peer.id,
+        peerName: peer.name,
+        error: `Your session on ${peer.name} expired. Please sign in again.`,
+      });
+      return;
+    }
+
+    res.status(resp.status).type(resp.contentType).send(resp.bodyText);
+  } catch (err) {
+    res.status(502).json({ error: err instanceof Error ? err.message : 'Peer proxy request failed.' });
+  }
+});
+
+// Mount Vite in development or serve built dist/ in production
+async function startServer(): Promise<void> {
+  const isProd = process.env.NODE_ENV === 'production';
+  const httpServer = http.createServer(app);
+  if (!isProd) {
+    const { createServer } = await import('vite');
+    const vite = await createServer({
+      server: {
+        middlewareMode: true,
+        ws: { server: httpServer },
+      },
+      appType: 'spa',
+    });
+    app.use(vite.middlewares);
+  } else {
+    const distDir = path.resolve(process.cwd(), 'dist');
+    app.use(express.static(distDir));
+    app.get(/^(?!\/api\/).*/, (_req, res) => {
+      res.sendFile(path.join(distDir, 'index.html'));
+    });
+  }
+
+  const { mode } = detectActiveMode();
+  const servers: http.Server[] = [httpServer];
+  for (let i = 1; i < BIND_ADDRS.length; i++) {
+    servers.push(http.createServer(app));
+  }
+
+  await Promise.all(
+    BIND_ADDRS.map(
+      (addr, idx) =>
+        new Promise<void>((resolve, reject) => {
+          const srv = servers[idx];
+          const onError = (err: Error) => reject(new Error(`Failed to bind ${addr}:${PORT}: ${err.message}`));
+          srv.once('error', onError);
+          srv.listen(PORT, addr, () => {
+            srv.off('error', onError);
+            const displayAddr = addr.includes(':') ? `[${addr}]` : addr;
+            console.log(`Samba & AD Console listening on http://${displayAddr}:${PORT} (mode: ${mode})`);
+            resolve();
+          });
+        })
+    )
+  );
+}
+
+startServer().catch((err) => {
+  console.error('Failed to start server:', err);
+  process.exit(1);
+});

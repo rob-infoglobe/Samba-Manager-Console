@@ -1,0 +1,999 @@
+import crypto from 'node:crypto';
+import fs from 'node:fs';
+import os from 'node:os';
+import path from 'node:path';
+import type {
+  AdGroup,
+  AdmxBackupRecord,
+  AdUser,
+  AuditCategory,
+  AuditEntry,
+  DnsBackend,
+  OrganizationalUnit,
+  PeerServer,
+  SambaRole,
+  ServiceStatus,
+  SmbLock,
+  SmbShare,
+  SmbSession,
+  SysvolSyncRun,
+  UiAccessRule,
+} from '../src/types.ts';
+import {
+  buildAdDcConf,
+  buildDefaultStandaloneConf,
+  buildMemberConf,
+  detectConfigFromSmbConf,
+} from './smbConf.ts';
+import {
+  hashPassword,
+  makeRootCapabilities,
+  type PasswordHashRecord,
+  realmToBaseDn,
+} from './validation.ts';
+
+export interface StoredUnixUser {
+  username: string;
+  displayName: string;
+  groups: string[];
+  passwordHash: PasswordHashRecord;
+}
+
+export interface PersistedState {
+  version: number;
+  hostname: string;
+  role: SambaRole;
+  realm: string | null;
+  workgroup: string;
+  baseDn: string | null;
+  domainSid: string | null;
+  dnsBackend: DnsBackend | null;
+  dnsForwarder: string | null;
+  targetDc: string | null;
+  site: string | null;
+  detectedAt: string;
+  smbConf: string;
+  rootPasswordHash: PasswordHashRecord | null;
+  unixUsers: StoredUnixUser[];
+  adUserPasswords: Record<string, PasswordHashRecord>;
+  adUsers: AdUser[];
+  adGroups: AdGroup[];
+  ous: OrganizationalUnit[];
+  accessRules: UiAccessRule[];
+  sessions: SmbSession[];
+  locks: SmbLock[];
+  auditLog: AuditEntry[];
+  services: ServiceStatus[];
+  domainAdminsRuleInitialized?: boolean;
+  admxBackups: AdmxBackupRecord[];
+  sysvolRuns: SysvolSyncRun[];
+  peerServers: PeerServer[];
+  simPolicyDefs?: Record<string, { size: number; mtime: string; version: string }>;
+  simSysvolFiles?: {
+    local: Record<string, { size: number; mtime: string }>;
+    peers: Record<string, Record<string, { size: number; mtime: string }>>;
+  };
+}
+
+const DATA_DIR = path.resolve(process.cwd(), 'data');
+const STATE_FILE = path.resolve(DATA_DIR, 'samba-state.json');
+
+function createInitialState(): PersistedState {
+  const hostname = os.hostname() || 'samba-host-01';
+  const now = new Date().toISOString();
+  const smbConf = buildDefaultStandaloneConf(hostname);
+
+  return {
+    version: 1,
+    hostname,
+    role: 'standalone',
+    realm: null,
+    workgroup: 'WORKGROUP',
+    baseDn: null,
+    domainSid: null,
+    dnsBackend: null,
+    dnsForwarder: null,
+    targetDc: null,
+    site: null,
+    detectedAt: now,
+    smbConf,
+    rootPasswordHash: null,
+    unixUsers: [],
+    adUserPasswords: {},
+    adUsers: [],
+    adGroups: [],
+    ous: [],
+    accessRules: [],
+    sessions: [
+      {
+        pid: 1842,
+        username: 'shareuser',
+        group: 'sambashare',
+        machine: 'ws-ops-14',
+        clientIp: '10.20.4.114',
+        protocol: 'SMB3_11',
+        encryption: 'AES-128-GCM',
+        signing: 'AES-128-CMAC',
+        shareNames: ['shared'],
+        connectedAt: new Date(Date.now() - 42 * 60 * 1000).toISOString(),
+      },
+    ],
+    locks: [
+      {
+        id: 'lock-init-1',
+        pid: 1842,
+        username: 'shareuser',
+        share: 'shared',
+        filePath: 'operations/q4-capacity-plan.xlsx',
+        denyMode: 'DENY_NONE',
+        accessMode: '0x12019f',
+        rwMode: 'RDWR',
+        oplock: 'LEASE(RWH)',
+        openedAt: new Date(Date.now() - 18 * 60 * 1000).toISOString(),
+      },
+    ],
+    auditLog: [
+      {
+        id: `aud-${crypto.randomUUID().slice(0, 8)}`,
+        timestamp: now,
+        actor: 'system',
+        actorType: 'system',
+        category: 'system',
+        summary: 'Detected fresh standalone Samba configuration on startup',
+        command: 'testparm -s /etc/samba/smb.conf',
+        mode: 'simulator',
+        exitCode: 0,
+        durationMs: 24,
+        stdout: 'Loaded services file OK.\nServer role: ROLE_STANDALONE',
+        stderr: '',
+      },
+    ],
+    services: [
+      {
+        name: 'smbd',
+        label: 'SMB File Server (smbd)',
+        active: true,
+        enabled: true,
+        description: 'Serves SMB2/SMB3 shares, authentication, and file locking.',
+      },
+      {
+        name: 'nmbd',
+        label: 'NetBIOS Name Server (nmbd)',
+        active: true,
+        enabled: true,
+        description: 'Provides NetBIOS name resolution and workgroup browsing.',
+      },
+      {
+        name: 'winbind',
+        label: 'Winbind Daemon',
+        active: false,
+        enabled: false,
+        description: 'Activates once joined to an Active Directory domain.',
+      },
+    ],
+    admxBackups: [],
+    sysvolRuns: [],
+    peerServers: [],
+  };
+}
+
+export class StateStore {
+  private state: PersistedState;
+
+  constructor() {
+    this.state = this.load();
+  }
+
+  private load(): PersistedState {
+    try {
+      if (fs.existsSync(STATE_FILE)) {
+        const raw = fs.readFileSync(STATE_FILE, 'utf8');
+        const parsed = JSON.parse(raw) as PersistedState;
+        if (parsed && typeof parsed === 'object' && parsed.version === 1) {
+          if (!Array.isArray(parsed.admxBackups)) parsed.admxBackups = [];
+          if (!Array.isArray(parsed.sysvolRuns)) parsed.sysvolRuns = [];
+          if (!Array.isArray(parsed.peerServers)) parsed.peerServers = [];
+          return parsed;
+        }
+      }
+    } catch {
+      // fall through and regenerate clean state
+    }
+    const initial = createInitialState();
+    this.save(initial);
+    return initial;
+  }
+
+  get(): PersistedState {
+    return this.state;
+  }
+
+  save(next?: PersistedState): PersistedState {
+    if (next) this.state = next;
+    fs.mkdirSync(DATA_DIR, { recursive: true });
+    const tmp = `${STATE_FILE}.tmp`;
+    fs.writeFileSync(tmp, JSON.stringify(this.state, null, 2), { mode: 0o600 });
+    fs.renameSync(tmp, STATE_FILE);
+    return this.state;
+  }
+
+  appendAudit(entry: Omit<AuditEntry, 'id' | 'timestamp'>): AuditEntry {
+    const record: AuditEntry = {
+      id: `aud-${crypto.randomUUID().slice(0, 8)}`,
+      timestamp: new Date().toISOString(),
+      ...entry,
+    };
+    this.state.auditLog.unshift(record);
+    if (this.state.auditLog.length > 500) {
+      this.state.auditLog = this.state.auditLog.slice(0, 500);
+    }
+    this.save();
+    return record;
+  }
+
+  getSharesWithCounts(): SmbShare[] {
+    const detected = detectConfigFromSmbConf(this.state.smbConf);
+    return detected.shares.map((share) => ({
+      ...share,
+      activeConnections: this.state.sessions.filter((s) =>
+        s.shareNames.some((n) => n.toLowerCase() === share.name.toLowerCase())
+      ).length,
+    }));
+  }
+
+  seedProvisionedDomain(params: {
+    realm: string;
+    workgroup: string;
+    dnsBackend: DnsBackend;
+    dnsForwarder?: string;
+    useRfc2307: boolean;
+    adminPassword: string;
+    targetDc?: string | null;
+    site?: string | null;
+    isAdditionalDc?: boolean;
+  }): void {
+    const realmUpper = params.realm.toUpperCase();
+    const realmLower = params.realm.toLowerCase();
+    const workgroup = params.workgroup.toUpperCase();
+    const baseDn = realmToBaseDn(realmUpper);
+    const now = new Date().toISOString();
+    const existingShares = detectConfigFromSmbConf(this.state.smbConf).shares;
+    const sidParts = [
+      Math.floor(100000000 + Math.random() * 899999999),
+      Math.floor(100000000 + Math.random() * 899999999),
+      Math.floor(100000000 + Math.random() * 899999999),
+    ];
+
+    this.state.role = 'ad_dc';
+    this.state.realm = realmUpper;
+    this.state.workgroup = workgroup;
+    this.state.baseDn = baseDn;
+    this.state.domainSid = `S-1-5-21-${sidParts.join('-')}`;
+    this.state.dnsBackend = params.dnsBackend;
+    this.state.dnsForwarder = params.dnsForwarder || null;
+    this.state.targetDc = params.isAdditionalDc ? params.targetDc || null : null;
+    this.state.site = params.site || 'Default-First-Site-Name';
+    this.state.detectedAt = now;
+    this.state.smbConf = buildAdDcConf({
+      hostname: this.state.hostname,
+      realm: realmUpper,
+      workgroup,
+      dnsBackend: params.dnsBackend,
+      dnsForwarder: params.dnsForwarder,
+      useRfc2307: params.useRfc2307,
+      existingShares,
+    });
+
+    const usersContainer = `CN=Users,${baseDn}`;
+    const deptOu = `OU=Departments,${baseDn}`;
+    const engOu = `OU=Engineering,${deptOu}`;
+    const opsOu = `OU=Operations,${deptOu}`;
+    const svcOu = `OU=Service Accounts,${baseDn}`;
+
+    this.state.ous = [
+      {
+        id: 'ou-domain-controllers',
+        dn: `OU=Domain Controllers,${baseDn}`,
+        name: 'Domain Controllers',
+        parentDn: baseDn,
+        description: 'Default container for domain controllers',
+        builtIn: true,
+        createdAt: now,
+      },
+      {
+        id: 'ou-departments',
+        dn: deptOu,
+        name: 'Departments',
+        parentDn: baseDn,
+        description: 'Company organizational units and user accounts',
+        builtIn: false,
+        createdAt: now,
+      },
+      {
+        id: 'ou-engineering',
+        dn: engOu,
+        name: 'Engineering',
+        parentDn: deptOu,
+        description: 'Platform and infrastructure engineers',
+        builtIn: false,
+        createdAt: now,
+      },
+      {
+        id: 'ou-operations',
+        dn: opsOu,
+        name: 'Operations',
+        parentDn: deptOu,
+        description: 'IT operations and helpdesk staff',
+        builtIn: false,
+        createdAt: now,
+      },
+      {
+        id: 'ou-service-accounts',
+        dn: svcOu,
+        name: 'Service Accounts',
+        parentDn: baseDn,
+        description: 'Non-interactive application and backup accounts',
+        builtIn: false,
+        createdAt: now,
+      },
+    ];
+
+    this.state.adGroups = [
+      {
+        id: 'grp-domain-admins',
+        dn: `CN=Domain Admins,${usersContainer}`,
+        samAccountName: 'Domain Admins',
+        displayName: 'Domain Admins',
+        description: 'Designated administrators of the domain',
+        groupType: 'security',
+        groupScope: 'global',
+        gidNumber: params.useRfc2307 ? '10512' : '',
+        ouDn: usersContainer,
+        members: ['Administrator'],
+        builtIn: true,
+        createdAt: now,
+      },
+      {
+        id: 'grp-domain-users',
+        dn: `CN=Domain Users,${usersContainer}`,
+        samAccountName: 'Domain Users',
+        displayName: 'Domain Users',
+        description: 'All domain users',
+        groupType: 'security',
+        groupScope: 'global',
+        gidNumber: params.useRfc2307 ? '10513' : '',
+        ouDn: usersContainer,
+        members: ['Administrator', 'mchen', 'jpatel'],
+        builtIn: true,
+        createdAt: now,
+      },
+      {
+        id: 'grp-server-operators',
+        dn: `CN=Server Operators,${usersContainer}`,
+        samAccountName: 'Server Operators',
+        displayName: 'Server Operators',
+        description: 'Members can administer domain servers and shares',
+        groupType: 'security',
+        groupScope: 'domain_local',
+        gidNumber: params.useRfc2307 ? '10549' : '',
+        ouDn: usersContainer,
+        members: ['jpatel'],
+        builtIn: true,
+        createdAt: now,
+      },
+      {
+        id: 'grp-samba-web-admins',
+        dn: `CN=Samba Web Admins,${opsOu}`,
+        samAccountName: 'Samba Web Admins',
+        displayName: 'Samba Web Admins',
+        description: 'Delegated AD group for Samba console administration',
+        groupType: 'security',
+        groupScope: 'global',
+        gidNumber: params.useRfc2307 ? '11001' : '',
+        ouDn: opsOu,
+        members: ['Administrator', 'mchen'],
+        builtIn: false,
+        createdAt: now,
+      },
+      {
+        id: 'grp-engineering-staff',
+        dn: `CN=Engineering Staff,${engOu}`,
+        samAccountName: 'Engineering Staff',
+        displayName: 'Engineering Staff',
+        description: 'Access to engineering file shares',
+        groupType: 'security',
+        groupScope: 'global',
+        gidNumber: params.useRfc2307 ? '11002' : '',
+        ouDn: engOu,
+        members: ['mchen'],
+        builtIn: false,
+        createdAt: now,
+      },
+    ];
+
+    this.state.adUsers = [
+      {
+        id: 'usr-administrator',
+        dn: `CN=Administrator,${usersContainer}`,
+        samAccountName: 'Administrator',
+        userPrincipalName: `Administrator@${realmLower}`,
+        firstName: 'Domain',
+        lastName: 'Administrator',
+        displayName: 'Administrator',
+        email: `admin@${realmLower}`,
+        description: 'Built-in account for administering the domain',
+        title: 'Domain Administrator',
+        department: 'IT Infrastructure',
+        company: workgroup,
+        office: 'Core Datacenter',
+        telephoneNumber: '',
+        mobile: '',
+        streetAddress: '',
+        city: '',
+        state: '',
+        postalCode: '',
+        country: 'US',
+        profilePath: '',
+        scriptPath: '',
+        homeDrive: 'H:',
+        homeDirectory: `\\\\${this.state.hostname}\\homes\\Administrator`,
+        uidNumber: params.useRfc2307 ? '10500' : '',
+        gidNumber: params.useRfc2307 ? '10513' : '',
+        loginShell: params.useRfc2307 ? '/bin/bash' : '',
+        unixHomeDirectory: params.useRfc2307 ? '/home/Administrator' : '',
+        enabled: true,
+        lockedOut: false,
+        mustChangePassword: false,
+        cannotChangePassword: false,
+        passwordNeverExpires: true,
+        accountExpires: '',
+        ouDn: usersContainer,
+        primaryGroup: 'Domain Users',
+        memberOf: ['Domain Admins', 'Domain Users', 'Samba Web Admins'],
+        lastLogon: now,
+        createdAt: now,
+      },
+      {
+        id: 'usr-mchen',
+        dn: `CN=Maya Chen,${engOu}`,
+        samAccountName: 'mchen',
+        userPrincipalName: `mchen@${realmLower}`,
+        firstName: 'Maya',
+        lastName: 'Chen',
+        displayName: 'Maya Chen',
+        email: `mchen@${realmLower}`,
+        description: 'Senior Systems Engineer',
+        title: 'Senior Systems Engineer',
+        department: 'Engineering',
+        company: workgroup,
+        office: 'Seattle HQ',
+        telephoneNumber: '+1-206-555-0142',
+        mobile: '+1-206-555-0198',
+        streetAddress: '400 Pine St',
+        city: 'Seattle',
+        state: 'WA',
+        postalCode: '98101',
+        country: 'US',
+        profilePath: `\\\\${this.state.hostname}\\profiles\\mchen`,
+        scriptPath: 'logon.bat',
+        homeDrive: 'H:',
+        homeDirectory: `\\\\${this.state.hostname}\\homes\\mchen`,
+        uidNumber: params.useRfc2307 ? '10510' : '',
+        gidNumber: params.useRfc2307 ? '10513' : '',
+        loginShell: params.useRfc2307 ? '/bin/bash' : '',
+        unixHomeDirectory: params.useRfc2307 ? `/home/${realmLower}/mchen` : '',
+        enabled: true,
+        lockedOut: false,
+        mustChangePassword: false,
+        cannotChangePassword: false,
+        passwordNeverExpires: false,
+        accountExpires: '',
+        ouDn: engOu,
+        primaryGroup: 'Domain Users',
+        memberOf: ['Domain Users', 'Engineering Staff', 'Samba Web Admins'],
+        lastLogon: new Date(Date.now() - 2 * 3600 * 1000).toISOString(),
+        createdAt: now,
+      },
+      {
+        id: 'usr-jpatel',
+        dn: `CN=Jatin Patel,${opsOu}`,
+        samAccountName: 'jpatel',
+        userPrincipalName: `jpatel@${realmLower}`,
+        firstName: 'Jatin',
+        lastName: 'Patel',
+        displayName: 'Jatin Patel',
+        email: `jpatel@${realmLower}`,
+        description: 'Storage and File Services Operator',
+        title: 'Infrastructure Operator',
+        department: 'Operations',
+        company: workgroup,
+        office: 'Austin Branch',
+        telephoneNumber: '+1-512-555-0181',
+        mobile: '',
+        streetAddress: '120 Congress Ave',
+        city: 'Austin',
+        state: 'TX',
+        postalCode: '78701',
+        country: 'US',
+        profilePath: '',
+        scriptPath: '',
+        homeDrive: 'H:',
+        homeDirectory: `\\\\${this.state.hostname}\\homes\\jpatel`,
+        uidNumber: params.useRfc2307 ? '10511' : '',
+        gidNumber: params.useRfc2307 ? '10513' : '',
+        loginShell: params.useRfc2307 ? '/bin/bash' : '',
+        unixHomeDirectory: params.useRfc2307 ? `/home/${realmLower}/jpatel` : '',
+        enabled: true,
+        lockedOut: false,
+        mustChangePassword: false,
+        cannotChangePassword: false,
+        passwordNeverExpires: false,
+        accountExpires: '',
+        ouDn: opsOu,
+        primaryGroup: 'Domain Users',
+        memberOf: ['Domain Users', 'Server Operators'],
+        lastLogon: new Date(Date.now() - 19 * 3600 * 1000).toISOString(),
+        createdAt: now,
+      },
+    ];
+
+    this.state.adUserPasswords = {
+      administrator: hashPassword(params.adminPassword),
+    };
+
+    if (this.state.accessRules.length === 0) {
+      this.state.accessRules = [
+        {
+          id: 'rbac-domain-admins',
+          groupName: 'Domain Admins',
+          groupDn: `CN=Domain Admins,${usersContainer}`,
+          role: 'admin',
+          capabilities: makeRootCapabilities(),
+          description: 'Default full Web UI access for Active Directory Domain Admins.',
+          enabled: true,
+          createdBy: 'system',
+          updatedAt: now,
+        },
+      ];
+      this.state.domainAdminsRuleInitialized = true;
+    }
+
+    this.state.services = [
+      {
+        name: 'samba-ad-dc',
+        label: 'Samba AD DC',
+        active: true,
+        enabled: true,
+        description: 'Active Directory domain services, Kerberos KDC, LDAP, and internal DNS.',
+      },
+    ];
+
+    this.state.sessions = [
+      {
+        pid: 4108,
+        username: `${workgroup}\\mchen`,
+        group: `${workgroup}\\Domain Users`,
+        machine: 'eng-laptop-07',
+        clientIp: '10.20.12.48',
+        protocol: 'SMB3_11',
+        encryption: 'AES-128-GCM',
+        signing: 'AES-128-CMAC',
+        shareNames: ['shared', 'netlogon'],
+        connectedAt: new Date(Date.now() - 15 * 60 * 1000).toISOString(),
+      },
+      {
+        pid: 4192,
+        username: `${workgroup}\\jpatel`,
+        group: `${workgroup}\\Server Operators`,
+        machine: 'ops-desk-03',
+        clientIp: '10.20.8.22',
+        protocol: 'SMB3_11',
+        encryption: 'AES-128-GCM',
+        signing: 'AES-128-CMAC',
+        shareNames: ['sysvol'],
+        connectedAt: new Date(Date.now() - 8 * 60 * 1000).toISOString(),
+      },
+    ];
+
+    this.state.locks = [
+      {
+        id: 'lock-ad-1',
+        pid: 4108,
+        username: `${workgroup}\\mchen`,
+        share: 'shared',
+        filePath: 'architecture/smb-acl-spec.docx',
+        denyMode: 'DENY_WRITE',
+        accessMode: '0x12019f',
+        rwMode: 'RDWR',
+        oplock: 'LEASE(RWH)',
+        openedAt: new Date(Date.now() - 11 * 60 * 1000).toISOString(),
+      },
+      {
+        id: 'lock-ad-2',
+        pid: 4192,
+        username: `${workgroup}\\jpatel`,
+        share: 'sysvol',
+        filePath: `${realmLower}/Policies/{31B2F340-016D-11D2-945F-00C04FB984F9}/GPT.INI`,
+        denyMode: 'DENY_NONE',
+        accessMode: '0x120089',
+        rwMode: 'RDONLY',
+        oplock: 'LEASE(RH)',
+        openedAt: new Date(Date.now() - 5 * 60 * 1000).toISOString(),
+      },
+    ];
+
+    this.save();
+  }
+
+  seedJoinedMember(params: {
+    realm: string;
+    workgroup: string;
+    targetDc: string;
+    site?: string;
+  }): void {
+    const realmUpper = params.realm.toUpperCase();
+    const realmLower = params.realm.toLowerCase();
+    const workgroup = params.workgroup.toUpperCase();
+    const baseDn = realmToBaseDn(realmUpper);
+    const now = new Date().toISOString();
+    const existingShares = detectConfigFromSmbConf(this.state.smbConf).shares;
+
+    this.state.role = 'member';
+    this.state.realm = realmUpper;
+    this.state.workgroup = workgroup;
+    this.state.baseDn = baseDn;
+    this.state.domainSid = `S-1-5-21-3192481022-918237401-441028311`;
+    this.state.dnsBackend = 'NONE';
+    this.state.dnsForwarder = null;
+    this.state.targetDc = params.targetDc;
+    this.state.site = params.site || 'Default-First-Site-Name';
+    this.state.detectedAt = now;
+    this.state.smbConf = buildMemberConf({
+      hostname: this.state.hostname,
+      realm: realmUpper,
+      workgroup,
+      existingShares,
+    });
+
+    const usersContainer = `CN=Users,${baseDn}`;
+    this.state.ous = [
+      {
+        id: 'ou-users',
+        dn: `OU=Corporate Users,${baseDn}`,
+        name: 'Corporate Users',
+        parentDn: baseDn,
+        description: 'Remote AD users discovered via LDAP/winbind',
+        builtIn: false,
+        createdAt: now,
+      },
+    ];
+    this.state.adGroups = [
+      {
+        id: 'grp-domain-admins',
+        dn: `CN=Domain Admins,${usersContainer}`,
+        samAccountName: 'Domain Admins',
+        displayName: 'Domain Admins',
+        description: 'Remote Active Directory domain administrators',
+        groupType: 'security',
+        groupScope: 'global',
+        gidNumber: '',
+        ouDn: usersContainer,
+        members: ['Administrator'],
+        builtIn: true,
+        createdAt: now,
+      },
+      {
+        id: 'grp-domain-users',
+        dn: `CN=Domain Users,${usersContainer}`,
+        samAccountName: 'Domain Users',
+        displayName: 'Domain Users',
+        description: 'All remote Active Directory users',
+        groupType: 'security',
+        groupScope: 'global',
+        gidNumber: '',
+        ouDn: usersContainer,
+        members: ['Administrator', 'mchen'],
+        builtIn: true,
+        createdAt: now,
+      },
+      {
+        id: 'grp-server-operators',
+        dn: `CN=Server Operators,${usersContainer}`,
+        samAccountName: 'Server Operators',
+        displayName: 'Server Operators',
+        description: 'Storage and share operators',
+        groupType: 'security',
+        groupScope: 'domain_local',
+        gidNumber: '',
+        ouDn: usersContainer,
+        members: ['jpatel'],
+        builtIn: true,
+        createdAt: now,
+      },
+    ];
+    this.state.adUsers = [
+      {
+        id: 'usr-administrator',
+        dn: `CN=Administrator,${usersContainer}`,
+        samAccountName: 'Administrator',
+        userPrincipalName: `Administrator@${realmLower}`,
+        firstName: 'Domain',
+        lastName: 'Administrator',
+        displayName: 'Administrator',
+        email: `admin@${realmLower}`,
+        description: 'Remote AD Administrator',
+        title: 'Domain Admin',
+        department: 'IT',
+        company: workgroup,
+        office: '',
+        telephoneNumber: '',
+        mobile: '',
+        streetAddress: '',
+        city: '',
+        state: '',
+        postalCode: '',
+        country: '',
+        profilePath: '',
+        scriptPath: '',
+        homeDrive: '',
+        homeDirectory: '',
+        uidNumber: '',
+        gidNumber: '',
+        loginShell: '',
+        unixHomeDirectory: '',
+        enabled: true,
+        lockedOut: false,
+        mustChangePassword: false,
+        cannotChangePassword: false,
+        passwordNeverExpires: true,
+        accountExpires: '',
+        ouDn: usersContainer,
+        primaryGroup: 'Domain Users',
+        memberOf: ['Domain Admins', 'Domain Users'],
+        lastLogon: now,
+        createdAt: now,
+      },
+    ];
+    this.state.accessRules = [
+      {
+        id: 'rbac-domain-admins',
+        groupName: 'Domain Admins',
+        groupDn: `CN=Domain Admins,${usersContainer}`,
+        role: 'admin',
+        capabilities: makeRootCapabilities(),
+        description: 'Default full Web UI access for Active Directory Domain Admins.',
+        enabled: true,
+        createdBy: 'system',
+        updatedAt: now,
+      },
+    ];
+    this.state.domainAdminsRuleInitialized = true;
+    this.state.services = [
+      {
+        name: 'smbd',
+        label: 'SMB File Server (smbd)',
+        active: true,
+        enabled: true,
+        description: 'Serves SMB2/SMB3 shares with AD Kerberos authentication.',
+      },
+      {
+        name: 'nmbd',
+        label: 'NetBIOS Name Server (nmbd)',
+        active: true,
+        enabled: true,
+        description: 'Provides NetBIOS name resolution.',
+      },
+      {
+        name: 'winbind',
+        label: 'Winbind Daemon',
+        active: true,
+        enabled: true,
+        description: `Connected to ${params.targetDc} (${realmUpper}).`,
+      },
+    ];
+    this.save();
+  }
+
+  resetToStandalone(): void {
+    const now = new Date().toISOString();
+    this.state.role = 'standalone';
+    this.state.realm = null;
+    this.state.workgroup = 'WORKGROUP';
+    this.state.baseDn = null;
+    this.state.domainSid = null;
+    this.state.dnsBackend = null;
+    this.state.dnsForwarder = null;
+    this.state.targetDc = null;
+    this.state.site = null;
+    this.state.detectedAt = now;
+    this.state.smbConf = buildDefaultStandaloneConf(this.state.hostname);
+    this.state.adUsers = [];
+    this.state.adGroups = [];
+    this.state.ous = [];
+    this.state.adUserPasswords = {};
+    this.state.accessRules = [];
+    this.state.domainAdminsRuleInitialized = false;
+    this.state.services = [
+      {
+        name: 'smbd',
+        label: 'SMB File Server (smbd)',
+        active: true,
+        enabled: true,
+        description: 'Serves SMB2/SMB3 shares and file locking.',
+      },
+      {
+        name: 'nmbd',
+        label: 'NetBIOS Name Server (nmbd)',
+        active: true,
+        enabled: true,
+        description: 'Provides NetBIOS name resolution.',
+      },
+      {
+        name: 'winbind',
+        label: 'Winbind Daemon',
+        active: false,
+        enabled: false,
+        description: 'Activates once joined to an Active Directory domain.',
+      },
+    ];
+    this.state.simPolicyDefs = undefined;
+    this.state.simSysvolFiles = undefined;
+    this.save();
+  }
+
+  ensureSimulatorPolicySeed(): void {
+    const realmLower = (this.state.realm || 'corp.example.com').toLowerCase();
+    const now = Date.now();
+    const isoDaysAgo = (days: number, hrs = 0) =>
+      new Date(now - days * 86400_000 - hrs * 3600_000).toISOString();
+
+    let changed = false;
+    if (!this.state.simPolicyDefs || Object.keys(this.state.simPolicyDefs).length === 0) {
+      this.state.simPolicyDefs = {
+        'PolicyDefinitions/WindowsExplorer.admx': { size: 94210, mtime: isoDaysAgo(180), version: '10.0.22621.1' },
+        'PolicyDefinitions/en-US/WindowsExplorer.adml': { size: 142880, mtime: isoDaysAgo(180), version: '10.0.22621.1' },
+        'PolicyDefinitions/WindowsDefender.admx': { size: 168420, mtime: isoDaysAgo(210), version: '10.0.22621.1' },
+        'PolicyDefinitions/en-US/WindowsDefender.adml': { size: 234910, mtime: isoDaysAgo(210), version: '10.0.22621.1' },
+        'PolicyDefinitions/ControlPanel.admx': { size: 32140, mtime: isoDaysAgo(90), version: '10.0.26100.2' },
+        'PolicyDefinitions/en-US/ControlPanel.adml': { size: 48620, mtime: isoDaysAgo(90), version: '10.0.26100.2' },
+        'PolicyDefinitions/CustomCorp.admx': { size: 11420, mtime: isoDaysAgo(5), version: '1.4.0.0' },
+        'PolicyDefinitions/en-US/CustomCorp.adml': { size: 15890, mtime: isoDaysAgo(5), version: '1.4.0.0' },
+      };
+      changed = true;
+    }
+
+    if (!this.state.simSysvolFiles) {
+      const peer1Fqdn = `dc02.${realmLower}`;
+      const peer2Fqdn = `dc03.${realmLower}`;
+      const baseFiles: Record<string, { size: number; mtime: string }> = {
+        [`${realmLower}/Policies/{31B2F340-016D-11D2-945F-00C04FB984F9}/GPT.INI`]: {
+          size: 59,
+          mtime: isoDaysAgo(3, 2),
+        },
+        [`${realmLower}/Policies/{31B2F340-016D-11D2-945F-00C04FB984F9}/MACHINE/Registry.pol`]: {
+          size: 4096,
+          mtime: isoDaysAgo(3, 2),
+        },
+        [`${realmLower}/Policies/{6AC1786C-016F-11D2-945F-00C04FB984F9}/GPT.INI`]: {
+          size: 61,
+          mtime: isoDaysAgo(14),
+        },
+        [`${realmLower}/Policies/{6AC1786C-016F-11D2-945F-00C04FB984F9}/MACHINE/Microsoft/Windows NT/SecEdit/GptTmpl.inf`]: {
+          size: 2840,
+          mtime: isoDaysAgo(14),
+        },
+        [`${realmLower}/Policies/PolicyDefinitions/WindowsExplorer.admx`]: {
+          size: 94210,
+          mtime: isoDaysAgo(180),
+        },
+        [`${realmLower}/Policies/PolicyDefinitions/en-US/WindowsExplorer.adml`]: {
+          size: 142880,
+          mtime: isoDaysAgo(180),
+        },
+        [`${realmLower}/scripts/logon.bat`]: {
+          size: 642,
+          mtime: isoDaysAgo(2, 1),
+        },
+      };
+
+      const localCopy = {
+        ...baseFiles,
+        [`${realmLower}/Policies/{8F3A1120-209A-4D55-A021-9A2B1C3D4E5F}/GPT.INI`]: {
+          size: 64,
+          mtime: isoDaysAgo(0, 4),
+        },
+        [`${realmLower}/Policies/{8F3A1120-209A-4D55-A021-9A2B1C3D4E5F}/USER/Registry.pol`]: {
+          size: 1840,
+          mtime: isoDaysAgo(0, 4),
+        },
+      };
+
+      const peer1Copy = {
+        ...baseFiles,
+        [`${realmLower}/Policies/{31B2F340-016D-11D2-945F-00C04FB984F9}/GPT.INI`]: {
+          size: 63,
+          mtime: isoDaysAgo(0, 1),
+        },
+        [`${realmLower}/Policies/{31B2F340-016D-11D2-945F-00C04FB984F9}/MACHINE/Registry.pol`]: {
+          size: 4612,
+          mtime: isoDaysAgo(0, 1),
+        },
+        [`${realmLower}/scripts/map-drives.ps1`]: {
+          size: 1924,
+          mtime: isoDaysAgo(1, 5),
+        },
+      };
+
+      const peer2Copy = {
+        ...baseFiles,
+        [`${realmLower}/scripts/logon.bat`]: {
+          size: 598,
+          mtime: isoDaysAgo(10),
+        },
+        [`${realmLower}/Policies/PolicyDefinitions/WindowsDefender.admx`]: {
+          size: 171200,
+          mtime: isoDaysAgo(1, 2),
+        },
+      };
+
+      this.state.simSysvolFiles = {
+        local: localCopy,
+        peers: {
+          [peer1Fqdn]: peer1Copy,
+          [peer2Fqdn]: peer2Copy,
+        },
+      };
+      changed = true;
+    }
+
+    if (changed) this.save();
+  }
+
+  syncMemberships(userSam: string, desiredGroups: string[]): void {
+    const lowerUser = userSam.toLowerCase();
+    const desiredLower = new Set(desiredGroups.map((g) => g.toLowerCase()));
+    const resolvedNames: string[] = [];
+
+    for (const grp of this.state.adGroups) {
+      const wantMember = desiredLower.has(grp.samAccountName.toLowerCase());
+      const hasMember = grp.members.some((m) => m.toLowerCase() === lowerUser);
+      if (wantMember) {
+        resolvedNames.push(grp.samAccountName);
+        if (!hasMember) grp.members.push(userSam);
+      } else if (hasMember) {
+        grp.members = grp.members.filter((m) => m.toLowerCase() !== lowerUser);
+      }
+    }
+
+    const user = this.state.adUsers.find((u) => u.samAccountName.toLowerCase() === lowerUser);
+    if (user) {
+      user.memberOf = resolvedNames;
+    }
+  }
+}
+
+export function createAuditEntry(params: {
+  actor: string;
+  actorType: 'unix' | 'ad' | 'system';
+  category: AuditCategory;
+  summary: string;
+  command: string;
+  mode: 'live' | 'simulator';
+  exitCode: number;
+  durationMs: number;
+  stdout?: string;
+  stderr?: string;
+}): Omit<AuditEntry, 'id' | 'timestamp'> {
+  return {
+    actor: params.actor,
+    actorType: params.actorType,
+    category: params.category,
+    summary: params.summary,
+    command: params.command,
+    mode: params.mode,
+    exitCode: params.exitCode,
+    durationMs: params.durationMs,
+    stdout: params.stdout ?? '',
+    stderr: params.stderr ?? '',
+  };
+}

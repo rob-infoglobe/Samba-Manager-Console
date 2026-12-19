@@ -1,0 +1,339 @@
+/**
+ * @license
+ * SPDX-License-Identifier: Apache-2.0
+ */
+
+import { useCallback, useEffect, useState } from 'react';
+import type { AuthUser, OverviewPayload, PeerSessionStatus, SystemStatus, ViewId } from './types.ts';
+import {
+  apiFetch,
+  setActivePeer,
+  setAuthToken,
+  setPeerAuthRequiredHandler,
+  setUnauthorizedHandler,
+} from './api.ts';
+import { AppShell } from './components/AppShell.tsx';
+import { LoginView } from './components/LoginView.tsx';
+import { OverviewView } from './components/OverviewView.tsx';
+import { DomainSetupView } from './components/DomainSetupView.tsx';
+import { SharesView } from './components/SharesView.tsx';
+import { UsersView } from './components/UsersView.tsx';
+import { GroupsView } from './components/GroupsView.tsx';
+import { OuTreeView } from './components/OuTreeView.tsx';
+import { PolicySysvolView } from './components/PolicySysvolView.tsx';
+import { AccessControlView } from './components/AccessControlView.tsx';
+import { ConfigView } from './components/ConfigView.tsx';
+import { SessionsView } from './components/SessionsView.tsx';
+import { AuditLogView } from './components/AuditLogView.tsx';
+import { SettingsView, type PeerWithSession } from './components/SettingsView.tsx';
+import { ChangePasswordModal } from './components/ChangePasswordModal.tsx';
+import { PeerAuthModal } from './components/PeerAuthModal.tsx';
+import { NoticeBanner } from './components/UiPrimitives.tsx';
+
+export default function App() {
+  const [status, setStatus] = useState<SystemStatus | null>(null);
+  const [localHostname, setLocalHostname] = useState('');
+  const [user, setUser] = useState<AuthUser | null>(null);
+  const [overview, setOverview] = useState<OverviewPayload | null>(null);
+  const [activeView, setActiveView] = useState<ViewId>('overview');
+  const [bootError, setBootError] = useState<string | null>(null);
+  const [redetecting, setRedetecting] = useState(false);
+  const [toast, setToast] = useState<string | null>(null);
+
+  // User Settings (change password) & multi-server state
+  const [passwordModalOpen, setPasswordModalOpen] = useState(false);
+  const [peers, setPeers] = useState<PeerWithSession[]>([]);
+  const [activePeerState, setActivePeerState] = useState<PeerWithSession | null>(null);
+  const [peerAuthPrompt, setPeerAuthPrompt] = useState<{
+    open: boolean;
+    peerId: string | null;
+    peerName: string;
+    error: string | null;
+    switchOnSuccess: boolean;
+  }>({ open: false, peerId: null, peerName: '', error: null, switchOnSuccess: false });
+
+  const showToast = useCallback((msg: string) => {
+    setToast(msg);
+  }, []);
+
+  useEffect(() => {
+    if (!toast) return;
+    const t = window.setTimeout(() => setToast(null), 4000);
+    return () => window.clearTimeout(t);
+  }, [toast]);
+
+  const loadStatus = useCallback(async () => {
+    try {
+      const data = await apiFetch<SystemStatus>('/api/system/status');
+      setStatus(data);
+      if (!activePeerState) setLocalHostname(data.hostname);
+      setBootError(null);
+    } catch (err) {
+      setBootError(err instanceof Error ? err.message : 'Unable to reach Samba console backend.');
+    }
+  }, [activePeerState]);
+
+  const loadOverview = useCallback(async () => {
+    try {
+      const data = await apiFetch<OverviewPayload>('/api/overview');
+      setOverview(data);
+      setStatus(data.system);
+    } catch {
+      // handled silently if logged out or waiting for peer re-auth
+    }
+  }, []);
+
+  const loadPeers = useCallback(async () => {
+    try {
+      const data = await apiFetch<{ peers: PeerWithSession[] }>('/api/peers');
+      setPeers(data.peers);
+    } catch {
+      // ignore if unauthenticated
+    }
+  }, []);
+
+  useEffect(() => {
+    setUnauthorizedHandler(() => {
+      setActivePeer(null);
+      setActivePeerState(null);
+      setUser(null);
+      setOverview(null);
+      loadStatus();
+    });
+    setPeerAuthRequiredHandler(({ peerId, peerName, error }) => {
+      setPeerAuthPrompt({ open: true, peerId, peerName, error, switchOnSuccess: true });
+    });
+    loadStatus();
+    return () => {
+      setUnauthorizedHandler(null);
+      setPeerAuthRequiredHandler(null);
+    };
+  }, [loadStatus]);
+
+  useEffect(() => {
+    if (user) {
+      loadOverview();
+      loadPeers();
+    }
+  }, [user, activeView, activePeerState, loadOverview, loadPeers]);
+
+  const handleAuthenticated = (token: string, authedUser: AuthUser) => {
+    setAuthToken(token);
+    setActivePeer(null);
+    setActivePeerState(null);
+    setUser(authedUser);
+    setActiveView('overview');
+  };
+
+  const handleLogout = async () => {
+    try {
+      await apiFetch('/api/auth/logout', { method: 'POST' });
+    } catch {
+      // ignore logout error
+    }
+    setActivePeer(null);
+    setActivePeerState(null);
+    setPeers([]);
+    setAuthToken(null);
+    setUser(null);
+    setOverview(null);
+    setActiveView('overview');
+    await loadStatus();
+  };
+
+  const handleRedetect = async () => {
+    setRedetecting(true);
+    try {
+      const next = await apiFetch<SystemStatus>('/api/system/redetect', { method: 'POST' });
+      setStatus(next);
+      await loadOverview();
+      showToast(`Re-detected Samba role: ${next.role === 'ad_dc' ? 'AD Domain Controller' : next.role === 'member' ? 'AD Member Server' : 'Standalone Server'}`);
+    } catch (err) {
+      showToast(err instanceof Error ? err.message : 'Detection failed.');
+    } finally {
+      setRedetecting(false);
+    }
+  };
+
+  const handleStatusChange = (next: SystemStatus) => {
+    setStatus(next);
+    loadOverview();
+    if (next.role === 'standalone' && ['users', 'groups', 'ous', 'policy', 'access'].includes(activeView)) {
+      setActiveView('overview');
+    } else if (next.role !== 'ad_dc' && activeView === 'policy') {
+      setActiveView('overview');
+    }
+  };
+
+  const switchToPeer = useCallback((peer: PeerWithSession | null) => {
+    setActivePeer(peer);
+    setActivePeerState(peer);
+    setOverview(null);
+    if (peer) {
+      setActiveView('overview');
+      showToast(`Switched console context to ${peer.name}.`);
+    } else {
+      showToast(`Returned to local server ${localHostname || 'console'}.`);
+    }
+  }, [localHostname, showToast]);
+
+  const handleSelectPeerById = (peerId: string | null) => {
+    if (!peerId) {
+      switchToPeer(null);
+      return;
+    }
+    const found = peers.find((p) => p.id === peerId);
+    if (!found) return;
+    if (found.session.authenticated) {
+      switchToPeer(found);
+    } else {
+      setPeerAuthPrompt({
+        open: true,
+        peerId: found.id,
+        peerName: found.name,
+        error: null,
+        switchOnSuccess: true,
+      });
+    }
+  };
+
+  const handlePeerAuthenticated = (peerId: string, session: PeerSessionStatus) => {
+    let targetPeer: PeerWithSession | null = null;
+    setPeers((prev) =>
+      prev.map((p) => {
+        if (p.id === peerId) {
+          targetPeer = { ...p, session };
+          return targetPeer;
+        }
+        return p;
+      })
+    );
+    showToast(`Authenticated with peer server.`);
+    if (peerAuthPrompt.switchOnSuccess && targetPeer) {
+      switchToPeer(targetPeer);
+    } else {
+      loadPeers();
+      loadOverview();
+    }
+  };
+
+  if (bootError) {
+    return (
+      <div className="min-h-screen flex items-center justify-center p-6 bg-[#F4F6F8]">
+        <div className="max-w-md w-full">
+          <NoticeBanner tone="error" title="Console unavailable">
+            {bootError}
+          </NoticeBanner>
+        </div>
+      </div>
+    );
+  }
+
+  if (!status) {
+    return (
+      <div className="min-h-screen flex items-center justify-center bg-[#F4F6F8]">
+        <p className="text-sm text-[#475569]">Inspecting Samba configuration...</p>
+      </div>
+    );
+  }
+
+  if (!user) {
+    return <LoginView status={status} onAuthenticated={handleAuthenticated} />;
+  }
+
+  const isDomainActive = status.role === 'ad_dc' || status.role === 'member';
+
+  return (
+    <>
+      <AppShell
+        status={status}
+        localHostname={localHostname || status.hostname}
+        user={user}
+        activeView={activeView}
+        peers={peers}
+        activePeer={activePeerState}
+        onSelectPeer={handleSelectPeerById}
+        onSelectView={setActiveView}
+        onRedetect={handleRedetect}
+        redetecting={redetecting}
+        onOpenUserSettings={() => setPasswordModalOpen(true)}
+        onLogout={handleLogout}
+      >
+        {toast ? (
+          <div className="mb-5">
+            <NoticeBanner tone="success" onDismiss={() => setToast(null)}>
+              {toast}
+            </NoticeBanner>
+          </div>
+        ) : null}
+
+        {activeView === 'overview' && overview ? (
+          <OverviewView data={overview} user={user} onNavigate={setActiveView} />
+        ) : activeView === 'domain' && (user.role === 'root' || user.capabilities.manageDomain) ? (
+          <DomainSetupView
+            status={status}
+            onStatusChange={handleStatusChange}
+            onSuccessMessage={showToast}
+          />
+        ) : activeView === 'shares' ? (
+          <SharesView user={user} onNotify={showToast} />
+        ) : activeView === 'users' && isDomainActive ? (
+          <UsersView user={user} baseDn={status.baseDn} onNotify={showToast} />
+        ) : activeView === 'groups' && isDomainActive ? (
+          <GroupsView user={user} baseDn={status.baseDn} onNotify={showToast} />
+        ) : activeView === 'ous' && isDomainActive ? (
+          <OuTreeView user={user} onNotify={showToast} />
+        ) : activeView === 'policy' && status.role === 'ad_dc' ? (
+          <PolicySysvolView status={status} user={user} onNotify={showToast} />
+        ) : activeView === 'access' && isDomainActive && (user.role === 'root' || user.capabilities.manageAccessControl) ? (
+          <AccessControlView onNotify={showToast} />
+        ) : activeView === 'config' ? (
+          <ConfigView user={user} onStatusRefresh={handleStatusChange} onNotify={showToast} />
+        ) : activeView === 'sessions' ? (
+          <SessionsView user={user} onNotify={showToast} />
+        ) : activeView === 'audit' ? (
+          <AuditLogView />
+        ) : activeView === 'settings' ? (
+          <SettingsView
+            activePeerId={activePeerState?.id || null}
+            onPeersUpdated={setPeers}
+            onSwitchPeer={switchToPeer}
+            onRequestPeerAuth={(peer) =>
+              setPeerAuthPrompt({
+                open: true,
+                peerId: peer.id,
+                peerName: peer.name,
+                error: null,
+                switchOnSuccess: true,
+              })
+            }
+            onNotify={showToast}
+          />
+        ) : overview ? (
+          <OverviewView data={overview} user={user} onNavigate={setActiveView} />
+        ) : (
+          <div className="rounded-lg border border-[#E2E8F0] bg-white p-8 text-sm text-[#64748B]">
+            Loading workspace...
+          </div>
+        )}
+      </AppShell>
+
+      <ChangePasswordModal
+        open={passwordModalOpen}
+        user={user}
+        onClose={() => setPasswordModalOpen(false)}
+        onSuccess={showToast}
+      />
+
+      <PeerAuthModal
+        open={peerAuthPrompt.open}
+        peerId={peerAuthPrompt.peerId}
+        peerName={peerAuthPrompt.peerName}
+        initialError={peerAuthPrompt.error}
+        localUser={user}
+        onClose={() => setPeerAuthPrompt((prev) => ({ ...prev, open: false }))}
+        onAuthenticated={handlePeerAuthenticated}
+      />
+    </>
+  );
+}

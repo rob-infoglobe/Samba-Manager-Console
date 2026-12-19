@@ -1,0 +1,23 @@
+[Unit]
+Description=Samba & Active Directory Management Console
+After=network-online.target systemd-timesyncd.service
+Wants=network-online.target
+
+[Service]
+Type=simple
+WorkingDirectory=/opt/samba-console
+EnvironmentFile=/etc/samba-console/samba-console.env
+ExecStart=/opt/samba-console/node_modules/.bin/tsx /opt/samba-console/server.ts
+Restart=on-failure
+RestartSec=5
+User=root
+Group=root
+NoNewPrivileges=false
+PrivateTmp=false
+ProtectHome=read-only
+StandardOutput=journal
+StandardError=journal
+SyslogIdentifier=samba-console
+
+[Install]
+WantedBy=multi-user.target

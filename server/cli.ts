@@ -1,0 +1,1308 @@
+import { execFile } from 'node:child_process';
+import fs from 'node:fs';
+import os from 'node:os';
+import path from 'node:path';
+import { promisify } from 'node:util';
+import type { BinaryProbe, ConfigValidationResult, SambaRole, SmbLock, SmbSession } from '../src/types.ts';
+import { detectConfigFromSmbConf, validateSmbConfLocally } from './smbConf.ts';
+import { formatCommandPreview } from './validation.ts';
+
+const execFileAsync = promisify(execFile);
+
+export interface ExecResult {
+  exitCode: number;
+  stdout: string;
+  stderr: string;
+  durationMs: number;
+  command: string;
+}
+
+const KNOWN_BIN_PATHS: Record<string, string[]> = {
+  'samba-tool': ['/usr/bin/samba-tool', '/usr/local/bin/samba-tool', '/usr/sbin/samba-tool'],
+  testparm: ['/usr/bin/testparm', '/usr/local/bin/testparm'],
+  net: ['/usr/bin/net', '/usr/local/bin/net'],
+  smbstatus: ['/usr/bin/smbstatus', '/usr/local/bin/smbstatus'],
+  systemctl: ['/usr/bin/systemctl', '/bin/systemctl'],
+  smbcontrol: ['/usr/bin/smbcontrol', '/usr/local/bin/smbcontrol'],
+  wbinfo: ['/usr/bin/wbinfo', '/usr/local/bin/wbinfo'],
+  getent: ['/usr/bin/getent', '/bin/getent'],
+  ldbsearch: ['/usr/bin/ldbsearch', '/usr/local/bin/ldbsearch'],
+  ldapsearch: ['/usr/bin/ldapsearch', '/usr/local/bin/ldapsearch'],
+  smbclient: ['/usr/bin/smbclient', '/usr/local/bin/smbclient'],
+  smbpasswd: ['/usr/bin/smbpasswd', '/usr/local/bin/smbpasswd'],
+  kpasswd: ['/usr/bin/kpasswd', '/usr/local/bin/kpasswd'],
+  msiextract: ['/usr/bin/msiextract', '/usr/local/bin/msiextract'],
+  '7z': ['/usr/bin/7z', '/usr/local/bin/7z'],
+  dig: ['/usr/bin/dig', '/usr/local/bin/dig'],
+  python3: ['/usr/bin/python3'],
+};
+
+export function resolveBinary(name: string): string | null {
+  const candidates = KNOWN_BIN_PATHS[name] || [];
+  for (const candidate of candidates) {
+    if (fs.existsSync(candidate)) {
+      return candidate;
+    }
+  }
+  return null;
+}
+
+export function probeHostBinaries(smbConfPath: string): BinaryProbe {
+  const isRootProcess = typeof process.getuid === 'function' ? process.getuid() === 0 : false;
+  return {
+    sambaTool: resolveBinary('samba-tool') !== null,
+    testparm: resolveBinary('testparm') !== null,
+    net: resolveBinary('net') !== null,
+    smbstatus: resolveBinary('smbstatus') !== null,
+    systemctl: resolveBinary('systemctl') !== null,
+    smbConfExists: fs.existsSync(smbConfPath),
+    smbConfPath,
+    isRootProcess,
+  };
+}
+
+export async function runSafeCommand(
+  binaryName: string,
+  args: string[],
+  options?: { redactValues?: string[]; timeoutMs?: number }
+): Promise<ExecResult> {
+  const binPath = resolveBinary(binaryName);
+  const command = formatCommandPreview(binaryName, args, options?.redactValues || []);
+  const started = Date.now();
+  if (!binPath) {
+    return {
+      exitCode: 127,
+      stdout: '',
+      stderr: `Binary "${binaryName}" not found on host.`,
+      durationMs: Date.now() - started,
+      command,
+    };
+  }
+  try {
+    const result = await execFileAsync(binPath, args, {
+      shell: false,
+      timeout: options?.timeoutMs ?? 30000,
+      maxBuffer: 2 * 1024 * 1024,
+      env: { ...process.env, LC_ALL: 'C', LANG: 'C' },
+    });
+    return {
+      exitCode: 0,
+      stdout: String(result.stdout || ''),
+      stderr: String(result.stderr || ''),
+      durationMs: Date.now() - started,
+      command,
+    };
+  } catch (err: unknown) {
+    const e = err as { code?: number; stdout?: string; stderr?: string; message?: string };
+    return {
+      exitCode: typeof e.code === 'number' ? e.code : 1,
+      stdout: String(e.stdout || ''),
+      stderr: String(e.stderr || e.message || 'Command failed'),
+      durationMs: Date.now() - started,
+      command,
+    };
+  }
+}
+
+export async function validateWithLiveTestparm(raw: string): Promise<ConfigValidationResult> {
+  const tempFile = path.join(os.tmpdir(), `samba-console-test-${process.pid}-${Date.now()}.conf`);
+  try {
+    fs.writeFileSync(tempFile, raw, { mode: 0o600 });
+    const res = await runSafeCommand('testparm', ['-s', tempFile], { timeoutMs: 10000 });
+    const combinedStderr = res.stderr.trim();
+    const issues = combinedStderr
+      .split(/\r?\n/)
+      .filter((l) => l.trim().length > 0 && !l.startsWith('Load smb config files') && !l.startsWith('Loaded services file'))
+      .map((line) => ({
+        level: /error|invalid|unknown parameter|failed/i.test(line) ? ('error' as const) : ('warning' as const),
+        line: null,
+        message: line.trim(),
+      }));
+    const role: SambaRole =
+      res.exitCode === 0 ? detectConfigFromSmbConf(res.stdout || raw).role : detectConfigFromSmbConf(raw).role;
+    return {
+      valid: res.exitCode === 0,
+      role,
+      issues,
+      normalized: res.stdout || '',
+      command: `testparm -s /etc/samba/smb.conf`,
+    };
+  } catch {
+    return validateSmbConfLocally(raw);
+  } finally {
+    try {
+      if (fs.existsSync(tempFile)) fs.unlinkSync(tempFile);
+    } catch {
+      // ignore cleanup errors
+    }
+  }
+}
+
+export async function readLiveSmbSessions(): Promise<{ sessions: SmbSession[]; locks: SmbLock[] }> {
+  const sessions: SmbSession[] = [];
+  const locks: SmbLock[] = [];
+
+  const [bRes, sRes, lRes] = await Promise.all([
+    runSafeCommand('smbstatus', ['-b', '--numeric']),
+    runSafeCommand('smbstatus', ['-S']),
+    runSafeCommand('smbstatus', ['-L']),
+  ]);
+
+  const shareByPid = new Map<number, string[]>();
+  if (sRes.exitCode === 0) {
+    for (const line of sRes.stdout.split(/\r?\n/)) {
+      const m = line.match(/^(\S+)\s+(\d+)\s+/);
+      if (m) {
+        const pid = Number(m[2]);
+        const list = shareByPid.get(pid) || [];
+        if (!list.includes(m[1])) list.push(m[1]);
+        shareByPid.set(pid, list);
+      }
+    }
+  }
+
+  if (bRes.exitCode === 0) {
+    for (const line of bRes.stdout.split(/\r?\n/)) {
+      const trimmed = line.trim();
+      if (!/^\d+\s+/.test(trimmed)) continue;
+      const parts = trimmed.split(/\s+/);
+      if (parts.length >= 6) {
+        const pid = Number(parts[0]);
+        sessions.push({
+          pid,
+          username: parts[1],
+          group: parts[2],
+          machine: parts[3],
+          clientIp: parts[4].replace(/[()]/g, ''),
+          protocol: parts[5] || 'SMB3_11',
+          encryption: parts[6] || '-',
+          signing: parts[7] || '-',
+          shareNames: shareByPid.get(pid) || [],
+          connectedAt: new Date().toISOString(),
+        });
+      }
+    }
+  }
+
+  if (lRes.exitCode === 0) {
+    let idx = 0;
+    for (const line of lRes.stdout.split(/\r?\n/)) {
+      const trimmed = line.trim();
+      if (!/^\d+\s+/.test(trimmed)) continue;
+      const parts = trimmed.split(/\s+/);
+      if (parts.length >= 8) {
+        locks.push({
+          id: `lock-${parts[0]}-${idx++}`,
+          pid: Number(parts[0]),
+          username: parts[1],
+          denyMode: parts[2],
+          accessMode: parts[3],
+          rwMode: parts[4],
+          oplock: parts[5],
+          share: parts[6],
+          filePath: parts.slice(7, -5).join(' ') || parts[7],
+          openedAt: parts.slice(-5).join(' '),
+        });
+      }
+    }
+  }
+
+  return { sessions, locks };
+}
+
+export async function queryLiveServiceStatus(role: SambaRole) {
+  const candidates =
+    role === 'ad_dc'
+      ? [{ name: 'samba-ad-dc', label: 'Samba AD DC', description: 'Active Directory domain services, KDC, LDAP, and DNS.' }]
+      : [
+          { name: 'smbd', label: 'SMB File Server (smbd)', description: 'Serves SMB2/SMB3 shares and file locking.' },
+          { name: 'nmbd', label: 'NetBIOS Name Server (nmbd)', description: 'Legacy NetBIOS browsing and name resolution.' },
+          { name: 'winbind', label: 'Winbind Daemon', description: 'Resolves AD domain users and groups for Unix.' },
+        ];
+
+  return Promise.all(
+    candidates.map(async (svc) => {
+      const [activeRes, enabledRes] = await Promise.all([
+        runSafeCommand('systemctl', ['is-active', svc.name], { timeoutMs: 4000 }),
+        runSafeCommand('systemctl', ['is-enabled', svc.name], { timeoutMs: 4000 }),
+      ]);
+      return {
+        ...svc,
+        active: activeRes.stdout.trim() === 'active',
+        enabled: enabledRes.stdout.trim() === 'enabled',
+      };
+    })
+  );
+}
+
+export interface LiveAdContext {
+  role: SambaRole;
+  realm: string | null;
+  workgroup: string;
+  baseDn: string | null;
+}
+
+const CACHE_TTL_MS = 20_000;
+const liveCache = new Map<string, { expiresAt: number; data: unknown }>();
+
+function getCached<T>(key: string): T | null {
+  const hit = liveCache.get(key);
+  if (!hit || hit.expiresAt < Date.now()) {
+    liveCache.delete(key);
+    return null;
+  }
+  return hit.data as T;
+}
+
+function setCached(key: string, data: unknown): void {
+  liveCache.set(key, { expiresAt: Date.now() + CACHE_TTL_MS, data });
+}
+
+export function clearLiveAdCache(): void {
+  liveCache.clear();
+}
+
+function parseLdifRecords(output: string): Array<Record<string, string[]>> {
+  const unfolded: string[] = [];
+  for (const rawLine of output.split(/\r?\n/)) {
+    if (rawLine.startsWith(' ') && unfolded.length > 0) {
+      unfolded[unfolded.length - 1] += rawLine.slice(1);
+    } else {
+      unfolded.push(rawLine);
+    }
+  }
+
+  const records: Array<Record<string, string[]>> = [];
+  let current: Record<string, string[]> = {};
+  for (const line of unfolded) {
+    const trimmed = line.trim();
+    if (!trimmed) {
+      if (Object.keys(current).length > 0) {
+        records.push(current);
+        current = {};
+      }
+      continue;
+    }
+    if (trimmed.startsWith('#')) continue;
+    const match = trimmed.match(/^([A-Za-z][A-Za-z0-9;-]*)(::?)\s*(.*)$/);
+    if (!match) continue;
+    const key = match[1].toLowerCase();
+    const isBase64 = match[2] === '::';
+    const rawVal = match[3] || '';
+    let value = rawVal;
+    if (isBase64) {
+      try {
+        value = Buffer.from(rawVal, 'base64').toString('utf8');
+      } catch {
+        value = rawVal;
+      }
+    }
+    if (!current[key]) current[key] = [];
+    current[key].push(value);
+  }
+  if (Object.keys(current).length > 0) {
+    records.push(current);
+  }
+  return records;
+}
+
+function parseDnParts(dn: string): { name: string; parentDn: string; isContainer: boolean } {
+  let commaIdx = -1;
+  for (let i = 0; i < dn.length; i++) {
+    if (dn[i] === '\\') {
+      i++;
+      continue;
+    }
+    if (dn[i] === ',') {
+      commaIdx = i;
+      break;
+    }
+  }
+  const firstPart = commaIdx >= 0 ? dn.slice(0, commaIdx) : dn;
+  const parentDn = commaIdx >= 0 ? dn.slice(commaIdx + 1) : '';
+  const eqIdx = firstPart.indexOf('=');
+  const attr = eqIdx > 0 ? firstPart.slice(0, eqIdx).trim().toUpperCase() : '';
+  const rawName = eqIdx > 0 ? firstPart.slice(eqIdx + 1).trim() : firstPart.trim();
+  const name = rawName.replace(/\\([,+"\\<>;=])/g, '$1');
+  return { name, parentDn, isContainer: attr !== 'OU' };
+}
+
+function splitDomainPrincipal(raw: string): { shortName: string; domainPrefix: string | null } {
+  const trimmed = raw.trim();
+  const slashIdx = trimmed.indexOf('\\');
+  if (slashIdx >= 0) {
+    return {
+      domainPrefix: trimmed.slice(0, slashIdx).trim() || null,
+      shortName: trimmed.slice(slashIdx + 1).trim(),
+    };
+  }
+  return { domainPrefix: null, shortName: trimmed };
+}
+
+function parseNetAdsKeyValues(output: string): Array<Record<string, string>> {
+  const records: Array<Record<string, string>> = [];
+  let current: Record<string, string> = {};
+  for (const rawLine of output.split(/\r?\n/)) {
+    const line = rawLine.trim();
+    if (!line) {
+      if (Object.keys(current).length > 0) {
+        records.push(current);
+        current = {};
+      }
+      continue;
+    }
+    if (/^(Got \d+ repl|Using short|Failed|WARNING:)/i.test(line)) continue;
+    const colonIdx = line.indexOf(':');
+    if (colonIdx > 0) {
+      const key = line.slice(0, colonIdx).trim().toLowerCase();
+      const val = line.slice(colonIdx + 1).trim();
+      current[key] = val;
+    }
+  }
+  if (Object.keys(current).length > 0) {
+    records.push(current);
+  }
+  return records;
+}
+
+export async function readLiveAdUsers(ctx: LiveAdContext): Promise<import('../src/types.ts').AdUser[]> {
+  const cacheKey = `users:${ctx.role}:${ctx.realm || ctx.workgroup}`;
+  const cached = getCached<import('../src/types.ts').AdUser[]>(cacheKey);
+  if (cached) return cached;
+
+  const realmLower = (ctx.realm || ctx.workgroup || 'local').toLowerCase();
+  const baseDn = ctx.baseDn || `DC=${realmLower.split('.').join(',DC=')}`;
+
+  // Try LDAP / LDB attribute search first so real DNs, OUs, emails, titles, and departments populate
+  const ldifBySam = new Map<string, Record<string, string>>();
+  if (ctx.role === 'ad_dc' && resolveBinary('ldbsearch')) {
+    const res = await runSafeCommand(
+      'ldbsearch',
+      [
+        '-H',
+        '/var/lib/samba/private/sam.ldb',
+        '(&(objectCategory=person)(objectClass=user)(!(isCriticalSystemObject=TRUE)))',
+        'sAMAccountName',
+        'userPrincipalName',
+        'displayName',
+        'givenName',
+        'sn',
+        'mail',
+        'description',
+        'title',
+        'department',
+        'company',
+        'physicalDeliveryOfficeName',
+        'telephoneNumber',
+        'distinguishedName',
+        'uidNumber',
+        'gidNumber',
+        'loginShell',
+        'unixHomeDirectory',
+        'userAccountControl',
+      ],
+      { timeoutMs: 20000 }
+    );
+    if (res.exitCode === 0) {
+      for (const rec of parseLdifRecords(res.stdout)) {
+        const sam = rec.samaccountname?.[0];
+        if (!sam) continue;
+        const flat: Record<string, string> = {};
+        for (const [k, v] of Object.entries(rec)) flat[k] = v[0] || '';
+        ldifBySam.set(sam.toLowerCase(), flat);
+      }
+    }
+  } else if (ctx.role === 'member' && resolveBinary('net')) {
+    const res = await runSafeCommand(
+      'net',
+      [
+        'ads',
+        'search',
+        '-P',
+        '(&(objectCategory=person)(objectClass=user))',
+        'sAMAccountName',
+        'userPrincipalName',
+        'displayName',
+        'givenName',
+        'sn',
+        'mail',
+        'description',
+        'title',
+        'department',
+        'company',
+        'distinguishedName',
+        'userAccountControl',
+      ],
+      { timeoutMs: 20000 }
+    );
+    if (res.exitCode === 0 && res.stdout.trim()) {
+      for (const rec of parseNetAdsKeyValues(res.stdout)) {
+        const sam = rec.samaccountname;
+        if (sam) ldifBySam.set(sam.toLowerCase(), rec);
+      }
+    }
+  }
+
+  let rawNames: string[] = Array.from(ldifBySam.values()).map((r) => r.samaccountname).filter(Boolean);
+
+  if (rawNames.length === 0) {
+    if (ctx.role === 'ad_dc' && resolveBinary('samba-tool')) {
+      const res = await runSafeCommand('samba-tool', ['user', 'list'], { timeoutMs: 15000 });
+      if (res.exitCode === 0) {
+        rawNames = res.stdout.split(/\r?\n/).map((l) => l.trim()).filter(Boolean);
+      }
+    } else if (ctx.role === 'member') {
+      if (resolveBinary('wbinfo')) {
+        const res = await runSafeCommand('wbinfo', ['-u'], { timeoutMs: 15000 });
+        if (res.exitCode === 0) {
+          rawNames = res.stdout.split(/\r?\n/).map((l) => l.trim()).filter(Boolean);
+        }
+      }
+      if (rawNames.length === 0 && resolveBinary('net')) {
+        const res = await runSafeCommand('net', ['ads', 'user', '-P'], { timeoutMs: 15000 });
+        if (res.exitCode === 0) {
+          rawNames = res.stdout.split(/\r?\n/).map((l) => l.trim()).filter(Boolean);
+        }
+      }
+    }
+  }
+
+  if (rawNames.length === 0) return [];
+  const uniqueNames = Array.from(new Set(rawNames));
+
+  // Optionally enrich first 150 entries with POSIX attributes from getent passwd
+  const passwdMap = new Map<string, { uid: string; gid: string; gecos: string; home: string; shell: string }>();
+  if (resolveBinary('getent') && uniqueNames.length > 0) {
+    const sample = uniqueNames.slice(0, 150);
+    const res = await runSafeCommand('getent', ['passwd', ...sample], { timeoutMs: 10000 });
+    if (res.exitCode === 0 || res.stdout.trim().length > 0) {
+      for (const line of res.stdout.split(/\r?\n/)) {
+        const parts = line.split(':');
+        if (parts.length >= 7) {
+          const entry = {
+            uid: parts[2] || '',
+            gid: parts[3] || '',
+            gecos: parts[4] || '',
+            home: parts[5] || '',
+            shell: parts[6] || '',
+          };
+          passwdMap.set(parts[0].toLowerCase(), entry);
+          const { shortName } = splitDomainPrincipal(parts[0]);
+          passwdMap.set(shortName.toLowerCase(), entry);
+        }
+      }
+    }
+  }
+
+  const users = uniqueNames.map((raw) => {
+    const { shortName } = splitDomainPrincipal(raw);
+    const ldap = ldifBySam.get(shortName.toLowerCase());
+    const posix = passwdMap.get(raw.toLowerCase()) || passwdMap.get(shortName.toLowerCase());
+    const dn = ldap?.distinguishedname || `CN=${shortName},CN=Users,${baseDn}`;
+    const { parentDn } = parseDnParts(dn);
+    const ouDn = parentDn || `CN=Users,${baseDn}`;
+    const uac = Number(ldap?.useraccountcontrol || '0');
+    const disabledByUac = (uac & 0x0002) !== 0;
+    const pwdNeverExpires = (uac & 0x10000) !== 0;
+    const displayName =
+      ldap?.displayname ||
+      [ldap?.givenname, ldap?.sn].filter(Boolean).join(' ') ||
+      (posix?.gecos || shortName).split(',')[0].trim() ||
+      shortName;
+
+    return {
+      id: `live-user-${shortName.toLowerCase().replace(/[^a-z0-9_.-]/g, '-')}`,
+      dn,
+      samAccountName: shortName,
+      userPrincipalName: ldap?.userprincipalname || `${shortName}@${realmLower}`,
+      firstName: ldap?.givenname || '',
+      lastName: ldap?.sn || '',
+      displayName,
+      email: ldap?.mail || '',
+      description: ldap?.description || (ctx.role === 'member' ? 'Discovered via AD/winbind' : 'Active Directory user'),
+      title: ldap?.title || '',
+      department: ldap?.department || '',
+      company: ldap?.company || ctx.workgroup,
+      office: ldap?.physicaldeliveryofficename || '',
+      telephoneNumber: ldap?.telephonenumber || '',
+      mobile: '',
+      streetAddress: '',
+      city: '',
+      state: '',
+      postalCode: '',
+      country: '',
+      profilePath: '',
+      scriptPath: '',
+      homeDrive: '',
+      homeDirectory: '',
+      uidNumber: ldap?.uidnumber || posix?.uid || '',
+      gidNumber: ldap?.gidnumber || posix?.gid || '',
+      loginShell: ldap?.loginshell || posix?.shell || '',
+      unixHomeDirectory: ldap?.unixhomedirectory || posix?.home || '',
+      enabled: !disabledByUac,
+      lockedOut: false,
+      mustChangePassword: false,
+      cannotChangePassword: false,
+      passwordNeverExpires: pwdNeverExpires,
+      accountExpires: '',
+      ouDn,
+      primaryGroup: 'Domain Users',
+      memberOf: [],
+      lastLogon: null,
+      createdAt: '',
+    };
+  });
+
+  setCached(cacheKey, users);
+  return users;
+}
+
+export async function readLiveAdGroups(ctx: LiveAdContext): Promise<import('../src/types.ts').AdGroup[]> {
+  const cacheKey = `groups:${ctx.role}:${ctx.realm || ctx.workgroup}`;
+  const cached = getCached<import('../src/types.ts').AdGroup[]>(cacheKey);
+  if (cached) return cached;
+
+  const realmLower = (ctx.realm || ctx.workgroup || 'local').toLowerCase();
+  const baseDn = ctx.baseDn || `DC=${realmLower.split('.').join(',DC=')}`;
+
+  const ldifBySam = new Map<string, Record<string, string>>();
+  if (ctx.role === 'ad_dc' && resolveBinary('ldbsearch')) {
+    const res = await runSafeCommand(
+      'ldbsearch',
+      ['-H', '/var/lib/samba/private/sam.ldb', '(objectClass=group)', 'sAMAccountName', 'displayName', 'description', 'distinguishedName', 'gidNumber'],
+      { timeoutMs: 20000 }
+    );
+    if (res.exitCode === 0) {
+      for (const rec of parseLdifRecords(res.stdout)) {
+        const sam = rec.samaccountname?.[0];
+        if (!sam) continue;
+        const flat: Record<string, string> = {};
+        for (const [k, v] of Object.entries(rec)) flat[k] = v[0] || '';
+        ldifBySam.set(sam.toLowerCase(), flat);
+      }
+    }
+  } else if (ctx.role === 'member' && resolveBinary('net')) {
+    const res = await runSafeCommand(
+      'net',
+      ['ads', 'search', '-P', '(objectClass=group)', 'sAMAccountName', 'description', 'distinguishedName'],
+      { timeoutMs: 20000 }
+    );
+    if (res.exitCode === 0 && res.stdout.trim()) {
+      for (const rec of parseNetAdsKeyValues(res.stdout)) {
+        const sam = rec.samaccountname;
+        if (sam) ldifBySam.set(sam.toLowerCase(), rec);
+      }
+    }
+  }
+
+  let rawNames: string[] = Array.from(ldifBySam.values()).map((r) => r.samaccountname).filter(Boolean);
+
+  if (rawNames.length === 0) {
+    if (ctx.role === 'ad_dc' && resolveBinary('samba-tool')) {
+      const res = await runSafeCommand('samba-tool', ['group', 'list'], { timeoutMs: 15000 });
+      if (res.exitCode === 0) {
+        rawNames = res.stdout.split(/\r?\n/).map((l) => l.trim()).filter(Boolean);
+      }
+    } else if (ctx.role === 'member') {
+      if (resolveBinary('wbinfo')) {
+        const res = await runSafeCommand('wbinfo', ['-g'], { timeoutMs: 15000 });
+        if (res.exitCode === 0) {
+          rawNames = res.stdout.split(/\r?\n/).map((l) => l.trim()).filter(Boolean);
+        }
+      }
+      if (rawNames.length === 0 && resolveBinary('net')) {
+        const res = await runSafeCommand('net', ['ads', 'group', '-P'], { timeoutMs: 15000 });
+        if (res.exitCode === 0) {
+          rawNames = res.stdout.split(/\r?\n/).map((l) => l.trim()).filter(Boolean);
+        }
+      }
+    }
+  }
+
+  if (rawNames.length === 0) return [];
+  const uniqueNames = Array.from(new Set(rawNames));
+
+  const groupMap = new Map<string, { gid: string; members: string[] }>();
+  if (resolveBinary('getent') && uniqueNames.length > 0) {
+    const sample = uniqueNames.slice(0, 150);
+    const res = await runSafeCommand('getent', ['group', ...sample], { timeoutMs: 10000 });
+    if (res.exitCode === 0 || res.stdout.trim().length > 0) {
+      for (const line of res.stdout.split(/\r?\n/)) {
+        const parts = line.split(':');
+        if (parts.length >= 4) {
+          const entry = {
+            gid: parts[2] || '',
+            members: parts[3]
+              ? parts[3].split(',').map((m) => splitDomainPrincipal(m).shortName).filter(Boolean)
+              : [],
+          };
+          groupMap.set(parts[0].toLowerCase(), entry);
+          const { shortName } = splitDomainPrincipal(parts[0]);
+          groupMap.set(shortName.toLowerCase(), entry);
+        }
+      }
+    }
+  }
+
+  const builtInSet = new Set([
+    'domain admins',
+    'domain users',
+    'domain computers',
+    'domain controllers',
+    'enterprise admins',
+    'schema admins',
+    'server operators',
+    'account operators',
+    'backup operators',
+    'administrators',
+  ]);
+
+  const groups = uniqueNames.map((raw) => {
+    const { shortName } = splitDomainPrincipal(raw);
+    const ldap = ldifBySam.get(shortName.toLowerCase());
+    const posix = groupMap.get(raw.toLowerCase()) || groupMap.get(shortName.toLowerCase());
+    const dn = ldap?.distinguishedname || `CN=${shortName},CN=Users,${baseDn}`;
+    const { parentDn } = parseDnParts(dn);
+    const ouDn = parentDn || `CN=Users,${baseDn}`;
+    return {
+      id: `live-grp-${shortName.toLowerCase().replace(/[^a-z0-9_.-]/g, '-')}`,
+      dn,
+      samAccountName: shortName,
+      displayName: ldap?.displayname || shortName,
+      description: ldap?.description || (ctx.role === 'member' ? 'Discovered via AD/winbind' : 'Active Directory group'),
+      groupType: 'security' as const,
+      groupScope: 'global' as const,
+      gidNumber: ldap?.gidnumber || posix?.gid || '',
+      ouDn,
+      members: posix?.members || [],
+      builtIn: builtInSet.has(shortName.toLowerCase()),
+      createdAt: '',
+    };
+  });
+
+  setCached(cacheKey, groups);
+  return groups;
+}
+
+export async function readLiveOus(ctx: LiveAdContext): Promise<import('../src/types.ts').OrganizationalUnit[]> {
+  const cacheKey = `ous:${ctx.role}:${ctx.realm || ctx.workgroup}`;
+  const cached = getCached<import('../src/types.ts').OrganizationalUnit[]>(cacheKey);
+  if (cached) return cached;
+
+  const baseDn = ctx.baseDn || '';
+  const mapByDn = new Map<string, import('../src/types.ts').OrganizationalUnit>();
+
+  const registerDn = (dnRaw: string, description = '') => {
+    const dn = dnRaw.trim();
+    if (!dn) return;
+    const key = dn.toLowerCase();
+    if (baseDn && key === baseDn.toLowerCase()) return;
+    // Skip internal deep AD config/system subtrees that clutter the OU browser
+    if (/\b(CN=System|CN=Program Data|CN=NTDS Quotas|CN=ForeignSecurityPrincipals|CN=LostAndFound|CN=Infrastructure|CN=Keys|CN=TPM Devices)\b/i.test(dn)) {
+      return;
+    }
+    const { name, parentDn, isContainer } = parseDnParts(dn);
+    if (!name || !parentDn) return;
+    const existing = mapByDn.get(key);
+    if (existing) {
+      if (!existing.description && description) existing.description = description;
+      return;
+    }
+    const builtInContainers = new Set([
+      'domain controllers',
+      'users',
+      'computers',
+      'builtin',
+      'managed service accounts',
+    ]);
+    mapByDn.set(key, {
+      id: `live-ou-${key.replace(/[^a-z0-9]/g, '-')}`,
+      dn,
+      name,
+      parentDn,
+      description,
+      builtIn: isContainer || builtInContainers.has(name.toLowerCase()),
+      isContainer,
+      createdAt: '',
+      objectCount: 0,
+    });
+  };
+
+  // 1. On an AD Domain Controller, prefer local ldbsearch over sam.ldb
+  if (ctx.role === 'ad_dc' && resolveBinary('ldbsearch')) {
+    const res = await runSafeCommand(
+      'ldbsearch',
+      [
+        '-H',
+        '/var/lib/samba/private/sam.ldb',
+        '(|(objectClass=organizationalUnit)(objectClass=container)(objectClass=builtinDomain))',
+        'distinguishedName',
+        'description',
+      ],
+      { timeoutMs: 20000 }
+    );
+    if (res.exitCode === 0) {
+      for (const rec of parseLdifRecords(res.stdout)) {
+        const dn = rec.distinguishedname?.[0] || rec.dn?.[0];
+        if (!dn) continue;
+        const { parentDn, isContainer } = parseDnParts(dn);
+        if (isContainer && baseDn && parentDn.toLowerCase() !== baseDn.toLowerCase()) continue;
+        registerDn(dn, rec.description?.[0] || '');
+      }
+    }
+  }
+
+  // 2. On a domain-joined Member Server (or fallback), use `net ads search -P`
+  if (mapByDn.size === 0 && resolveBinary('net')) {
+    const ouRes = await runSafeCommand(
+      'net',
+      ['ads', 'search', '-P', '(objectClass=organizationalUnit)', 'distinguishedName', 'description'],
+      { timeoutMs: 20000 }
+    );
+    if (ouRes.exitCode === 0 && ouRes.stdout.trim()) {
+      for (const rec of parseNetAdsKeyValues(ouRes.stdout)) {
+        if (rec.distinguishedname) registerDn(rec.distinguishedname, rec.description || '');
+      }
+    }
+    const containerRes = await runSafeCommand(
+      'net',
+      ['ads', 'search', '-P', '(|(objectClass=container)(objectClass=builtinDomain))', 'distinguishedName', 'description'],
+      { timeoutMs: 15000 }
+    );
+    if (containerRes.exitCode === 0 && containerRes.stdout.trim()) {
+      for (const rec of parseNetAdsKeyValues(containerRes.stdout)) {
+        if (!rec.distinguishedname) continue;
+        const { parentDn } = parseDnParts(rec.distinguishedname);
+        if (baseDn && parentDn.toLowerCase() === baseDn.toLowerCase()) {
+          registerDn(rec.distinguishedname, rec.description || '');
+        }
+      }
+    }
+  }
+
+  // 3. Fallback: ldapsearch with GSSAPI if installed and configured
+  if (mapByDn.size === 0 && resolveBinary('ldapsearch') && baseDn) {
+    const res = await runSafeCommand(
+      'ldapsearch',
+      ['-Y', 'GSSAPI', '-Q', '-LLL', '-b', baseDn, '(|(objectClass=organizationalUnit)(objectClass=container))', 'distinguishedName', 'description'],
+      { timeoutMs: 15000 }
+    );
+    if (res.exitCode === 0 && res.stdout.trim()) {
+      for (const rec of parseLdifRecords(res.stdout)) {
+        const dn = rec.distinguishedname?.[0] || rec.dn?.[0];
+        if (!dn) continue;
+        const { parentDn, isContainer } = parseDnParts(dn);
+        if (isContainer && parentDn.toLowerCase() !== baseDn.toLowerCase()) continue;
+        registerDn(dn, rec.description?.[0] || '');
+      }
+    }
+  }
+
+  // 4. Fallback: samba-tool ou list (DC or remote)
+  if (mapByDn.size === 0 && resolveBinary('samba-tool')) {
+    const res = await runSafeCommand('samba-tool', ['ou', 'list', '--full-dn'], { timeoutMs: 15000 });
+    const text = res.exitCode === 0 ? res.stdout : (await runSafeCommand('samba-tool', ['ou', 'list'], { timeoutMs: 15000 })).stdout;
+    for (const rawLine of text.split(/\r?\n/)) {
+      const line = rawLine.trim();
+      if (!line) continue;
+      const dn = line.toUpperCase().includes('DC=') || !baseDn ? line : `${line},${baseDn}`;
+      if (dn.toUpperCase().startsWith('OU=')) {
+        registerDn(dn, '');
+      }
+    }
+  }
+
+  // Ensure default Users container is present if AD is active
+  if (baseDn && !mapByDn.has(`cn=users,${baseDn}`.toLowerCase())) {
+    registerDn(`CN=Users,${baseDn}`, 'Default container for users and groups');
+  }
+
+  const list = Array.from(mapByDn.values()).sort((a, b) => a.dn.localeCompare(b.dn, undefined, { numeric: true }));
+  setCached(cacheKey, list);
+  return list;
+}
+
+export async function authenticateLiveAdUser(params: {
+  username: string;
+  password: string;
+  workgroup: string;
+}): Promise<{ ok: boolean; error?: string; winbindName: string }> {
+  const qualified =
+    params.username.includes('\\') || params.username.includes('@') || !params.workgroup
+      ? params.username
+      : `${params.workgroup}\\${params.username}`;
+
+  if (!resolveBinary('wbinfo')) {
+    return { ok: false, error: 'winbind (wbinfo) is not available on this host.', winbindName: qualified };
+  }
+
+  const res = await runSafeCommand('wbinfo', ['-a', `${qualified}%${params.password}`], {
+    redactValues: [params.password],
+    timeoutMs: 15000,
+  });
+
+  if (res.exitCode === 0 && /succeeded/i.test(res.stdout)) {
+    return { ok: true, winbindName: qualified };
+  }
+
+  // Fallback to bare username if qualified failed
+  if (qualified !== params.username) {
+    const bareRes = await runSafeCommand('wbinfo', ['-a', `${params.username}%${params.password}`], {
+      redactValues: [params.password],
+      timeoutMs: 15000,
+    });
+    if (bareRes.exitCode === 0 && /succeeded/i.test(bareRes.stdout)) {
+      return { ok: true, winbindName: params.username };
+    }
+  }
+
+  return { ok: false, error: 'Invalid Active Directory credentials.', winbindName: qualified };
+}
+
+export async function readLiveAdUserGroups(username: string, workgroup: string): Promise<string[]> {
+  const names = new Set<string>();
+  const stripDomain = (raw: string): string => {
+    const trimmed = raw.trim();
+    const slash = trimmed.indexOf('\\');
+    return slash >= 0 ? trimmed.slice(slash + 1).trim() : trimmed;
+  };
+  const candidates = Array.from(
+    new Set([
+      workgroup && !username.includes('\\') ? `${workgroup}\\${username}` : username,
+      username,
+    ])
+  );
+
+  if (resolveBinary('wbinfo')) {
+    for (const candidate of candidates) {
+      const res = await runSafeCommand('wbinfo', ['-r', candidate], { timeoutMs: 10000 });
+      if (res.exitCode !== 0 || !res.stdout.trim()) continue;
+      const gids = res.stdout
+        .split(/\r?\n/)
+        .map((line) => line.trim())
+        .filter((line) => /^\d+$/.test(line))
+        .slice(0, 128);
+      for (const gid of gids) {
+        const info = await runSafeCommand('wbinfo', ['--gid-info', gid], { timeoutMs: 5000 });
+        if (info.exitCode === 0 && info.stdout.trim()) {
+          const groupName = info.stdout.split(':')[0]?.trim();
+          if (groupName) {
+            names.add(stripDomain(groupName));
+          }
+        }
+      }
+      if (names.size > 0) break;
+    }
+  }
+
+  // Fallback via getent/id
+  if (names.size === 0 && resolveBinary('getent')) {
+    for (const candidate of candidates) {
+      const res = await runSafeCommand('wbinfo', ['--user-domgroups', candidate], { timeoutMs: 10000 });
+      if (res.exitCode !== 0 || !res.stdout.trim()) continue;
+      for (const sid of res.stdout.split(/\r?\n/).map((l) => l.trim()).filter(Boolean).slice(0, 128)) {
+        const sidInfo = await runSafeCommand('wbinfo', ['-s', sid], { timeoutMs: 5000 });
+        if (sidInfo.exitCode === 0 && sidInfo.stdout.trim()) {
+          const cleaned = sidInfo.stdout.replace(/\s+\d+\s*$/, '').trim();
+          if (cleaned) names.add(stripDomain(cleaned));
+        }
+      }
+      if (names.size > 0) break;
+    }
+  }
+
+  return Array.from(names).sort((a, b) => a.localeCompare(b, undefined, { numeric: true, sensitivity: 'base' }));
+}
+
+export function resolveLiveAdmxTargetDir(realm: string | null): string {
+  const safeRealm = (realm || 'domain.local').toLowerCase().replace(/[^a-z0-9.\-]/g, '');
+  return path.join('/var/lib/samba/sysvol', safeRealm, 'Policies', 'PolicyDefinitions');
+}
+
+export function resolveLiveSysvolRealmDir(realm: string | null): string {
+  const safeRealm = (realm || 'domain.local').toLowerCase().replace(/[^a-z0-9.\-]/g, '');
+  return path.join('/var/lib/samba/sysvol', safeRealm);
+}
+
+export function safeJoinUnderRoot(rootDir: string, relativePath: string): string | null {
+  const normalizedRel = relativePath.replace(/\\/g, '/').replace(/^\/+/, '');
+  if (!normalizedRel || normalizedRel.includes('\0') || normalizedRel.split('/').some((seg) => seg === '..' || seg === '')) {
+    return null;
+  }
+  const base = path.resolve(rootDir);
+  const full = path.resolve(base, normalizedRel);
+  if (!full.startsWith(`${base}${path.sep}`)) return null;
+  return full;
+}
+
+export async function extractMsiPackage(msiPath: string, outDir: string): Promise<{ ok: boolean; error?: string; command: string }> {
+  fs.mkdirSync(outDir, { recursive: true });
+  if (resolveBinary('msiextract')) {
+    const res = await runSafeCommand('msiextract', ['-C', outDir, msiPath], { timeoutMs: 60000 });
+    if (res.exitCode === 0) return { ok: true, command: res.command };
+    return { ok: false, error: res.stderr || 'msiextract failed.', command: res.command };
+  }
+  if (resolveBinary('7z')) {
+    const res = await runSafeCommand('7z', ['x', '-y', `-o${outDir}`, msiPath], { timeoutMs: 60000 });
+    if (res.exitCode === 0) return { ok: true, command: res.command };
+    return { ok: false, error: res.stderr || '7z extraction failed.', command: res.command };
+  }
+  return {
+    ok: false,
+    error: 'Neither msiextract (msitools) nor 7z (p7zip-full) is installed on this server.',
+    command: 'msiextract / 7z',
+  };
+}
+
+export function collectAdmxFiles(baseDir: string): Array<{ relativePath: string; fullPath: string; size: number; fileType: 'admx' | 'adml' }> {
+  const found: Array<{ relativePath: string; fullPath: string; size: number; fileType: 'admx' | 'adml' }> = [];
+  const walk = (dir: string) => {
+    let entries: fs.Dirent[] = [];
+    try {
+      entries = fs.readdirSync(dir, { withFileTypes: true });
+    } catch {
+      return;
+    }
+    for (const entry of entries) {
+      if (entry.isSymbolicLink()) continue;
+      const full = path.join(dir, entry.name);
+      if (entry.isDirectory()) {
+        walk(full);
+      } else if (entry.isFile()) {
+        const lower = entry.name.toLowerCase();
+        if (lower.endsWith('.admx') || lower.endsWith('.adml')) {
+          const relFromRoot = path.relative(baseDir, full).replace(/\\/g, '/');
+          // Trim leading MSI wrapper path up to PolicyDefinitions/ if present
+          const idx = relFromRoot.toLowerCase().indexOf('policydefinitions/');
+          const normalized = idx >= 0 ? relFromRoot.slice(idx + 'policydefinitions/'.length) : path.basename(full);
+          const safeParts = normalized.split('/').filter((s) => s && s !== '.' && s !== '..');
+          const relativePath = safeParts.join('/');
+          const stat = fs.statSync(full);
+          found.push({
+            relativePath,
+            fullPath: full,
+            size: stat.size,
+            fileType: lower.endsWith('.admx') ? 'admx' : 'adml',
+          });
+        }
+      }
+    }
+  };
+  walk(baseDir);
+  return found.sort((a, b) => a.relativePath.localeCompare(b.relativePath, undefined, { sensitivity: 'base' }));
+}
+
+export function listLiveSysvolFilesLocal(realm: string): Record<string, { size: number; mtime: string }> {
+  const rootDir = resolveLiveSysvolRealmDir(realm);
+  const result: Record<string, { size: number; mtime: string }> = {};
+  const realmPrefix = realm.toLowerCase();
+  const skipExt = /\.(tmp|lock|lck|swp)$/i;
+
+  const walk = (dir: string) => {
+    let entries: fs.Dirent[] = [];
+    try {
+      entries = fs.readdirSync(dir, { withFileTypes: true });
+    } catch {
+      return;
+    }
+    for (const entry of entries) {
+      if (entry.isSymbolicLink() || skipExt.test(entry.name)) continue;
+      const full = path.join(dir, entry.name);
+      if (entry.isDirectory()) {
+        walk(full);
+      } else if (entry.isFile()) {
+        try {
+          const stat = fs.statSync(full);
+          const rel = path.relative(rootDir, full).replace(/\\/g, '/');
+          result[`${realmPrefix}/${rel}`] = {
+            size: stat.size,
+            mtime: stat.mtime.toISOString(),
+          };
+        } catch {
+          // ignore unreadable transient files
+        }
+      }
+    }
+  };
+  walk(rootDir);
+  return result;
+}
+
+export async function listLiveSysvolFilesRemote(
+  peerHost: string,
+  realm: string
+): Promise<{ ok: boolean; files: Record<string, { size: number; mtime: string }>; error?: string; command: string }> {
+  const realmLower = realm.toLowerCase();
+  const args = [`//${peerHost}/sysvol`, '--use-kerberos=required', '-D', realmLower, '-c', 'recurse; ls'];
+  const fallbackArgs = [`//${peerHost}/sysvol`, '-P', '-D', realmLower, '-c', 'recurse; ls'];
+  let res = await runSafeCommand('smbclient', args, { timeoutMs: 30000 });
+  if (res.exitCode !== 0) {
+    res = await runSafeCommand('smbclient', fallbackArgs, { timeoutMs: 30000 });
+  }
+  if (res.exitCode !== 0) {
+    return { ok: false, files: {}, error: res.stderr || 'Failed to list remote SYSVOL share over SMB.', command: res.command };
+  }
+
+  const files: Record<string, { size: number; mtime: string }> = {};
+  let currentDir = realmLower;
+  for (const rawLine of res.stdout.split(/\r?\n/)) {
+    const dirMatch = rawLine.match(/^\\(.*)$/);
+    if (dirMatch) {
+      currentDir = dirMatch[1].replace(/\\/g, '/').replace(/^\/+|\/+$/g, '');
+      continue;
+    }
+    const fileMatch = rawLine.match(/^\s+(.+?)\s+([AHRSND]*)\s+(\d+)\s+([A-Z][a-z]{2}\s+[A-Z][a-z]{2}\s+\d+\s+\d{2}:\d{2}:\d{2}\s+\d{4})\s*$/);
+    if (!fileMatch) continue;
+    const name = fileMatch[1].trim();
+    const attrs = fileMatch[2];
+    const size = Number(fileMatch[3]);
+    const dateStr = fileMatch[4];
+    if (name === '.' || name === '..' || attrs.includes('D')) continue;
+    if (/\.(tmp|lock|lck|swp)$/i.test(name)) continue;
+    const parsedDate = new Date(dateStr);
+    const relPath = currentDir ? `${currentDir}/${name}` : name;
+    files[relPath] = {
+      size: Number.isFinite(size) ? size : 0,
+      mtime: Number.isNaN(parsedDate.getTime()) ? new Date().toISOString() : parsedDate.toISOString(),
+    };
+  }
+  return { ok: true, files, command: res.command };
+}
+
+export async function transferLiveSysvolFile(params: {
+  direction: 'push' | 'pull';
+  peerHost: string;
+  realm: string;
+  relativePath: string;
+}): Promise<{ ok: boolean; error?: string; command: string; durationMs: number }> {
+  const sysvolRoot = '/var/lib/samba/sysvol';
+  const localPath = safeJoinUnderRoot(sysvolRoot, params.relativePath);
+  if (!localPath) {
+    return { ok: false, error: 'Rejected invalid SYSVOL relative path.', command: 'smbclient', durationMs: 0 };
+  }
+  const winRel = params.relativePath.replace(/\//g, '\\').replace(/^\\+/, '');
+  if (params.direction === 'pull') {
+    fs.mkdirSync(path.dirname(localPath), { recursive: true });
+  }
+  const cmd = params.direction === 'pull' ? `get "${winRel}" "${localPath}"` : `put "${localPath}" "${winRel}"`;
+  const args = [`//${params.peerHost}/sysvol`, '--use-kerberos=required', '-c', cmd];
+  let res = await runSafeCommand('smbclient', args, { timeoutMs: 30000 });
+  if (res.exitCode !== 0) {
+    res = await runSafeCommand('smbclient', [`//${params.peerHost}/sysvol`, '-P', '-c', cmd], { timeoutMs: 30000 });
+  }
+  return {
+    ok: res.exitCode === 0,
+    error: res.exitCode === 0 ? undefined : res.stderr || 'SMB file transfer failed.',
+    command: res.command,
+    durationMs: res.durationMs,
+  };
+}
+
+export async function runLiveSysvolReset(): Promise<ExecResult> {
+  return runSafeCommand('samba-tool', ['ntacl', 'sysvolreset'], { timeoutMs: 60000 });
+}
+
+export async function listLivePeerDcs(
+  ctx: LiveAdContext,
+  localHostname: string
+): Promise<Array<{ hostname: string; fqdn: string; ip: string; site: string; isLocal: boolean }>> {
+  const realmLower = (ctx.realm || '').toLowerCase();
+  const map = new Map<string, { hostname: string; fqdn: string; ip: string; site: string; isLocal: boolean }>();
+  const localLower = localHostname.toLowerCase().split('.')[0];
+
+  if (realmLower && resolveBinary('dig')) {
+    const srv = await runSafeCommand('dig', ['+short', 'SRV', `_ldap._tcp.dc._msdcs.${realmLower}`], { timeoutMs: 8000 });
+    if (srv.exitCode === 0 && srv.stdout.trim()) {
+      for (const line of srv.stdout.split(/\r?\n/)) {
+        const parts = line.trim().split(/\s+/);
+        if (parts.length < 4) continue;
+        const fqdn = parts[3].replace(/\.$/, '').toLowerCase();
+        if (!fqdn) continue;
+        const short = fqdn.split('.')[0];
+        let ip = '';
+        const aRes = await runSafeCommand('dig', ['+short', 'A', fqdn], { timeoutMs: 5000 });
+        if (aRes.exitCode === 0) {
+          ip = aRes.stdout.split(/\r?\n/).map((l) => l.trim()).find((l) => /^\d+\.\d+\.\d+\.\d+$/.test(l)) || '';
+        }
+        map.set(fqdn, {
+          hostname: short,
+          fqdn,
+          ip: ip || '-',
+          site: 'Default-First-Site-Name',
+          isLocal: short === localLower,
+        });
+      }
+    }
+  }
+
+  if (ctx.role === 'ad_dc' && resolveBinary('ldbsearch')) {
+    const res = await runSafeCommand(
+      'ldbsearch',
+      ['-H', '/var/lib/samba/private/sam.ldb', '(&(objectClass=computer)(userAccountControl:1.2.840.113556.1.4.803:=8192))', 'name', 'dNSHostName'],
+      { timeoutMs: 12000 }
+    );
+    if (res.exitCode === 0) {
+      for (const rec of parseLdifRecords(res.stdout)) {
+        const fqdn = (rec.dnshostname?.[0] || '').toLowerCase();
+        const short = (rec.name?.[0] || fqdn.split('.')[0] || '').toLowerCase();
+        if (!short) continue;
+        const key = fqdn || `${short}.${realmLower}`;
+        if (!map.has(key)) {
+          map.set(key, {
+            hostname: short,
+            fqdn: key,
+            ip: '-',
+            site: 'Default-First-Site-Name',
+            isLocal: short === localLower,
+          });
+        }
+      }
+    }
+  }
+
+  return Array.from(map.values()).sort((a, b) => a.fqdn.localeCompare(b.fqdn, undefined, { sensitivity: 'base' }));
+}
+
+export async function discoverLivePeersFromAdDns(
+  ctx: LiveAdContext,
+  localHostname: string
+): Promise<Array<{ host: string; name: string; roleHint: SambaRole | null; realmHint: string | null }>> {
+  const results = new Map<string, { host: string; name: string; roleHint: SambaRole | null; realmHint: string | null }>();
+  const localLower = localHostname.toLowerCase().split('.')[0];
+  const dcs = await listLivePeerDcs(ctx, localHostname);
+  for (const dc of dcs) {
+    if (dc.isLocal) continue;
+    results.set(dc.fqdn.toLowerCase(), {
+      host: dc.fqdn,
+      name: dc.hostname.toUpperCase(),
+      roleHint: 'ad_dc',
+      realmHint: ctx.realm,
+    });
+  }
+
+  if (ctx.role === 'ad_dc' && resolveBinary('ldbsearch')) {
+    const res = await runSafeCommand(
+      'ldbsearch',
+      ['-H', '/var/lib/samba/private/sam.ldb', '(objectClass=computer)', 'name', 'dNSHostName', 'operatingSystem'],
+      { timeoutMs: 12000 }
+    );
+    if (res.exitCode === 0) {
+      for (const rec of parseLdifRecords(res.stdout)) {
+        const fqdn = (rec.dnshostname?.[0] || '').toLowerCase();
+        const osName = (rec.operatingsystem?.[0] || '').toLowerCase();
+        if (!fqdn) continue;
+        const short = fqdn.split('.')[0];
+        if (short === localLower || results.has(fqdn)) continue;
+        if (osName.includes('linux') || osName.includes('ubuntu') || osName.includes('samba') || osName.includes('unix')) {
+          results.set(fqdn, {
+            host: fqdn,
+            name: short.toUpperCase(),
+            roleHint: 'member',
+            realmHint: ctx.realm,
+          });
+        }
+      }
+    }
+  } else if (ctx.role === 'member' && resolveBinary('net')) {
+    const res = await runSafeCommand(
+      'net',
+      ['ads', 'search', '-P', '(objectClass=computer)', 'name', 'dNSHostName', 'operatingSystem'],
+      { timeoutMs: 15000 }
+    );
+    if (res.exitCode === 0) {
+      for (const rec of parseNetAdsKeyValues(res.stdout)) {
+        const fqdn = (rec.dnshostname || '').toLowerCase();
+        const osName = (rec.operatingsystem || '').toLowerCase();
+        if (!fqdn) continue;
+        const short = fqdn.split('.')[0];
+        if (short === localLower || results.has(fqdn)) continue;
+        if (osName.includes('linux') || osName.includes('ubuntu') || osName.includes('samba') || osName.includes('unix')) {
+          results.set(fqdn, {
+            host: fqdn,
+            name: short.toUpperCase(),
+            roleHint: 'member',
+            realmHint: ctx.realm,
+          });
+        }
+      }
+    }
+  }
+
+  return Array.from(results.values()).sort((a, b) => a.host.localeCompare(b.host, undefined, { sensitivity: 'base' }));
+}
+
+export async function changeLiveAdPassword(params: {
+  username: string;
+  currentPassword: string;
+  newPassword: string;
+  workgroup: string;
+  realm: string | null;
+}): Promise<{ ok: boolean; error?: string; command: string }> {
+  const { spawn } = await import('node:child_process');
+  const kpasswdBin = resolveBinary('kpasswd');
+  const smbpasswdBin = resolveBinary('smbpasswd');
+  const principal = params.realm ? `${params.username}@${params.realm.toUpperCase()}` : params.username;
+
+  if (kpasswdBin) {
+    const ok = await new Promise<{ ok: boolean; stderr: string }>((resolve) => {
+      const child = spawn(kpasswdBin, [principal], { shell: false });
+      let stderr = '';
+      child.stderr.on('data', (d) => {
+        stderr += String(d);
+      });
+      child.stdin.write(`${params.currentPassword}\n${params.newPassword}\n${params.newPassword}\n`);
+      child.stdin.end();
+      const timer = setTimeout(() => {
+        child.kill('SIGTERM');
+        resolve({ ok: false, stderr: 'kpasswd timed out.' });
+      }, 15000);
+      child.on('close', (code) => {
+        clearTimeout(timer);
+        resolve({ ok: code === 0, stderr });
+      });
+      child.on('error', (err) => {
+        clearTimeout(timer);
+        resolve({ ok: false, stderr: err.message });
+      });
+    });
+    if (ok.ok) return { ok: true, command: `kpasswd ${principal}` };
+    if (!smbpasswdBin) {
+      return { ok: false, error: ok.stderr.trim() || 'Password change failed.', command: `kpasswd ${principal}` };
+    }
+  }
+
+  if (smbpasswdBin) {
+    const res = await new Promise<{ ok: boolean; stderr: string }>((resolve) => {
+      const child = spawn(smbpasswdBin, ['-s', '-U', params.username], { shell: false });
+      let stderr = '';
+      child.stderr.on('data', (d) => {
+        stderr += String(d);
+      });
+      child.stdin.write(`${params.currentPassword}\n${params.newPassword}\n${params.newPassword}\n`);
+      child.stdin.end();
+      const timer = setTimeout(() => {
+        child.kill('SIGTERM');
+        resolve({ ok: false, stderr: 'smbpasswd timed out.' });
+      }, 15000);
+      child.on('close', (code) => {
+        clearTimeout(timer);
+        resolve({ ok: code === 0, stderr });
+      });
+      child.on('error', (err) => {
+        clearTimeout(timer);
+        resolve({ ok: false, stderr: err.message });
+      });
+    });
+    return {
+      ok: res.ok,
+      error: res.ok ? undefined : res.stderr.trim() || 'Password change failed.',
+      command: `smbpasswd -s -U ${params.username}`,
+    };
+  }
+
+  return {
+    ok: false,
+    error: 'Neither kpasswd nor smbpasswd is installed on this host.',
+    command: `kpasswd ${principal}`,
+  };
+}
