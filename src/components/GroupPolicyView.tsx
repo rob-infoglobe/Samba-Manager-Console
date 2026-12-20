@@ -17,10 +17,12 @@ import type {
   GpoContainerLinks,
   GpoObject,
   GpoSecurityPermission,
+  GpoSettingsDocument,
   GpoStatusMode,
   SystemStatus,
 } from '../types.ts';
 import { apiFetch, formatDateTime, formatRelativeTime } from '../api.ts';
+import { GpoSettingsEditor } from './GpoSettingsEditor.tsx';
 import {
   Button,
   CommandPreview,
@@ -107,12 +109,19 @@ export function GroupPolicyView({
 
   // Edit drawer
   const [selectedGpoId, setSelectedGpoId] = useState<string | null>(null);
-  const [drawerTab, setDrawerTab] = useState<'general' | 'links' | 'security'>('general');
+  const [drawerTab, setDrawerTab] = useState<'general' | 'settings' | 'links' | 'security'>('general');
   const [editName, setEditName] = useState('');
   const [editDesc, setEditDesc] = useState('');
   const [editStatus, setEditStatus] = useState<GpoStatusMode>('enabled');
   const [editWmiFilter, setEditWmiFilter] = useState('');
   const [drawerError, setDrawerError] = useState<string | null>(null);
+
+  // GPO Settings editor state
+  const [gpoSettings, setGpoSettings] = useState<GpoSettingsDocument | null>(null);
+  const [settingsLoading, setSettingsLoading] = useState(false);
+  const [settingsDirty, setSettingsDirty] = useState(false);
+  const [settingsComputerChanged, setSettingsComputerChanged] = useState(false);
+  const [settingsUserChanged, setSettingsUserChanged] = useState(false);
 
   // Link add inside GPO drawer
   const [addLinkContainerDn, setAddLinkContainerDn] = useState('');
@@ -239,15 +248,70 @@ export function GroupPolicyView({
     },
   });
 
-  const openGpoDrawer = (gpo: GpoObject, initialTab: 'general' | 'links' | 'security' = 'general') => {
+  const loadGpoSettings = useCallback(async (gpoId: string) => {
+    setSettingsLoading(true);
+    setDrawerError(null);
+    try {
+      const doc = await apiFetch<GpoSettingsDocument>(`/api/ad/gpos/${encodeURIComponent(gpoId)}/settings`);
+      setGpoSettings(doc);
+      setSettingsDirty(false);
+      setSettingsComputerChanged(false);
+      setSettingsUserChanged(false);
+    } catch (err) {
+      setGpoSettings(null);
+      setDrawerError(err instanceof Error ? err.message : 'Unable to load GPO settings.');
+    } finally {
+      setSettingsLoading(false);
+    }
+  }, []);
+
+  const handleSaveSettings = async () => {
+    if (!selectedGpo || !gpoSettings) return;
+    setBusyAction('save-settings');
+    setDrawerError(null);
+    try {
+      const res = await apiFetch<{ settings: GpoSettingsDocument }>(
+        `/api/ad/gpos/${encodeURIComponent(selectedGpo.id)}/settings`,
+        {
+          method: 'PUT',
+          body: JSON.stringify({
+            computerPolicies: gpoSettings.computerPolicies,
+            userPolicies: gpoSettings.userPolicies,
+            securityPolicy: gpoSettings.securityPolicy,
+            computerChanged: settingsComputerChanged || !settingsUserChanged,
+            userChanged: settingsUserChanged,
+          }),
+        }
+      );
+      setGpoSettings(res.settings);
+      setSettingsDirty(false);
+      setSettingsComputerChanged(false);
+      setSettingsUserChanged(false);
+      onNotify(`Saved policy settings for "${selectedGpo.displayName}".`);
+      await loadGpos();
+    } catch (err) {
+      setDrawerError(err instanceof Error ? err.message : 'Unable to save GPO settings.');
+    } finally {
+      setBusyAction(null);
+    }
+  };
+
+  const openGpoDrawer = (gpo: GpoObject, initialTab: 'general' | 'settings' | 'links' | 'security' = 'general') => {
     setSelectedGpoId(gpo.id);
     setDrawerTab(initialTab);
     setDrawerError(null);
+    setGpoSettings(null);
+    setSettingsDirty(false);
+    setSettingsComputerChanged(false);
+    setSettingsUserChanged(false);
     setAddLinkContainerDn(sortedContainers[0]?.containerDn || '');
     setAddLinkEnforced(false);
     setAddLinkEnabled(true);
     setAddPrincipal(sortedPrincipals[0]?.name || '');
     setAddPermission('apply_group_policy');
+    if (initialTab === 'settings') {
+      void loadGpoSettings(gpo.id);
+    }
   };
 
   const handleCreateGpo = async (e: React.FormEvent) => {
@@ -624,7 +688,10 @@ export function GroupPolicyView({
                           </td>
                           <td className="px-5 py-3 text-right whitespace-nowrap">
                             <div className="inline-flex items-center gap-1.5">
-                              <Button variant="secondary" size="sm" onClick={() => openGpoDrawer(gpo, 'general')}>
+                              <Button variant="secondary" size="sm" onClick={() => openGpoDrawer(gpo, 'settings')}>
+                                Edit Settings
+                              </Button>
+                              <Button variant="ghost" size="sm" onClick={() => openGpoDrawer(gpo, 'general')}>
                                 Manage
                               </Button>
                               {canManage && !gpo.builtIn ? (
@@ -924,7 +991,7 @@ export function GroupPolicyView({
         title={selectedGpo?.displayName || 'Manage GPO'}
         subtitle={selectedGpo?.id || ''}
         onClose={() => setSelectedGpoId(null)}
-        widthClass="max-w-2xl"
+        widthClass={drawerTab === 'settings' ? 'max-w-4xl' : 'max-w-2xl'}
         footer={
           selectedGpo ? (
             <div className="w-full flex items-center justify-between gap-3">
@@ -964,6 +1031,14 @@ export function GroupPolicyView({
                   >
                     {busyAction === 'save-general' ? 'Saving...' : 'Save Changes'}
                   </Button>
+                ) : drawerTab === 'settings' && canManage ? (
+                  <Button
+                    variant="primary"
+                    disabled={busyAction === 'save-settings' || settingsLoading || !gpoSettings || !settingsDirty}
+                    onClick={handleSaveSettings}
+                  >
+                    {busyAction === 'save-settings' ? 'Saving...' : 'Save Settings'}
+                  </Button>
                 ) : null}
               </div>
             </div>
@@ -978,10 +1053,11 @@ export function GroupPolicyView({
               </NoticeBanner>
             ) : null}
 
-            <div className="flex items-center gap-1 border-b border-[#E2E8F0]">
+            <div className="flex flex-wrap items-center gap-1 border-b border-[#E2E8F0]">
               {(
                 [
                   { id: 'general', label: 'General' },
+                  { id: 'settings', label: 'Settings' },
                   { id: 'links', label: `Links (${selectedGpo.links.length})` },
                   { id: 'security', label: `Security Filtering (${selectedGpo.security.length})` },
                 ] as const
@@ -989,7 +1065,12 @@ export function GroupPolicyView({
                 <button
                   key={t.id}
                   type="button"
-                  onClick={() => setDrawerTab(t.id)}
+                  onClick={() => {
+                    setDrawerTab(t.id);
+                    if (t.id === 'settings' && !gpoSettings && !settingsLoading && selectedGpo) {
+                      void loadGpoSettings(selectedGpo.id);
+                    }
+                  }}
                   className={`px-3.5 py-2 text-xs font-semibold border-b-2 transition-colors cursor-pointer ${
                     drawerTab === t.id
                       ? 'border-[#0066CC] text-[#0052A3]'
@@ -1079,6 +1160,24 @@ export function GroupPolicyView({
                   command={`ldbmodify -H /var/lib/samba/private/sam.ldb  # CN=${selectedGpo.id},CN=Policies,CN=System,${data?.baseDn || ''}`}
                 />
               </form>
+            ) : drawerTab === 'settings' ? (
+              <GpoSettingsEditor
+                gpoId={selectedGpo.id}
+                settings={gpoSettings}
+                loading={settingsLoading}
+                canManage={canManage}
+                dirty={settingsDirty}
+                onChange={(next, scopeChanged) => {
+                  setGpoSettings(next);
+                  setSettingsDirty(true);
+                  if (scopeChanged === 'computer' || scopeChanged === 'both') {
+                    setSettingsComputerChanged(true);
+                  }
+                  if (scopeChanged === 'user' || scopeChanged === 'both') {
+                    setSettingsUserChanged(true);
+                  }
+                }}
+              />
             ) : drawerTab === 'links' ? (
               <div className="space-y-5">
                 {canManage ? (

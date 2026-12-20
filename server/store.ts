@@ -10,6 +10,7 @@ import type {
   AuditEntry,
   DnsBackend,
   GpoObject,
+  GpoSettingsDocument,
   OrganizationalUnit,
   PeerServer,
   SambaRole,
@@ -76,6 +77,7 @@ export interface PersistedState {
   };
   simGpos?: GpoObject[];
   simGpoBlockedContainers?: string[];
+  simGpoSettings?: Record<string, GpoSettingsDocument>;
 }
 
 const DATA_DIR = path.resolve(process.cwd(), 'data');
@@ -843,6 +845,7 @@ export class StateStore {
     this.state.simSysvolFiles = undefined;
     this.state.simGpos = undefined;
     this.state.simGpoBlockedContainers = undefined;
+    this.state.simGpoSettings = undefined;
     this.save();
   }
 
@@ -958,9 +961,16 @@ export class StateStore {
     const realm = (this.state.realm || 'corp.example.com').toLowerCase();
     const baseDn = this.state.baseDn || realmToBaseDn(realm);
     if (Array.isArray(this.state.simGpos) && this.state.simGpos.length > 0) {
+      let changed = false;
       if (!Array.isArray(this.state.simGpoBlockedContainers)) {
         this.state.simGpoBlockedContainers = [];
+        changed = true;
       }
+      if (!this.state.simGpoSettings) {
+        this.state.simGpoSettings = this.buildDefaultSimGpoSettings();
+        changed = true;
+      }
+      if (changed) this.save();
       return;
     }
 
@@ -1074,7 +1084,160 @@ export class StateStore {
       },
     ];
     this.state.simGpoBlockedContainers = [];
+    this.state.simGpoSettings = this.buildDefaultSimGpoSettings();
     this.save();
+  }
+
+  private buildDefaultSimGpoSettings(): Record<string, GpoSettingsDocument> {
+    const g1 = '{31B2F340-016D-11D2-945F-00C04FB984F9}';
+    const g2 = '{6AC1786C-016F-11D2-945F-00C04FB984F9}';
+    const g3 = '{8F3A1120-209A-4D55-A021-9A2B1C3D4E5F}';
+    const g4 = '{B4E72C91-55A3-41D8-9E12-7C8F0A1B2C3D}';
+    const realm = (this.state.realm || 'corp.example.com').toLowerCase();
+    return {
+      [g1]: {
+        gpoId: g1,
+        displayName: 'Default Domain Policy',
+        computerVersion: 14,
+        userVersion: 1,
+        computerPolicies: [
+          {
+            id: 'sim-c-smb1',
+            key: 'SYSTEM\\CurrentControlSet\\Services\\LanmanServer\\Parameters',
+            valueName: 'SMB1',
+            type: 'REG_DWORD',
+            data: '0',
+          },
+          {
+            id: 'sim-c-ntlm',
+            key: 'SYSTEM\\CurrentControlSet\\Control\\Lsa',
+            valueName: 'LmCompatibilityLevel',
+            type: 'REG_DWORD',
+            data: '5',
+          },
+        ],
+        userPolicies: [],
+        securityPolicy: {
+          minimumPasswordLength: 10,
+          passwordComplexity: true,
+          passwordHistorySize: 24,
+          maximumPasswordAge: 90,
+          minimumPasswordAge: 1,
+          clearTextPassword: false,
+          lockoutBadCount: 5,
+          resetLockoutCount: 15,
+          lockoutDuration: 15,
+          maxTicketAge: 10,
+          maxRenewAge: 7,
+          maxServiceAge: 600,
+          maxClockSkew: 5,
+          ticketValidateClient: true,
+        },
+        extraInfSections: [],
+        source: 'simulator',
+        sysvolFiles: { gptIni: true, machineRegistryPol: true, userRegistryPol: false, gptTmplInf: true },
+      },
+      [g2]: {
+        gpoId: g2,
+        displayName: 'Default Domain Controllers Policy',
+        computerVersion: 8,
+        userVersion: 0,
+        computerPolicies: [
+          {
+            id: 'sim-c-smbsign',
+            key: 'SYSTEM\\CurrentControlSet\\Services\\LanmanServer\\Parameters',
+            valueName: 'RequireSecuritySignature',
+            type: 'REG_DWORD',
+            data: '1',
+          },
+          {
+            id: 'sim-c-llmnr',
+            key: 'SOFTWARE\\Policies\\Microsoft\\Windows NT\\DNSClient',
+            valueName: 'EnableMulticast',
+            type: 'REG_DWORD',
+            data: '0',
+          },
+        ],
+        userPolicies: [],
+        securityPolicy: {
+          lockoutBadCount: 5,
+          resetLockoutCount: 30,
+          lockoutDuration: 30,
+        },
+        extraInfSections: ['Privilege Rights', 'Event Audit'],
+        source: 'simulator',
+        sysvolFiles: { gptIni: true, machineRegistryPol: true, userRegistryPol: false, gptTmplInf: true },
+      },
+      [g3]: {
+        gpoId: g3,
+        displayName: 'Workstation Drive Mappings',
+        computerVersion: 0,
+        userVersion: 6,
+        computerPolicies: [],
+        userPolicies: [
+          {
+            id: 'sim-u-scrtime',
+            key: 'SOFTWARE\\Policies\\Microsoft\\Windows\\Control Panel\\Desktop',
+            valueName: 'ScreenSaveTimeOut',
+            type: 'REG_SZ',
+            data: '600',
+          },
+          {
+            id: 'sim-u-scrsec',
+            key: 'SOFTWARE\\Policies\\Microsoft\\Windows\\Control Panel\\Desktop',
+            valueName: 'ScreenSaverIsSecure',
+            type: 'REG_SZ',
+            data: '1',
+          },
+          {
+            id: 'sim-u-home',
+            key: 'SOFTWARE\\Policies\\Microsoft\\Edge',
+            valueName: 'HomepageLocation',
+            type: 'REG_SZ',
+            data: `https://intranet.${realm}`,
+          },
+        ],
+        securityPolicy: {},
+        extraInfSections: [],
+        source: 'simulator',
+        sysvolFiles: { gptIni: true, machineRegistryPol: false, userRegistryPol: true, gptTmplInf: false },
+      },
+      [g4]: {
+        gpoId: g4,
+        displayName: 'Legacy Kiosk Restrictions (Disabled)',
+        computerVersion: 3,
+        userVersion: 4,
+        computerPolicies: [
+          {
+            id: 'sim-c-usb',
+            key: 'SYSTEM\\CurrentControlSet\\Services\\USBSTOR',
+            valueName: 'Start',
+            type: 'REG_DWORD',
+            data: '4',
+          },
+        ],
+        userPolicies: [
+          {
+            id: 'sim-u-nocp',
+            key: 'SOFTWARE\\Microsoft\\Windows\\CurrentVersion\\Policies\\Explorer',
+            valueName: 'NoControlPanel',
+            type: 'REG_DWORD',
+            data: '1',
+          },
+          {
+            id: 'sim-u-norun',
+            key: 'SOFTWARE\\Microsoft\\Windows\\CurrentVersion\\Policies\\Explorer',
+            valueName: 'NoRun',
+            type: 'REG_DWORD',
+            data: '1',
+          },
+        ],
+        securityPolicy: {},
+        extraInfSections: [],
+        source: 'simulator',
+        sysvolFiles: { gptIni: true, machineRegistryPol: true, userRegistryPol: true, gptTmplInf: false },
+      },
+    };
   }
 
   syncMemberships(userSam: string, desiredGroups: string[]): void {

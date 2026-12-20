@@ -489,3 +489,61 @@ export interface GpoContainerLinks {
   }>;
 }
 
+export type GpoRegistryValueType =
+  | 'REG_SZ'
+  | 'REG_EXPAND_SZ'
+  | 'REG_BINARY'
+  | 'REG_DWORD'
+  | 'REG_MULTI_SZ'
+  | 'REG_QWORD';
+
+export type GpoPolicyScope = 'computer' | 'user';
+
+export interface GpoRegistryEntry {
+  id: string;
+  key: string;
+  valueName: string;
+  type: GpoRegistryValueType;
+  data: string; // string for SZ/EXPAND_SZ/QWORD, decimal for DWORD, newline-separated for MULTI_SZ, hex for BINARY
+  deleteValue?: boolean;
+}
+
+export interface GpoSecurityPolicySettings {
+  // [System Access] — Password Policy
+  minimumPasswordLength?: number | null;
+  passwordComplexity?: boolean | null;
+  passwordHistorySize?: number | null;
+  maximumPasswordAge?: number | null;
+  minimumPasswordAge?: number | null;
+  clearTextPassword?: boolean | null;
+  // [System Access] — Account Lockout Policy
+  lockoutBadCount?: number | null;
+  resetLockoutCount?: number | null;
+  lockoutDuration?: number | null;
+  // [Kerberos Policy]
+  maxTicketAge?: number | null;
+  maxRenewAge?: number | null;
+  maxServiceAge?: number | null;
+  maxClockSkew?: number | null;
+  ticketValidateClient?: boolean | null;
+}
+
+export interface GpoSettingsDocument {
+  gpoId: string;
+  displayName: string;
+  computerVersion: number;
+  userVersion: number;
+  computerPolicies: GpoRegistryEntry[];
+  userPolicies: GpoRegistryEntry[];
+  securityPolicy: GpoSecurityPolicySettings;
+  extraInfSections: string[]; // preserved non-managed section names in GptTmpl.inf
+  source: 'sysvol' | 'simulator';
+  sysvolFiles: {
+    gptIni: boolean;
+    machineRegistryPol: boolean;
+    userRegistryPol: boolean;
+    gptTmplInf: boolean;
+  };
+}
+
+

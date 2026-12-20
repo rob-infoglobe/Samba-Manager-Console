@@ -37,10 +37,26 @@ import type {
   SysvolPeerDc,
   SysvolSyncRun,
   UiAccessRule,
+  GpoSettingsDocument,
   UiRole,
 } from './src/types.ts';
 import {
+  CSE_MACHINE_REGISTRY,
+  CSE_MACHINE_SECURITY,
+  CSE_USER_REGISTRY,
+  hasAnySecurityPolicySetting,
+  mergeExtensionNames,
+  parseGptTmplInf,
+  parseRegistryPol,
+  serializeGptTmplInf,
+  serializeRegistryPol,
+  updateGptIniVersion,
+  validateRegistryEntries,
+  validateSecurityPolicySettings,
+} from './server/gpoSettings.ts';
+import {
   addLiveGpoSecurityAce,
+  applyLdifModify,
   authenticateLiveAdUser,
   authenticateLiveUnixUser,
   changeLiveAdPassword,
@@ -4160,6 +4176,335 @@ app.post('/api/ad/gpos/:gpoId/backup', requireAuth, requireGpoManage, async (req
       })
     );
     res.json({ ok: true, backupPath: backupDir, audit });
+  } catch (err) {
+    sendError(res, err);
+  }
+});
+
+// Read actual GPO policy settings (Registry.pol Computer/User + GptTmpl.inf Security/Kerberos)
+app.get('/api/ad/gpos/:gpoId/settings', requireAuth, async (req, res) => {
+  try {
+    const system = await inspectSystemStatus();
+    assertValid(system.role === 'ad_dc', 'Group Policy settings require an Active Directory Domain Controller.');
+    const gpoId = cleanText(req.params.gpoId, 64).toUpperCase();
+    assertValid(GPO_GUID_RE.test(gpoId), 'Invalid GPO GUID.');
+
+    if (system.mode === 'live') {
+      const ctx = {
+        role: system.role,
+        realm: system.realm,
+        workgroup: system.workgroup,
+        baseDn: system.baseDn,
+      };
+      const { gpos } = await readLiveGpos(ctx);
+      const gpo = gpos.find((g) => g.id.toUpperCase() === gpoId);
+      assertValid(Boolean(gpo), `GPO ${gpoId} not found.`);
+      if (!gpo) return;
+
+      const sysvolRealmDir = resolveLiveSysvolRealmDir(system.realm);
+      const gptIniPath = safeJoinUnderRoot(sysvolRealmDir, `Policies/${gpoId}/GPT.INI`);
+      const machinePolPath = safeJoinUnderRoot(sysvolRealmDir, `Policies/${gpoId}/Machine/Registry.pol`);
+      const userPolPath = safeJoinUnderRoot(sysvolRealmDir, `Policies/${gpoId}/User/Registry.pol`);
+      const infPath = safeJoinUnderRoot(
+        sysvolRealmDir,
+        `Policies/${gpoId}/Machine/Microsoft/Windows NT/SecEdit/GptTmpl.inf`
+      );
+      if (!gptIniPath || !machinePolPath || !userPolPath || !infPath) {
+        res.status(400).json({ error: 'Invalid GPO SYSVOL path.' });
+        return;
+      }
+
+      const exists = (p: string) => {
+        try {
+          return fs.existsSync(p) && fs.statSync(p).isFile();
+        } catch {
+          return false;
+        }
+      };
+
+      const hasGptIni = exists(gptIniPath);
+      const hasMachinePol = exists(machinePolPath);
+      const hasUserPol = exists(userPolPath);
+      const hasInf = exists(infPath);
+
+      const computerPolicies = hasMachinePol
+        ? parseRegistryPol(fs.readFileSync(machinePolPath), 'computer')
+        : [];
+      const userPolicies = hasUserPol
+        ? parseRegistryPol(fs.readFileSync(userPolPath), 'user')
+        : [];
+      const parsedInf = hasInf
+        ? parseGptTmplInf(fs.readFileSync(infPath))
+        : { securityPolicy: {}, extraInfSections: [] };
+
+      const doc: GpoSettingsDocument = {
+        gpoId,
+        displayName: gpo.displayName,
+        computerVersion: gpo.computerVersion,
+        userVersion: gpo.userVersion,
+        computerPolicies,
+        userPolicies,
+        securityPolicy: parsedInf.securityPolicy,
+        extraInfSections: parsedInf.extraInfSections,
+        source: 'sysvol',
+        sysvolFiles: {
+          gptIni: hasGptIni,
+          machineRegistryPol: hasMachinePol,
+          userRegistryPol: hasUserPol,
+          gptTmplInf: hasInf,
+        },
+      };
+      res.json(doc);
+      return;
+    }
+
+    store.ensureSimulatorGpoSeed();
+    const state = store.get();
+    const gpo = (state.simGpos || []).find((g) => g.id.toUpperCase() === gpoId);
+    assertValid(Boolean(gpo), `GPO ${gpoId} not found.`);
+    if (!gpo) return;
+
+    const existing = state.simGpoSettings?.[gpoId];
+    const doc: GpoSettingsDocument = existing
+      ? {
+          ...existing,
+          displayName: gpo.displayName,
+          computerVersion: gpo.computerVersion,
+          userVersion: gpo.userVersion,
+          source: 'simulator',
+        }
+      : {
+          gpoId,
+          displayName: gpo.displayName,
+          computerVersion: gpo.computerVersion,
+          userVersion: gpo.userVersion,
+          computerPolicies: [],
+          userPolicies: [],
+          securityPolicy: {},
+          extraInfSections: [],
+          source: 'simulator',
+          sysvolFiles: {
+            gptIni: true,
+            machineRegistryPol: false,
+            userRegistryPol: false,
+            gptTmplInf: false,
+          },
+        };
+    res.json(doc);
+  } catch (err) {
+    sendError(res, err);
+  }
+});
+
+// Save actual GPO policy settings (updates Registry.pol, GptTmpl.inf, GPT.INI, AD versionNumber & CSE extension GUIDs)
+app.put('/api/ad/gpos/:gpoId/settings', requireAuth, requireGpoManage, async (req: AuthedRequest, res) => {
+  try {
+    const system = await inspectSystemStatus();
+    assertValid(system.role === 'ad_dc', 'Editing Group Policy settings requires an Active Directory Domain Controller.');
+    const gpoId = cleanText(req.params.gpoId, 64).toUpperCase();
+    assertValid(GPO_GUID_RE.test(gpoId), 'Invalid GPO GUID.');
+
+    const computerPolicies = validateRegistryEntries(req.body?.computerPolicies, 'computer');
+    const userPolicies = validateRegistryEntries(req.body?.userPolicies, 'user');
+    const securityPolicy = validateSecurityPolicySettings(req.body?.securityPolicy);
+    const hasSecurity = hasAnySecurityPolicySetting(securityPolicy);
+
+    const computerChanged = Boolean(req.body?.computerChanged ?? true);
+    const userChanged = Boolean(req.body?.userChanged ?? true);
+
+    if (system.mode === 'live') {
+      const ctx = {
+        role: system.role,
+        realm: system.realm,
+        workgroup: system.workgroup,
+        baseDn: system.baseDn,
+      };
+      const { gpos } = await readLiveGpos(ctx);
+      const gpo = gpos.find((g) => g.id.toUpperCase() === gpoId);
+      assertValid(Boolean(gpo), `GPO ${gpoId} not found.`);
+      if (!gpo) return;
+
+      const sysvolRealmDir = resolveLiveSysvolRealmDir(system.realm);
+      const gptIniPath = safeJoinUnderRoot(sysvolRealmDir, `Policies/${gpoId}/GPT.INI`);
+      const machinePolPath = safeJoinUnderRoot(sysvolRealmDir, `Policies/${gpoId}/Machine/Registry.pol`);
+      const userPolPath = safeJoinUnderRoot(sysvolRealmDir, `Policies/${gpoId}/User/Registry.pol`);
+      const infPath = safeJoinUnderRoot(
+        sysvolRealmDir,
+        `Policies/${gpoId}/Machine/Microsoft/Windows NT/SecEdit/GptTmpl.inf`
+      );
+      if (!gptIniPath || !machinePolPath || !userPolPath || !infPath) {
+        res.status(400).json({ error: 'Invalid GPO SYSVOL path.' });
+        return;
+      }
+
+      const nextComputerVer = computerChanged ? (gpo.computerVersion + 1) & 0xffff : gpo.computerVersion;
+      const nextUserVer = userChanged ? (gpo.userVersion + 1) & 0xffff : gpo.userVersion;
+      const combinedVersion = ((nextUserVer & 0xffff) << 16) | (nextComputerVer & 0xffff);
+
+      // Write Machine/Registry.pol
+      if (computerPolicies.length > 0 || fs.existsSync(machinePolPath)) {
+        fs.mkdirSync(path.dirname(machinePolPath), { recursive: true });
+        fs.writeFileSync(machinePolPath, serializeRegistryPol(computerPolicies));
+      }
+
+      // Write User/Registry.pol
+      if (userPolicies.length > 0 || fs.existsSync(userPolPath)) {
+        fs.mkdirSync(path.dirname(userPolPath), { recursive: true });
+        fs.writeFileSync(userPolPath, serializeRegistryPol(userPolicies));
+      }
+
+      // Write GptTmpl.inf (preserve existing non-managed sections such as Privilege Rights / Event Audit)
+      let extraInfSections: string[] = [];
+      if (hasSecurity || fs.existsSync(infPath)) {
+        const existingInf = fs.existsSync(infPath) ? fs.readFileSync(infPath) : null;
+        fs.mkdirSync(path.dirname(infPath), { recursive: true });
+        const serializedInf = serializeGptTmplInf(existingInf, securityPolicy);
+        fs.writeFileSync(infPath, serializedInf);
+        extraInfSections = parseGptTmplInf(serializedInf).extraInfSections;
+      }
+
+      // Update GPT.INI version
+      fs.mkdirSync(path.dirname(gptIniPath), { recursive: true });
+      const existingIni = fs.existsSync(gptIniPath) ? fs.readFileSync(gptIniPath, 'utf8') : null;
+      fs.writeFileSync(gptIniPath, updateGptIniVersion(existingIni, combinedVersion), 'utf8');
+
+      // Read existing extension names from AD so we merge without clobbering other CSEs
+      let existingMachExt = '';
+      let existingUserExt = '';
+      const extRes = await runSafeCommand(
+        'ldbsearch',
+        [
+          '-H',
+          '/var/lib/samba/private/sam.ldb',
+          '-b',
+          gpo.dn,
+          '-s',
+          'base',
+          'gPCMachineExtensionNames',
+          'gPCUserExtensionNames',
+        ],
+        { timeoutMs: 10000 }
+      );
+      if (extRes.exitCode === 0) {
+        const machMatch = extRes.stdout.match(/^gPCMachineExtensionNames:\s*(.+)$/im);
+        const userMatch = extRes.stdout.match(/^gPCUserExtensionNames:\s*(.+)$/im);
+        if (machMatch) existingMachExt = machMatch[1].trim();
+        if (userMatch) existingUserExt = userMatch[1].trim();
+      }
+
+      const addMachCse: string[] = [];
+      if (computerPolicies.length > 0) addMachCse.push(CSE_MACHINE_REGISTRY);
+      if (hasSecurity || fs.existsSync(infPath)) addMachCse.push(CSE_MACHINE_SECURITY);
+      const nextMachExt = addMachCse.length > 0 ? mergeExtensionNames(existingMachExt, addMachCse) : existingMachExt;
+
+      const addUserCse: string[] = [];
+      if (userPolicies.length > 0) addUserCse.push(CSE_USER_REGISTRY);
+      const nextUserExt = addUserCse.length > 0 ? mergeExtensionNames(existingUserExt, addUserCse) : existingUserExt;
+
+      const ldifLines = [
+        `dn: ${gpo.dn}`,
+        'changetype: modify',
+        'replace: versionNumber',
+        `versionNumber: ${combinedVersion}`,
+      ];
+      if (nextMachExt && nextMachExt !== existingMachExt) {
+        ldifLines.push('-', 'replace: gPCMachineExtensionNames', `gPCMachineExtensionNames: ${nextMachExt}`);
+      }
+      if (nextUserExt && nextUserExt !== existingUserExt) {
+        ldifLines.push('-', 'replace: gPCUserExtensionNames', `gPCUserExtensionNames: ${nextUserExt}`);
+      }
+      const modRes = await applyLdifModify(`${ldifLines.join('\n')}\n`);
+      if (modRes.exitCode !== 0) {
+        res.status(500).json({ error: modRes.stderr || 'SYSVOL files updated, but failed updating AD versionNumber/CSE attributes.' });
+        return;
+      }
+
+      clearLiveAdCache();
+
+      const doc: GpoSettingsDocument = {
+        gpoId,
+        displayName: gpo.displayName,
+        computerVersion: nextComputerVer,
+        userVersion: nextUserVer,
+        computerPolicies,
+        userPolicies,
+        securityPolicy,
+        extraInfSections,
+        source: 'sysvol',
+        sysvolFiles: {
+          gptIni: fs.existsSync(gptIniPath),
+          machineRegistryPol: fs.existsSync(machinePolPath),
+          userRegistryPol: fs.existsSync(userPolPath),
+          gptTmplInf: fs.existsSync(infPath),
+        },
+      };
+
+      const audit = store.appendAudit(
+        createAuditEntry({
+          actor: req.auth!.username,
+          actorType: req.auth!.accountType,
+          category: 'gpo',
+          summary: `Updated policy settings for GPO "${gpo.displayName}" (${computerPolicies.length} computer, ${userPolicies.length} user${hasSecurity ? ', security policy' : ''})`,
+          command: `write SYSVOL/Policies/${gpoId}/{Registry.pol,GptTmpl.inf,GPT.INI} && ldbmodify versionNumber=${combinedVersion}`,
+          mode: system.mode,
+          exitCode: 0,
+          durationMs: 140,
+          stdout: `User v${nextUserVer} / Computer v${nextComputerVer}`,
+        })
+      );
+      res.json({ settings: doc, audit });
+      return;
+    }
+
+    // Simulator persistence
+    store.ensureSimulatorGpoSeed();
+    const state = store.get();
+    const gpo = (state.simGpos || []).find((g) => g.id.toUpperCase() === gpoId);
+    assertValid(Boolean(gpo), `GPO ${gpoId} not found.`);
+    if (!gpo) return;
+
+    const nextComputerVer = computerChanged ? gpo.computerVersion + 1 : gpo.computerVersion;
+    const nextUserVer = userChanged ? gpo.userVersion + 1 : gpo.userVersion;
+    gpo.computerVersion = nextComputerVer;
+    gpo.userVersion = nextUserVer;
+    gpo.modifiedAt = new Date().toISOString();
+
+    if (!state.simGpoSettings) state.simGpoSettings = {};
+    const prev = state.simGpoSettings[gpoId];
+    const doc: GpoSettingsDocument = {
+      gpoId,
+      displayName: gpo.displayName,
+      computerVersion: nextComputerVer,
+      userVersion: nextUserVer,
+      computerPolicies,
+      userPolicies,
+      securityPolicy,
+      extraInfSections: prev?.extraInfSections || [],
+      source: 'simulator',
+      sysvolFiles: {
+        gptIni: true,
+        machineRegistryPol: computerPolicies.length > 0,
+        userRegistryPol: userPolicies.length > 0,
+        gptTmplInf: hasSecurity || (prev?.extraInfSections?.length || 0) > 0,
+      },
+    };
+    state.simGpoSettings[gpoId] = doc;
+    store.save();
+
+    const audit = store.appendAudit(
+      createAuditEntry({
+        actor: req.auth!.username,
+        actorType: req.auth!.accountType,
+        category: 'gpo',
+        summary: `Updated policy settings for GPO "${gpo.displayName}" (${computerPolicies.length} computer, ${userPolicies.length} user${hasSecurity ? ', security policy' : ''})`,
+        command: `write SYSVOL/Policies/${gpoId}/{Registry.pol,GptTmpl.inf,GPT.INI} && ldbmodify versionNumber`,
+        mode: system.mode,
+        exitCode: 0,
+        durationMs: 42,
+        stdout: `User v${nextUserVer} / Computer v${nextComputerVer}`,
+      })
+    );
+    res.json({ settings: doc, audit });
   } catch (err) {
     sendError(res, err);
   }
