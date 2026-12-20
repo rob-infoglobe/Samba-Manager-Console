@@ -103,6 +103,7 @@ DEPS_UPDATED=false
 APP_REBUILT=false
 UNIT_UPDATED=false
 ENV_UPDATED=false
+GROUP_UPDATED=false
 IPTABLES_UPDATED=false
 NEED_RESTART=false
 SKIPPED_STEPS=()
@@ -259,6 +260,57 @@ if [[ ${#MISSING_CONFIG_KEYS[@]} -gt 0 ]]; then
   NEED_RESTART=true
 elif [[ "${ENV_CREATED}" == false ]]; then
   SKIPPED_STEPS+=("environment config (${ENV_FILE} has all required keys)")
+fi
+
+# 3b. Ensure 'samba-console' Unix group exists with root always included
+CONSOLE_GROUP="samba-console"
+if ! getent group "${CONSOLE_GROUP}" >/dev/null 2>&1; then
+  echo "==> Creating Unix group '${CONSOLE_GROUP}'..."
+  groupadd --system "${CONSOLE_GROUP}"
+  GROUP_UPDATED=true
+fi
+
+if ! id -Gn root 2>/dev/null | tr ' ' '\n' | grep -qx "${CONSOLE_GROUP}"; then
+  echo "==> Adding 'root' to '${CONSOLE_GROUP}'..."
+  usermod -aG "${CONSOLE_GROUP}" root
+  GROUP_UPDATED=true
+fi
+
+if [[ "${NON_INTERACTIVE}" == false && -t 0 ]]; then
+  CURRENT_MEMBERS="$(getent group "${CONSOLE_GROUP}" | cut -d: -f4 || true)"
+  LOCAL_USERS="$(awk -F: '$3 >= 1000 && $3 < 65534 {print $1}' /etc/passwd | sort | paste -sd ', ' - || true)"
+  echo ""
+  echo "==> Unix console access group ('${CONSOLE_GROUP}')"
+  echo "    Unix users authenticate against their Linux system password if they belong to '${CONSOLE_GROUP}'."
+  echo "    Current members: ${CURRENT_MEMBERS:-root}"
+  if [[ -n "${LOCAL_USERS}" ]]; then
+    echo "    Available local accounts: ${LOCAL_USERS}"
+  fi
+  read -r -p "  Enter comma-separated Unix users to add to '${CONSOLE_GROUP}' (root is always included; Enter to skip): " GROUP_USERS_REPLY
+  if [[ -n "${GROUP_USERS_REPLY}" ]]; then
+    CLEAN_REPLY="$(printf '%s' "${GROUP_USERS_REPLY}" | tr ',' ' ')"
+    read -r -a REQUESTED_USERS <<< "${CLEAN_REPLY}"
+    for u in "${REQUESTED_USERS[@]+"${REQUESTED_USERS[@]}"}"; do
+      [[ -z "${u}" || "${u}" == "root" ]] && continue
+      if [[ ! "${u}" =~ ^[a-z_][a-z0-9_-]{0,31}$ ]]; then
+        echo "    Warning: skipping invalid username '${u}'."
+        continue
+      fi
+      if ! grep -q "^${u}:" /etc/passwd; then
+        echo "    Warning: local Unix user '${u}' does not exist in /etc/passwd; skipping."
+        continue
+      fi
+      if id -Gn "${u}" 2>/dev/null | tr ' ' '\n' | grep -qx "${CONSOLE_GROUP}"; then
+        echo "    User '${u}' is already in '${CONSOLE_GROUP}'."
+      else
+        usermod -aG "${CONSOLE_GROUP}" "${u}"
+        echo "    Added '${u}' to '${CONSOLE_GROUP}'."
+        GROUP_UPDATED=true
+      fi
+    done
+  fi
+else
+  SKIPPED_STEPS+=("samba-console group prompt (non-interactive mode; root ensured)")
 fi
 
 # 4. Detect whether app files or dependency manifests changed
@@ -579,6 +631,7 @@ if [[ ${#SKIPPED_STEPS[@]} -gt 0 ]]; then
 fi
 echo "Updated:"
 echo "  - env config updated: ${ENV_UPDATED}"
+echo "  - unix group updated: ${GROUP_UPDATED}"
 echo "  - app files synced:   ${SYNC_CHANGED}"
 echo "  - npm deps updated:   ${DEPS_UPDATED}"
 echo "  - app rebuilt:        ${APP_REBUILT}"

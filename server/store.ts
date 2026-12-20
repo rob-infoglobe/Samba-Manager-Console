@@ -9,6 +9,7 @@ import type {
   AuditCategory,
   AuditEntry,
   DnsBackend,
+  GpoObject,
   OrganizationalUnit,
   PeerServer,
   SambaRole,
@@ -73,6 +74,8 @@ export interface PersistedState {
     local: Record<string, { size: number; mtime: string }>;
     peers: Record<string, Record<string, { size: number; mtime: string }>>;
   };
+  simGpos?: GpoObject[];
+  simGpoBlockedContainers?: string[];
 }
 
 const DATA_DIR = path.resolve(process.cwd(), 'data');
@@ -838,6 +841,8 @@ export class StateStore {
     ];
     this.state.simPolicyDefs = undefined;
     this.state.simSysvolFiles = undefined;
+    this.state.simGpos = undefined;
+    this.state.simGpoBlockedContainers = undefined;
     this.save();
   }
 
@@ -947,6 +952,129 @@ export class StateStore {
     }
 
     if (changed) this.save();
+  }
+
+  ensureSimulatorGpoSeed(): void {
+    const realm = (this.state.realm || 'corp.example.com').toLowerCase();
+    const baseDn = this.state.baseDn || realmToBaseDn(realm);
+    if (Array.isArray(this.state.simGpos) && this.state.simGpos.length > 0) {
+      if (!Array.isArray(this.state.simGpoBlockedContainers)) {
+        this.state.simGpoBlockedContainers = [];
+      }
+      return;
+    }
+
+    const now = Date.now();
+    const isoDaysAgo = (days: number) => new Date(now - days * 86400_000).toISOString();
+    const sysPath = (guid: string) => `\\\\${realm}\\SysVol\\${realm}\\Policies\\${guid}`;
+    const dcOu = this.state.ous.find((o) => o.name.toLowerCase() === 'domain controllers')?.dn || `OU=Domain Controllers,${baseDn}`;
+    const firstCustomOu = this.state.ous.find((o) => !o.builtIn && !o.isContainer)?.dn || '';
+
+    const defaultSecurity = (guid: string, includeAuthUsers = true): GpoObject['security'] => {
+      const aces: GpoObject['security'] = [
+        { id: `ace-${guid}-da`, principal: 'Domain Admins', principalType: 'group', permission: 'edit_delete', inherited: false },
+        { id: `ace-${guid}-ea`, principal: 'Enterprise Admins', principalType: 'group', permission: 'edit_delete', inherited: false },
+        { id: `ace-${guid}-sys`, principal: 'SYSTEM', principalType: 'well_known', permission: 'edit_delete', inherited: false },
+      ];
+      if (includeAuthUsers) {
+        aces.push({
+          id: `ace-${guid}-au`,
+          principal: 'Authenticated Users',
+          principalType: 'well_known',
+          permission: 'apply_group_policy',
+          inherited: false,
+        });
+      }
+      return aces;
+    };
+
+    const g1 = '{31B2F340-016D-11D2-945F-00C04FB984F9}';
+    const g2 = '{6AC1786C-016F-11D2-945F-00C04FB984F9}';
+    const g3 = '{8F3A1120-209A-4D55-A021-9A2B1C3D4E5F}';
+    const g4 = '{B4E72C91-55A3-41D8-9E12-7C8F0A1B2C3D}';
+
+    this.state.simGpos = [
+      {
+        id: g1,
+        dn: `CN=${g1},CN=Policies,CN=System,${baseDn}`,
+        displayName: 'Default Domain Policy',
+        description: 'Domain-wide password policy, account lockout, and Kerberos lifetime defaults.',
+        status: 'enabled',
+        flags: 0,
+        userVersion: 1,
+        computerVersion: 14,
+        gpcFileSysPath: sysPath(g1),
+        wmiFilter: '',
+        createdAt: isoDaysAgo(240),
+        modifiedAt: isoDaysAgo(3),
+        builtIn: true,
+        links: [
+          { containerDn: baseDn, containerName: realm, isDomainRoot: true, enforced: true, enabled: true, order: 1 },
+        ],
+        security: defaultSecurity(g1, true),
+      },
+      {
+        id: g2,
+        dn: `CN=${g2},CN=Policies,CN=System,${baseDn}`,
+        displayName: 'Default Domain Controllers Policy',
+        description: 'Security auditing, user rights assignment, and SMB signing for Domain Controllers.',
+        status: 'enabled',
+        flags: 0,
+        userVersion: 0,
+        computerVersion: 8,
+        gpcFileSysPath: sysPath(g2),
+        wmiFilter: '',
+        createdAt: isoDaysAgo(240),
+        modifiedAt: isoDaysAgo(14),
+        builtIn: true,
+        links: [
+          { containerDn: dcOu, containerName: 'Domain Controllers', isDomainRoot: false, enforced: false, enabled: true, order: 1 },
+        ],
+        security: defaultSecurity(g2, true),
+      },
+      {
+        id: g3,
+        dn: `CN=${g3},CN=Policies,CN=System,${baseDn}`,
+        displayName: 'Workstation Drive Mappings',
+        description: 'Maps corporate SMB shares and configures Windows Explorer defaults for staff users.',
+        status: 'computer_disabled',
+        flags: 2,
+        userVersion: 6,
+        computerVersion: 0,
+        gpcFileSysPath: sysPath(g3),
+        wmiFilter: 'Windows 10/11 Workstations',
+        createdAt: isoDaysAgo(62),
+        modifiedAt: isoDaysAgo(1),
+        builtIn: false,
+        links: firstCustomOu
+          ? [{ containerDn: firstCustomOu, containerName: firstCustomOu.split(',')[0].replace(/^OU=/i, ''), isDomainRoot: false, enforced: false, enabled: true, order: 1 }]
+          : [{ containerDn: baseDn, containerName: realm, isDomainRoot: true, enforced: false, enabled: true, order: 2 }],
+        security: [
+          ...defaultSecurity(g3, false),
+          { id: `ace-${g3}-du`, principal: 'Domain Users', principalType: 'group', permission: 'apply_group_policy', inherited: false },
+          { id: `ace-${g3}-ro`, principal: 'Domain Computers', principalType: 'group', permission: 'read', inherited: false },
+        ],
+      },
+      {
+        id: g4,
+        dn: `CN=${g4},CN=Policies,CN=System,${baseDn}`,
+        displayName: 'Legacy Kiosk Restrictions (Disabled)',
+        description: 'Retired kiosk lockdown policy kept temporarily for rollback reference.',
+        status: 'all_disabled',
+        flags: 3,
+        userVersion: 4,
+        computerVersion: 3,
+        gpcFileSysPath: sysPath(g4),
+        wmiFilter: '',
+        createdAt: isoDaysAgo(190),
+        modifiedAt: isoDaysAgo(45),
+        builtIn: false,
+        links: [],
+        security: defaultSecurity(g4, true),
+      },
+    ];
+    this.state.simGpoBlockedContainers = [];
+    this.save();
   }
 
   syncMemberships(userSam: string, desiredGroups: string[]): void {

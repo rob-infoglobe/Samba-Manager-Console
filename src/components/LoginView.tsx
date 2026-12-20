@@ -70,8 +70,9 @@ export function LoginView({
               Directory &amp; File Server Administration
             </h1>
             <p className="mt-3 text-sm text-[#475569] leading-relaxed">
-              Sign in with a Unix system user such as <span className="font-mono text-[#0F172A]">root</span> to configure
-              Samba roles, Active Directory domains, shares, and delegated web access policies.
+              Sign in with <span className="font-mono text-[#0F172A]">root</span> or a Unix user in the{' '}
+              <span className="font-mono text-[#0F172A]">samba-console</span> group to configure Samba roles, Active
+              Directory domains, shares, and delegated web access policies.
             </p>
           </div>
 
@@ -157,8 +158,8 @@ export function LoginView({
                 <h2 className="text-xl font-semibold text-[#0F172A]">Sign in to {status.hostname}</h2>
                 <p className="mt-1 text-sm text-[#64748B]">
                   {status.adLoginAvailable
-                    ? `Authenticate as Unix root or an authorized ${status.workgroup} domain user.`
-                    : 'Authenticate as Unix root to manage shares or configure Active Directory.'}
+                    ? `Authenticate as an authorized Unix user (root or samba-console) or a ${status.workgroup} domain user.`
+                    : 'Authenticate as Unix root or a member of the samba-console group.'}
                 </p>
               </div>
 

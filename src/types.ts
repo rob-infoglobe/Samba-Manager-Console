@@ -214,6 +214,7 @@ export type AuditCategory =
   | 'session'
   | 'rbac'
   | 'policy'
+  | 'gpo'
   | 'sysvol'
   | 'peer'
   | 'system';
@@ -275,6 +276,7 @@ export type ViewId =
   | 'users'
   | 'groups'
   | 'ous'
+  | 'gpo'
   | 'policy'
   | 'access'
   | 'config'
@@ -423,3 +425,67 @@ export interface PeerSessionStatus {
   role: UiRole | null;
   checkedAt: string | null;
 }
+
+export type GpoStatusMode =
+  | 'enabled'
+  | 'user_disabled'
+  | 'computer_disabled'
+  | 'all_disabled';
+
+export type GpoSecurityPermission =
+  | 'apply_group_policy'
+  | 'read'
+  | 'edit'
+  | 'edit_delete'
+  | 'deny_apply';
+
+export interface GpoLinkEntry {
+  containerDn: string;
+  containerName: string;
+  isDomainRoot: boolean;
+  enforced: boolean;
+  enabled: boolean;
+  order: number;
+}
+
+export interface GpoSecurityAce {
+  id: string;
+  principal: string;
+  principalType: 'group' | 'user' | 'well_known';
+  sid?: string;
+  permission: GpoSecurityPermission;
+  inherited: boolean;
+}
+
+export interface GpoObject {
+  id: string; // GUID e.g. {31B2F340-016D-11D2-945F-00C04FB984F9}
+  dn: string;
+  displayName: string;
+  description: string;
+  status: GpoStatusMode;
+  flags: number;
+  userVersion: number;
+  computerVersion: number;
+  gpcFileSysPath: string;
+  wmiFilter: string;
+  createdAt: string;
+  modifiedAt: string;
+  builtIn: boolean;
+  links: GpoLinkEntry[];
+  security: GpoSecurityAce[];
+}
+
+export interface GpoContainerLinks {
+  containerDn: string;
+  containerName: string;
+  isDomainRoot: boolean;
+  blockInheritance: boolean;
+  links: Array<{
+    gpoId: string;
+    gpoDisplayName: string;
+    enforced: boolean;
+    enabled: boolean;
+    order: number;
+  }>;
+}
+

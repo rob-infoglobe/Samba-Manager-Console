@@ -2,6 +2,7 @@ import React from 'react';
 import {
   Activity,
   FileCode2,
+  FileSliders,
   FolderGit2,
   FolderSync,
   FolderTree,
@@ -38,7 +39,8 @@ const VIEW_TITLES: Record<ViewId, string> = {
   users: 'AD Users',
   groups: 'AD Groups',
   ous: 'Organizational Units',
-  policy: 'Group Policy & SYSVOL',
+  gpo: 'Group Policy',
+  policy: 'Policy & SYSVOL',
   access: 'UI Access Control',
   config: 'smb.conf & Validator',
   sessions: 'SMB Sessions & Locks',
@@ -86,6 +88,13 @@ export function AppShell({
     { id: 'users', label: 'AD Users', icon: Users, section: 'directory', visible: isDomainActive },
     { id: 'groups', label: 'AD Groups', icon: FolderGit2, section: 'directory', visible: isDomainActive },
     { id: 'ous', label: 'OU Tree', icon: FolderTree, section: 'directory', visible: isDomainActive },
+    {
+      id: 'gpo',
+      label: 'Group Policy',
+      icon: FileSliders,
+      section: 'directory',
+      visible: status.role === 'ad_dc',
+    },
     {
       id: 'policy',
       label: 'Policy & SYSVOL',

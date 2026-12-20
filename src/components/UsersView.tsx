@@ -1,7 +1,7 @@
 import React, { useCallback, useEffect, useMemo, useState } from 'react';
 import { FolderInput, KeyRound, Plus, Trash2, Unlock } from 'lucide-react';
 import type { AdGroup, AdUser, AuthUser, OrganizationalUnit } from '../types.ts';
-import { apiFetch, formatRelativeTime } from '../api.ts';
+import { apiFetch, formatOuPath, formatRelativeTime } from '../api.ts';
 import {
   Button,
   ConfirmModal,
@@ -192,12 +192,14 @@ export function UsersView({
       const key = dn.toLowerCase();
       if (!dn || seen.has(key)) return;
       seen.add(key);
-      opts.push({ dn, label: dn });
+      opts.push({ dn, label: formatOuPath(dn) });
     };
     if (baseDn) add(`CN=Users,${baseDn}`);
     for (const ou of ous) add(ou.dn);
+    if (moveTarget?.ouDn) add(moveTarget.ouDn);
+    if (editing?.ouDn) add(editing.ouDn);
     return opts.sort((a, b) => a.label.localeCompare(b.label, undefined, { numeric: true, sensitivity: 'base' }));
-  }, [ous, baseDn]);
+  }, [ous, baseDn, moveTarget, editing]);
 
   const sortedGroups = useMemo(
     () =>
@@ -306,7 +308,10 @@ export function UsersView({
         method: 'POST',
         body: JSON.stringify({ targetOuDn: moveOuDn }),
       });
-      onNotify(`Moved ${moveTarget.samAccountName} to ${moveOuDn}`);
+      const targetLabel = moveTarget.displayName
+        ? `${moveTarget.displayName} (${moveTarget.samAccountName})`
+        : moveTarget.samAccountName;
+      onNotify(`Moved ${targetLabel} to ${formatOuPath(moveOuDn)}`);
       setMoveTarget(null);
       await load();
     } catch (err) {
@@ -389,7 +394,9 @@ export function UsersView({
                   <tr key={u.id} className="hover:bg-[#F8FAFC]">
                     <td className="px-5 py-3">
                       <p className="font-medium text-[#0F172A]">{u.displayName}</p>
-                      <p className="text-xs text-[#64748B] truncate max-w-[220px] font-mono">{u.ouDn}</p>
+                      <p className="text-xs text-[#64748B] truncate max-w-[260px]" title={u.ouDn}>
+                        {formatOuPath(u.ouDn)}
+                      </p>
                     </td>
                     <td className="px-4 py-3">
                       <p className="font-mono text-xs text-[#0F172A]">{u.samAccountName}</p>
@@ -589,11 +596,11 @@ export function UsersView({
                     <select
                       value={editing.ouDn}
                       onChange={(e) => setEditing({ ...editing, ouDn: e.target.value })}
-                      className={monoInputCls}
+                      className={inputCls}
                       disabled={!isNew || !canEdit}
                     >
                       {ouOptions.map((o) => (
-                        <option key={o.dn} value={o.dn}>
+                        <option key={o.dn} value={o.dn} title={o.dn}>
                           {o.label}
                         </option>
                       ))}
@@ -907,7 +914,9 @@ export function UsersView({
                             {grp.samAccountName}
                             {isPrimary ? <span className="ml-2 text-xs text-[#64748B]">(primary)</span> : null}
                           </p>
-                          <p className="text-xs text-[#64748B] truncate">{grp.description || grp.dn}</p>
+                          <p className="text-xs text-[#64748B] truncate" title={grp.description ? undefined : grp.ouDn}>
+                            {grp.description || formatOuPath(grp.ouDn)}
+                          </p>
                         </div>
                       </label>
                     );
@@ -964,16 +973,18 @@ export function UsersView({
             onSubmit={handleMove}
             className="relative z-10 w-full max-w-md rounded-lg border border-[#E2E8F0] bg-white p-6 shadow-xl space-y-4"
           >
-            <h3 className="text-base font-semibold text-[#0F172A]">Move {moveTarget.samAccountName}</h3>
+            <h3 className="text-base font-semibold text-[#0F172A]">
+              Move {moveTarget.displayName ? `${moveTarget.displayName} (${moveTarget.samAccountName})` : moveTarget.samAccountName}
+            </h3>
             <Field label="Destination Container / OU" required>
               <select
                 value={moveOuDn}
                 onChange={(e) => setMoveOuDn(e.target.value)}
-                className={monoInputCls}
+                className={inputCls}
                 required
               >
                 {ouOptions.map((o) => (
-                  <option key={o.dn} value={o.dn}>
+                  <option key={o.dn} value={o.dn} title={o.dn}>
                     {o.label}
                   </option>
                 ))}

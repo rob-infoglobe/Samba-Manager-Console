@@ -19,6 +19,10 @@ import type {
   CapabilitySet,
   DiscoveredPeer,
   DnsBackend,
+  GpoContainerLinks,
+  GpoObject,
+  GpoSecurityPermission,
+  GpoStatusMode,
   OrganizationalUnit,
   OverviewPayload,
   PeerServer,
@@ -36,12 +40,19 @@ import type {
   UiRole,
 } from './src/types.ts';
 import {
+  addLiveGpoSecurityAce,
   authenticateLiveAdUser,
+  authenticateLiveUnixUser,
   changeLiveAdPassword,
+  changeLiveUnixPassword,
   clearLiveAdCache,
+  isLiveUnixAuthAvailable,
+  SAMBA_CONSOLE_GROUP,
   collectAdmxFiles,
+  deleteLiveGpoSecurityAce,
   discoverLivePeersFromAdDns,
   extractMsiPackage,
+  gpoStatusToFlags,
   listLivePeerDcs,
   listLiveSysvolFilesLocal,
   listLiveSysvolFilesRemote,
@@ -50,6 +61,8 @@ import {
   readLiveAdGroups,
   readLiveAdUserGroups,
   readLiveAdUsers,
+  readLiveContainerGpLinks,
+  readLiveGpos,
   readLiveOus,
   readLiveSmbSessions,
   resolveBinary,
@@ -59,7 +72,9 @@ import {
   runSafeCommand,
   safeJoinUnderRoot,
   transferLiveSysvolFile,
+  updateLiveGpoAttributes,
   validateWithLiveTestparm,
+  writeLiveContainerGpLinks,
 } from './server/cli.ts';
 import {
   ALLOWED_ADMX_HOSTS,
@@ -187,7 +202,8 @@ async function inspectSystemStatus(): Promise<SystemStatus> {
   const { mode, binaries } = detectActiveMode();
   const state = store.get();
   const envAdminConfigured = getEnvAdminPassword().length > 0;
-  const rootSetupRequired = !envAdminConfigured && !state.rootPasswordHash;
+  const liveUnixAuth = mode === 'live' && isLiveUnixAuthAvailable();
+  const rootSetupRequired = !envAdminConfigured && !liveUnixAuth && !state.rootPasswordHash;
 
   if (mode === 'live' && binaries.smbConfExists) {
     try {
@@ -565,13 +581,129 @@ app.post('/api/auth/login', async (req, res) => {
     const lowerUser = principal.username.toLowerCase();
 
     if (loginType === 'unix' && !principal.domainHint) {
+      const normalizedUnixName = lowerUser === 'root' ? 'root' : principal.username;
+      const envPass = getEnvAdminPassword();
+
+      // If SAMBA_UI_ADMIN_PASSWORD is explicitly configured, keep supporting it as the override for root.
+      if (lowerUser === 'root' && envPass) {
+        if (!safeCompareString(password, envPass)) {
+          store.appendAudit(
+            createAuditEntry({
+              actor: 'root',
+              actorType: 'unix',
+              category: 'auth',
+              summary: 'Failed Unix root sign-in attempt',
+              command: 'auth verify unix:root (env override)',
+              mode,
+              exitCode: 1,
+              durationMs: 18,
+              stderr: 'Invalid credentials.',
+            })
+          );
+          res.status(401).json({ error: 'Invalid root username or password.' });
+          return;
+        }
+        const user: AuthUser = {
+          username: 'root',
+          displayName: 'System Administrator (root)',
+          accountType: 'unix',
+          domain: state.hostname,
+          role: 'root',
+          groups: ['root', SAMBA_CONSOLE_GROUP],
+          matchedRuleName: null,
+          capabilities: makeRootCapabilities(),
+        };
+        const token = issueSession(user);
+        store.appendAudit(
+          createAuditEntry({
+            actor: 'root',
+            actorType: 'unix',
+            category: 'auth',
+            summary: 'Signed in as Unix root',
+            command: 'auth login unix:root',
+            mode,
+            exitCode: 0,
+            durationMs: 14,
+            stdout: 'Session granted with full root privileges.',
+          })
+        );
+        res.json({ token, user });
+        return;
+      }
+
+      // Live mode: authenticate against the underlying Unix system (/etc/passwd + /etc/shadow + libcrypt)
+      // and require membership in the samba-console group (root is always permitted).
+      if (mode === 'live' && isLiveUnixAuthAvailable()) {
+        const started = Date.now();
+        const authRes = await authenticateLiveUnixUser({
+          username: normalizedUnixName,
+          password,
+          requiredGroup: SAMBA_CONSOLE_GROUP,
+        });
+        const durationMs = Date.now() - started;
+
+        if (!authRes.ok) {
+          store.appendAudit(
+            createAuditEntry({
+              actor: normalizedUnixName,
+              actorType: 'unix',
+              category: 'auth',
+              summary: authRes.notInGroup
+                ? `Denied Unix sign-in for ${normalizedUnixName} (not in ${SAMBA_CONSOLE_GROUP})`
+                : `Failed Unix sign-in attempt for ${normalizedUnixName}`,
+              command: `auth verify unix:${normalizedUnixName}`,
+              mode,
+              exitCode: 1,
+              durationMs,
+              stderr: authRes.error || 'Invalid credentials.',
+            })
+          );
+          res
+            .status(authRes.unavailable ? 503 : authRes.notInGroup ? 403 : 401)
+            .json({ error: authRes.error || 'Invalid Unix username or password.' });
+          return;
+        }
+
+        const isRoot = Boolean(authRes.isRoot);
+        const unixGroups = authRes.groups || (isRoot ? ['root'] : [SAMBA_CONSOLE_GROUP]);
+        const verifiedName = authRes.username || normalizedUnixName;
+        const user: AuthUser = {
+          username: verifiedName,
+          displayName: authRes.displayName || verifiedName,
+          accountType: 'unix',
+          domain: os.hostname() || state.hostname,
+          role: isRoot ? 'root' : 'admin',
+          groups: unixGroups,
+          matchedRuleName: isRoot ? null : `Unix group: ${SAMBA_CONSOLE_GROUP}`,
+          capabilities: makeRootCapabilities(),
+        };
+        const token = issueSession(user);
+        store.appendAudit(
+          createAuditEntry({
+            actor: verifiedName,
+            actorType: 'unix',
+            category: 'auth',
+            summary: isRoot
+              ? 'Signed in as Unix root'
+              : `Signed in as Unix user ${verifiedName} (${SAMBA_CONSOLE_GROUP})`,
+            command: `auth login unix:${verifiedName}`,
+            mode,
+            exitCode: 0,
+            durationMs,
+            stdout: isRoot
+              ? 'Authenticated against host Unix system with full root privileges.'
+              : `Authenticated against host Unix system via ${SAMBA_CONSOLE_GROUP} group.`,
+          })
+        );
+        res.json({ token, user });
+        return;
+      }
+
+      // Simulator / fallback path when host /etc/shadow is unavailable
       if (lowerUser === 'root') {
-        const envPass = getEnvAdminPassword();
-        const ok = envPass
-          ? safeCompareString(password, envPass)
-          : state.rootPasswordHash
-            ? verifyPassword(password, state.rootPasswordHash)
-            : false;
+        const ok = state.rootPasswordHash
+          ? verifyPassword(password, state.rootPasswordHash)
+          : false;
 
         if (!ok) {
           store.appendAudit(
@@ -835,37 +967,80 @@ app.post('/api/auth/change-password', requireAuth, async (req: AuthedRequest, re
     const state = store.get();
     const { mode } = detectActiveMode();
 
-    if (authUser.accountType === 'unix' && authUser.username.toLowerCase() === 'root') {
-      if (getEnvAdminPassword().length > 0) {
+    if (authUser.accountType === 'unix') {
+      if (authUser.username.toLowerCase() === 'root' && getEnvAdminPassword().length > 0) {
         res.status(409).json({
           error: 'Unix root password is overridden by the SAMBA_UI_ADMIN_PASSWORD environment variable. Update it in samba-console.env instead.',
         });
         return;
       }
-      if (!state.rootPasswordHash || !verifyPassword(currentPassword, state.rootPasswordHash)) {
-        res.status(401).json({ error: 'Current password is incorrect.' });
+
+      if (mode === 'live' && isLiveUnixAuthAvailable()) {
+        const verifyRes = await authenticateLiveUnixUser({
+          username: authUser.username,
+          password: currentPassword,
+          requiredGroup: SAMBA_CONSOLE_GROUP,
+        });
+        if (!verifyRes.ok) {
+          res.status(verifyRes.notInGroup ? 403 : 401).json({
+            error: verifyRes.notInGroup
+              ? verifyRes.error
+              : 'Current password is incorrect.',
+          });
+          return;
+        }
+        const changeRes = await changeLiveUnixPassword({
+          username: verifyRes.username || authUser.username,
+          newPassword,
+        });
+        const audit = store.appendAudit(
+          createAuditEntry({
+            actor: authUser.username,
+            actorType: 'unix',
+            category: 'auth',
+            summary: changeRes.ok
+              ? `Changed Unix system password for ${authUser.username}`
+              : `Failed Unix system password change for ${authUser.username}`,
+            command: `chpasswd (${authUser.username})`,
+            mode,
+            exitCode: changeRes.ok ? 0 : 1,
+            durationMs: 42,
+            stdout: changeRes.ok ? 'Unix system password updated.' : '',
+            stderr: changeRes.error || '',
+          })
+        );
+        if (!changeRes.ok) {
+          res.status(500).json({ error: changeRes.error || 'Failed updating Unix system password.', audit });
+          return;
+        }
+        res.json({ ok: true, audit });
         return;
       }
-      state.rootPasswordHash = hashPassword(newPassword);
-      store.save();
-      const audit = store.appendAudit(
-        createAuditEntry({
-          actor: authUser.username,
-          actorType: 'unix',
-          category: 'auth',
-          summary: 'Changed Unix root console password',
-          command: 'samba-console passwd root (********)',
-          mode,
-          exitCode: 0,
-          durationMs: 28,
-          stdout: 'Updated root scrypt password hash.',
-        })
-      );
-      res.json({ ok: true, audit });
-      return;
-    }
 
-    if (authUser.accountType === 'unix') {
+      if (authUser.username.toLowerCase() === 'root') {
+        if (!state.rootPasswordHash || !verifyPassword(currentPassword, state.rootPasswordHash)) {
+          res.status(401).json({ error: 'Current password is incorrect.' });
+          return;
+        }
+        state.rootPasswordHash = hashPassword(newPassword);
+        store.save();
+        const audit = store.appendAudit(
+          createAuditEntry({
+            actor: authUser.username,
+            actorType: 'unix',
+            category: 'auth',
+            summary: 'Changed Unix root console password',
+            command: 'samba-console passwd root (********)',
+            mode,
+            exitCode: 0,
+            durationMs: 28,
+            stdout: 'Updated root scrypt password hash.',
+          })
+        );
+        res.json({ ok: true, audit });
+        return;
+      }
+
       const unixUser = state.unixUsers.find((u) => u.username.toLowerCase() === authUser.username.toLowerCase());
       assertValid(Boolean(unixUser), 'Local Unix account record not found.');
       if (!verifyPassword(currentPassword, unixUser!.passwordHash)) {
@@ -1994,18 +2169,79 @@ app.post('/api/ad/users/:id/unlock', requireAuth, requireCapability('manageUsers
   }
 });
 
-app.post('/api/ad/users/:id/move', requireAuth, requireCapability('manageUsers'), (req: AuthedRequest, res) => {
+app.post('/api/ad/users/:id/move', requireAuth, requireCapability('manageUsers'), async (req: AuthedRequest, res) => {
   try {
+    const system = await inspectSystemStatus();
+    const isLiveAd = system.mode === 'live' && system.role !== 'standalone';
+    assertValid(
+      !(system.mode === 'live' && system.role === 'member'),
+      'Moving AD users directly requires running on an Active Directory Domain Controller.'
+    );
+    const targetOuDn = cleanText(req.body?.targetOuDn, 256);
+    assertValid(DN_RE.test(targetOuDn), 'Invalid target OU DN.');
+    assertValid(
+      !/^dc=/i.test(targetOuDn.trim()),
+      'Users cannot be moved directly to the domain root. Choose an OU or container such as Users.'
+    );
+
+    const mode = system.mode;
+    if (isLiveAd) {
+      const liveUsers = await readLiveAdUsers({
+        role: system.role,
+        realm: system.realm,
+        workgroup: system.workgroup,
+        baseDn: system.baseDn,
+      });
+      const liveUser = liveUsers.find((u) => u.id === req.params.id);
+      assertValid(Boolean(liveUser), 'AD user not found.');
+      if (!liveUser) return;
+      assertValid(
+        liveUser.ouDn.toLowerCase() !== targetOuDn.toLowerCase(),
+        `AD user "${liveUser.samAccountName}" is already in that container.`
+      );
+
+      const started = Date.now();
+      const result = await runSafeCommand('samba-tool', ['user', 'move', liveUser.samAccountName, targetOuDn]);
+      const durationMs = Date.now() - started;
+      if (result.exitCode !== 0) {
+        res.status(500).json({ error: result.stderr || result.stdout || 'Failed moving AD user.' });
+        return;
+      }
+      clearLiveAdCache();
+
+      const updatedUser: AdUser = {
+        ...liveUser,
+        ouDn: targetOuDn,
+        dn: `CN=${(liveUser.displayName || liveUser.samAccountName).replace(/[,+<>;"=\\]/g, '')},${targetOuDn}`,
+      };
+      const audit = store.appendAudit(
+        createAuditEntry({
+          actor: req.auth!.username,
+          actorType: req.auth!.accountType,
+          category: 'ou',
+          summary: `Moved AD user ${liveUser.samAccountName} to ${targetOuDn}`,
+          command: formatCommandPreview('samba-tool', ['user', 'move', liveUser.samAccountName, targetOuDn]),
+          mode,
+          exitCode: 0,
+          durationMs,
+          stdout: result.stdout || `Moved user "${liveUser.samAccountName}" into ${targetOuDn}.`,
+        })
+      );
+      res.json({ user: updatedUser, audit });
+      return;
+    }
+
     const state = store.get();
-    const { mode } = detectActiveMode();
     const user = state.adUsers.find((u) => u.id === req.params.id);
     assertValid(Boolean(user), 'AD user not found.');
     if (!user) return;
-    const targetOuDn = cleanText(req.body?.targetOuDn, 256);
-    assertValid(DN_RE.test(targetOuDn), 'Invalid target OU DN.');
+    assertValid(
+      user.ouDn.toLowerCase() !== targetOuDn.toLowerCase(),
+      `AD user "${user.samAccountName}" is already in that container.`
+    );
 
     user.ouDn = targetOuDn;
-    user.dn = `CN=${user.displayName.replace(/[,+<>;"=\\]/g, '')},${targetOuDn}`;
+    user.dn = `CN=${(user.displayName || user.samAccountName).replace(/[,+<>;"=\\]/g, '')},${targetOuDn}`;
     store.save();
 
     const audit = store.appendAudit(
@@ -2278,6 +2514,100 @@ app.delete('/api/ad/groups/:id', requireAuth, requireCapability('manageGroups'),
       })
     );
     res.json({ ok: true, audit });
+  } catch (err) {
+    sendError(res, err);
+  }
+});
+
+app.post('/api/ad/groups/:id/move', requireAuth, requireCapability('manageGroups'), async (req: AuthedRequest, res) => {
+  try {
+    const system = await inspectSystemStatus();
+    const isLiveAd = system.mode === 'live' && system.role !== 'standalone';
+    assertValid(
+      !(system.mode === 'live' && system.role === 'member'),
+      'Moving AD groups directly requires running on an Active Directory Domain Controller.'
+    );
+    const targetOuDn = cleanText(req.body?.targetOuDn, 256);
+    assertValid(DN_RE.test(targetOuDn), 'Invalid target OU DN.');
+    assertValid(
+      !/^dc=/i.test(targetOuDn.trim()),
+      'Groups cannot be moved directly to the domain root. Choose an OU or container such as Users.'
+    );
+
+    const mode = system.mode;
+    if (isLiveAd) {
+      const liveGroups = await readLiveAdGroups({
+        role: system.role,
+        realm: system.realm,
+        workgroup: system.workgroup,
+        baseDn: system.baseDn,
+      });
+      const liveGroup = liveGroups.find((g) => g.id === req.params.id);
+      assertValid(Boolean(liveGroup), 'AD group not found.');
+      if (!liveGroup) return;
+      assertValid(
+        liveGroup.ouDn.toLowerCase() !== targetOuDn.toLowerCase(),
+        `AD group "${liveGroup.samAccountName}" is already in that container.`
+      );
+
+      const started = Date.now();
+      const result = await runSafeCommand('samba-tool', ['group', 'move', liveGroup.samAccountName, targetOuDn]);
+      const durationMs = Date.now() - started;
+      if (result.exitCode !== 0) {
+        res.status(500).json({ error: result.stderr || result.stdout || 'Failed moving AD group.' });
+        return;
+      }
+      clearLiveAdCache();
+
+      const updatedGroup: AdGroup = {
+        ...liveGroup,
+        ouDn: targetOuDn,
+        dn: `CN=${liveGroup.samAccountName.replace(/[,+<>;"=\\]/g, '')},${targetOuDn}`,
+      };
+      const audit = store.appendAudit(
+        createAuditEntry({
+          actor: req.auth!.username,
+          actorType: req.auth!.accountType,
+          category: 'ou',
+          summary: `Moved AD group ${liveGroup.samAccountName} to ${targetOuDn}`,
+          command: formatCommandPreview('samba-tool', ['group', 'move', liveGroup.samAccountName, targetOuDn]),
+          mode,
+          exitCode: 0,
+          durationMs,
+          stdout: result.stdout || `Moved group "${liveGroup.samAccountName}" into ${targetOuDn}.`,
+        })
+      );
+      res.json({ group: updatedGroup, audit });
+      return;
+    }
+
+    const state = store.get();
+    const group = state.adGroups.find((g) => g.id === req.params.id);
+    assertValid(Boolean(group), 'AD group not found.');
+    if (!group) return;
+    assertValid(
+      group.ouDn.toLowerCase() !== targetOuDn.toLowerCase(),
+      `AD group "${group.samAccountName}" is already in that container.`
+    );
+
+    group.ouDn = targetOuDn;
+    group.dn = `CN=${group.samAccountName.replace(/[,+<>;"=\\]/g, '')},${targetOuDn}`;
+    store.save();
+
+    const audit = store.appendAudit(
+      createAuditEntry({
+        actor: req.auth!.username,
+        actorType: req.auth!.accountType,
+        category: 'ou',
+        summary: `Moved AD group ${group.samAccountName} to ${targetOuDn}`,
+        command: formatCommandPreview('samba-tool', ['group', 'move', group.samAccountName, targetOuDn]),
+        mode,
+        exitCode: 0,
+        durationMs: 36,
+        stdout: `Moved group "${group.samAccountName}" into ${targetOuDn}.`,
+      })
+    );
+    res.json({ group, audit });
   } catch (err) {
     sendError(res, err);
   }
@@ -2935,6 +3265,903 @@ app.get('/api/policy/admx/history', requireAuth, async (_req, res) => {
     });
   } catch (err) {
     sendError(res, err, 500);
+  }
+});
+
+// ---------- Group Policy Object (GPO) Management ----------
+const GPO_GUID_RE = /^\{[0-9A-Fa-f]{8}-[0-9A-Fa-f]{4}-[0-9A-Fa-f]{4}-[0-9A-Fa-f]{4}-[0-9A-Fa-f]{12}\}$/;
+const WELL_KNOWN_GPO_PRINCIPALS = [
+  'Authenticated Users',
+  'Domain Admins',
+  'Domain Computers',
+  'Domain Controllers',
+  'Domain Users',
+  'Enterprise Admins',
+  'Everyone',
+  'Group Policy Creator Owners',
+  'SYSTEM',
+];
+const VALID_GPO_STATUSES = new Set<GpoStatusMode>([
+  'enabled',
+  'user_disabled',
+  'computer_disabled',
+  'all_disabled',
+]);
+const VALID_GPO_PERMISSIONS = new Set<GpoSecurityPermission>([
+  'apply_group_policy',
+  'read',
+  'edit',
+  'edit_delete',
+  'deny_apply',
+]);
+
+function stripLdifControlChars(raw: unknown, maxLen = 256): string {
+  return String(raw ?? '').replace(/[\r\n\0]+/g, ' ').trim().slice(0, maxLen);
+}
+
+function requireGpoManage(req: AuthedRequest, res: Response, next: NextFunction): void {
+  if (!req.auth) {
+    res.status(401).json({ error: 'Authentication required.' });
+    return;
+  }
+  if (
+    req.auth.role === 'root' ||
+    req.auth.capabilities.manageDomain ||
+    req.auth.capabilities.manageOus ||
+    req.auth.capabilities.editConfig
+  ) {
+    next();
+    return;
+  }
+  res.status(403).json({ error: 'You do not have permission to modify Group Policy Objects.' });
+}
+
+function buildSimulatorContainers(state: ReturnType<StateStore['get']>): GpoContainerLinks[] {
+  const realmLower = (state.realm || 'corp.example.com').toLowerCase();
+  const baseDn = state.baseDn || realmToBaseDn(realmLower);
+  const blockedSet = new Set((state.simGpoBlockedContainers || []).map((dn) => dn.toLowerCase()));
+  const gpos = state.simGpos || [];
+
+  const containers: GpoContainerLinks[] = [
+    {
+      containerDn: baseDn,
+      containerName: realmLower,
+      isDomainRoot: true,
+      blockInheritance: blockedSet.has(baseDn.toLowerCase()),
+      links: [],
+    },
+  ];
+  const seenDns = new Set<string>([baseDn.toLowerCase()]);
+
+  for (const ou of state.ous) {
+    const key = ou.dn.toLowerCase();
+    if (seenDns.has(key)) continue;
+    seenDns.add(key);
+    containers.push({
+      containerDn: ou.dn,
+      containerName: ou.name,
+      isDomainRoot: false,
+      blockInheritance: blockedSet.has(key),
+      links: [],
+    });
+  }
+
+  for (const c of containers) {
+    const collected: GpoContainerLinks['links'] = [];
+    for (const gpo of gpos) {
+      const link = gpo.links.find((l) => l.containerDn.toLowerCase() === c.containerDn.toLowerCase());
+      if (link) {
+        collected.push({
+          gpoId: gpo.id,
+          gpoDisplayName: gpo.displayName,
+          enforced: link.enforced,
+          enabled: link.enabled,
+          order: link.order,
+        });
+      }
+    }
+    collected.sort((a, b) => a.order - b.order);
+    // Normalize sequential order numbers
+    collected.forEach((item, idx) => {
+      item.order = idx + 1;
+      const gpo = gpos.find((g) => g.id === item.gpoId);
+      const gpoLink = gpo?.links.find((l) => l.containerDn.toLowerCase() === c.containerDn.toLowerCase());
+      if (gpoLink) gpoLink.order = item.order;
+    });
+    c.links = collected;
+  }
+
+  containers.sort((a, b) => {
+    if (a.isDomainRoot !== b.isDomainRoot) return a.isDomainRoot ? -1 : 1;
+    return a.containerName.localeCompare(b.containerName, undefined, { numeric: true, sensitivity: 'base' });
+  });
+  return containers;
+}
+
+function getSimContainerDisplayName(state: ReturnType<StateStore['get']>, containerDn: string): { name: string; isDomainRoot: boolean } {
+  const realmLower = (state.realm || 'corp.example.com').toLowerCase();
+  const baseDn = state.baseDn || realmToBaseDn(realmLower);
+  if (containerDn.toLowerCase() === baseDn.toLowerCase()) {
+    return { name: realmLower, isDomainRoot: true };
+  }
+  const ou = state.ous.find((o) => o.dn.toLowerCase() === containerDn.toLowerCase());
+  if (ou) return { name: ou.name, isDomainRoot: false };
+  const first = containerDn.split(',')[0] || containerDn;
+  return { name: first.replace(/^(OU|CN)=/i, ''), isDomainRoot: false };
+}
+
+function normalizeSimContainerOrders(state: ReturnType<StateStore['get']>, containerDn: string): void {
+  const key = containerDn.toLowerCase();
+  const refs: Array<{ order: number; gpoId: string }> = [];
+  for (const gpo of state.simGpos || []) {
+    const lk = gpo.links.find((l) => l.containerDn.toLowerCase() === key);
+    if (lk) refs.push({ order: lk.order, gpoId: gpo.id });
+  }
+  refs.sort((a, b) => a.order - b.order);
+  refs.forEach((r, idx) => {
+    const gpo = (state.simGpos || []).find((g) => g.id === r.gpoId);
+    const lk = gpo?.links.find((l) => l.containerDn.toLowerCase() === key);
+    if (lk) lk.order = idx + 1;
+  });
+}
+
+function buildGpoPrincipalsList(groups: Array<{ samAccountName: string }>, users: Array<{ samAccountName: string }>): Array<{
+  name: string;
+  type: 'well_known' | 'group' | 'user';
+}> {
+  const map = new Map<string, { name: string; type: 'well_known' | 'group' | 'user' }>();
+  for (const name of WELL_KNOWN_GPO_PRINCIPALS) {
+    map.set(name.toLowerCase(), { name, type: 'well_known' });
+  }
+  for (const g of groups) {
+    if (!g.samAccountName) continue;
+    const key = g.samAccountName.toLowerCase();
+    if (!map.has(key)) map.set(key, { name: g.samAccountName, type: 'group' });
+  }
+  for (const u of users) {
+    if (!u.samAccountName) continue;
+    const key = u.samAccountName.toLowerCase();
+    if (!map.has(key)) map.set(key, { name: u.samAccountName, type: 'user' });
+  }
+  return Array.from(map.values()).sort((a, b) =>
+    a.name.localeCompare(b.name, undefined, { numeric: true, sensitivity: 'base' })
+  );
+}
+
+app.get('/api/ad/gpos', requireAuth, async (_req, res) => {
+  try {
+    const system = await inspectSystemStatus();
+    if (system.role !== 'ad_dc') {
+      res.status(409).json({ error: 'Group Policy management is only available on an Active Directory Domain Controller.' });
+      return;
+    }
+
+    if (system.mode === 'live') {
+      const ctx = {
+        role: system.role,
+        realm: system.realm,
+        workgroup: system.workgroup,
+        baseDn: system.baseDn,
+      };
+      const [{ gpos, containers }, liveGroups, liveUsers] = await Promise.all([
+        readLiveGpos(ctx),
+        readLiveAdGroups(ctx),
+        readLiveAdUsers(ctx),
+      ]);
+      res.json({
+        role: system.role,
+        mode: system.mode,
+        realm: system.realm,
+        baseDn: system.baseDn,
+        gpos,
+        containers,
+        principals: buildGpoPrincipalsList(liveGroups, liveUsers),
+        source: 'ldbsearch',
+      });
+      return;
+    }
+
+    const state = store.get();
+    store.ensureSimulatorGpoSeed();
+    const gpos = [...(state.simGpos || [])].sort((a, b) =>
+      a.displayName.localeCompare(b.displayName, undefined, { numeric: true, sensitivity: 'base' })
+    );
+    const containers = buildSimulatorContainers(state);
+    res.json({
+      role: system.role,
+      mode: system.mode,
+      realm: system.realm,
+      baseDn: state.baseDn || system.baseDn,
+      gpos,
+      containers,
+      principals: buildGpoPrincipalsList(state.adGroups, state.adUsers),
+      source: 'simulator',
+    });
+  } catch (err) {
+    sendError(res, err, 500);
+  }
+});
+
+app.post('/api/ad/gpos', requireAuth, requireGpoManage, async (req: AuthedRequest, res) => {
+  try {
+    const system = await inspectSystemStatus();
+    assertValid(system.role === 'ad_dc', 'Creating Group Policy Objects requires an Active Directory Domain Controller.');
+    const displayName = stripLdifControlChars(req.body?.displayName, 128);
+    const description = stripLdifControlChars(req.body?.description, 256);
+    const wmiFilter = stripLdifControlChars(req.body?.wmiFilter, 256);
+    const rawStatus = cleanText(req.body?.status, 32) || 'enabled';
+    const status = (VALID_GPO_STATUSES.has(rawStatus as GpoStatusMode) ? rawStatus : 'enabled') as GpoStatusMode;
+    const linkContainerDn = cleanText(req.body?.linkContainerDn, 256);
+    const enforced = Boolean(req.body?.enforced);
+    const linkEnabled = req.body?.linkEnabled !== false;
+
+    assertValid(displayName.length >= 2, 'GPO display name must be at least 2 characters.');
+    if (linkContainerDn) {
+      assertValid(DN_RE.test(linkContainerDn), 'Invalid target container DN.');
+    }
+
+    const baseDn = system.baseDn || store.get().baseDn || '';
+    const realmLower = (system.realm || 'corp.example.com').toLowerCase();
+    const flags = gpoStatusToFlags(status);
+    let createdGuid = '';
+    let commandUsed = `samba-tool gpo create "${displayName}"`;
+
+    if (system.mode === 'live') {
+      const createRes = await runSafeCommand('samba-tool', ['gpo', 'create', displayName], { timeoutMs: 20000 });
+      commandUsed = createRes.command;
+      if (createRes.exitCode !== 0) {
+        res.status(500).json({ error: createRes.stderr || 'Failed to create Group Policy Object.' });
+        return;
+      }
+      const guidMatch = `${createRes.stdout}\n${createRes.stderr}`.match(/\{[0-9A-Fa-f]{8}-[0-9A-Fa-f]{4}-[0-9A-Fa-f]{4}-[0-9A-Fa-f]{4}-[0-9A-Fa-f]{12}\}/);
+      createdGuid = guidMatch ? guidMatch[0].toUpperCase() : '';
+      if (createdGuid) {
+        const gpoDn = `CN=${createdGuid},CN=Policies,CN=System,${baseDn}`;
+        if (description || flags !== 0 || wmiFilter) {
+          await updateLiveGpoAttributes(gpoDn, {
+            description: description || undefined,
+            flags: flags !== 0 ? flags : undefined,
+            wmiFilter: wmiFilter || undefined,
+          });
+        }
+        if (linkContainerDn) {
+          const existingLinks = await readLiveContainerGpLinks(linkContainerDn);
+          const nextLinks = [
+            { gpoGuid: createdGuid, enforced, enabled: linkEnabled },
+            ...existingLinks.filter((l) => l.gpoGuid !== createdGuid).map((l) => ({
+              gpoGuid: l.gpoGuid,
+              enforced: l.enforced,
+              enabled: l.enabled,
+            })),
+          ];
+          await writeLiveContainerGpLinks(linkContainerDn, nextLinks, baseDn);
+        }
+      }
+    } else {
+      const state = store.get();
+      store.ensureSimulatorGpoSeed();
+      if (!state.simGpos) state.simGpos = [];
+      assertValid(
+        !state.simGpos.some((g) => g.displayName.toLowerCase() === displayName.toLowerCase()),
+        `A GPO named "${displayName}" already exists.`
+      );
+      createdGuid = `{${crypto.randomUUID().toUpperCase()}}`;
+      const nowIso = new Date().toISOString();
+      const links: GpoObject['links'] = [];
+      if (linkContainerDn) {
+        const info = getSimContainerDisplayName(state, linkContainerDn);
+        links.push({
+          containerDn: linkContainerDn,
+          containerName: info.name,
+          isDomainRoot: info.isDomainRoot,
+          enforced,
+          enabled: linkEnabled,
+          order: 1,
+        });
+        for (const existingGpo of state.simGpos) {
+          const lk = existingGpo.links.find((l) => l.containerDn.toLowerCase() === linkContainerDn.toLowerCase());
+          if (lk) lk.order += 1;
+        }
+      }
+      const newGpo: GpoObject = {
+        id: createdGuid,
+        dn: `CN=${createdGuid},CN=Policies,CN=System,${baseDn}`,
+        displayName,
+        description,
+        status,
+        flags,
+        userVersion: 0,
+        computerVersion: 0,
+        gpcFileSysPath: `\\\\${realmLower}\\SysVol\\${realmLower}\\Policies\\${createdGuid}`,
+        wmiFilter,
+        createdAt: nowIso,
+        modifiedAt: nowIso,
+        builtIn: false,
+        links,
+        security: [
+          { id: `ace-${createdGuid}-da`, principal: 'Domain Admins', principalType: 'group', permission: 'edit_delete', inherited: false },
+          { id: `ace-${createdGuid}-ea`, principal: 'Enterprise Admins', principalType: 'group', permission: 'edit_delete', inherited: false },
+          { id: `ace-${createdGuid}-sys`, principal: 'SYSTEM', principalType: 'well_known', permission: 'edit_delete', inherited: false },
+          { id: `ace-${createdGuid}-au`, principal: 'Authenticated Users', principalType: 'well_known', permission: 'apply_group_policy', inherited: false },
+        ],
+      };
+      state.simGpos.push(newGpo);
+      store.save();
+    }
+
+    const audit = store.appendAudit(
+      createAuditEntry({
+        actor: req.auth!.username,
+        actorType: req.auth!.accountType,
+        category: 'gpo',
+        summary: `Created GPO "${displayName}" (${createdGuid || 'pending GUID'})${linkContainerDn ? ` and linked to ${linkContainerDn}` : ''}`,
+        command: commandUsed,
+        mode: system.mode,
+        exitCode: 0,
+        durationMs: 140,
+      })
+    );
+    res.status(201).json({ id: createdGuid, audit });
+  } catch (err) {
+    sendError(res, err);
+  }
+});
+
+app.patch('/api/ad/gpos/:gpoId', requireAuth, requireGpoManage, async (req: AuthedRequest, res) => {
+  try {
+    const system = await inspectSystemStatus();
+    assertValid(system.role === 'ad_dc', 'Editing Group Policy Objects requires an Active Directory Domain Controller.');
+    const gpoId = cleanText(req.params.gpoId, 64).toUpperCase();
+    assertValid(GPO_GUID_RE.test(gpoId), 'Invalid GPO GUID.');
+
+    const updates: { displayName?: string; description?: string; flags?: number; status?: GpoStatusMode; wmiFilter?: string } = {};
+    if (req.body?.displayName !== undefined) {
+      const name = stripLdifControlChars(req.body.displayName, 128);
+      assertValid(name.length >= 2, 'GPO display name must be at least 2 characters.');
+      updates.displayName = name;
+    }
+    if (req.body?.description !== undefined) {
+      updates.description = stripLdifControlChars(req.body.description, 256);
+    }
+    if (req.body?.wmiFilter !== undefined) {
+      updates.wmiFilter = stripLdifControlChars(req.body.wmiFilter, 256);
+    }
+    if (req.body?.status !== undefined) {
+      const rawStatus = cleanText(req.body.status, 32) as GpoStatusMode;
+      assertValid(VALID_GPO_STATUSES.has(rawStatus), 'Invalid GPO status.');
+      updates.status = rawStatus;
+      updates.flags = gpoStatusToFlags(rawStatus);
+    }
+
+    const baseDn = system.baseDn || store.get().baseDn || '';
+    const gpoDn = `CN=${gpoId},CN=Policies,CN=System,${baseDn}`;
+    let commandUsed = `ldbmodify -H /var/lib/samba/private/sam.ldb (${gpoId})`;
+
+    if (system.mode === 'live') {
+      const modRes = await updateLiveGpoAttributes(gpoDn, {
+        displayName: updates.displayName,
+        description: updates.description,
+        flags: updates.flags,
+        wmiFilter: updates.wmiFilter,
+      });
+      commandUsed = modRes.command;
+      if (modRes.exitCode !== 0) {
+        res.status(500).json({ error: modRes.stderr || 'Failed to update GPO attributes.' });
+        return;
+      }
+    } else {
+      const state = store.get();
+      store.ensureSimulatorGpoSeed();
+      const gpo = (state.simGpos || []).find((g) => g.id.toUpperCase() === gpoId);
+      assertValid(Boolean(gpo), 'Group Policy Object not found.');
+      if (!gpo) return;
+      if (updates.displayName !== undefined) gpo.displayName = updates.displayName;
+      if (updates.description !== undefined) gpo.description = updates.description;
+      if (updates.wmiFilter !== undefined) gpo.wmiFilter = updates.wmiFilter;
+      if (updates.status !== undefined) {
+        gpo.status = updates.status;
+        gpo.flags = gpoStatusToFlags(updates.status);
+      }
+      gpo.modifiedAt = new Date().toISOString();
+      store.save();
+    }
+
+    const audit = store.appendAudit(
+      createAuditEntry({
+        actor: req.auth!.username,
+        actorType: req.auth!.accountType,
+        category: 'gpo',
+        summary: `Updated GPO ${updates.displayName || gpoId}`,
+        command: commandUsed,
+        mode: system.mode,
+        exitCode: 0,
+        durationMs: 95,
+      })
+    );
+    res.json({ ok: true, audit });
+  } catch (err) {
+    sendError(res, err);
+  }
+});
+
+app.delete('/api/ad/gpos/:gpoId', requireAuth, requireGpoManage, async (req: AuthedRequest, res) => {
+  try {
+    const system = await inspectSystemStatus();
+    assertValid(system.role === 'ad_dc', 'Deleting Group Policy Objects requires an Active Directory Domain Controller.');
+    const gpoId = cleanText(req.params.gpoId, 64).toUpperCase();
+    assertValid(GPO_GUID_RE.test(gpoId), 'Invalid GPO GUID.');
+    const isBuiltIn =
+      gpoId === '{31B2F340-016D-11D2-945F-00C04FB984F9}' ||
+      gpoId === '{6AC1786C-016F-11D2-945F-00C04FB984F9}';
+    assertValid(!isBuiltIn, 'Default Domain Policy and Default Domain Controllers Policy cannot be deleted.');
+
+    let label = gpoId;
+    let commandUsed = `samba-tool gpo del ${gpoId}`;
+
+    if (system.mode === 'live') {
+      const delRes = await runSafeCommand('samba-tool', ['gpo', 'del', gpoId], { timeoutMs: 20000 });
+      commandUsed = delRes.command;
+      if (delRes.exitCode !== 0) {
+        res.status(500).json({ error: delRes.stderr || 'Failed to delete GPO.' });
+        return;
+      }
+    } else {
+      const state = store.get();
+      store.ensureSimulatorGpoSeed();
+      const target = (state.simGpos || []).find((g) => g.id.toUpperCase() === gpoId);
+      assertValid(Boolean(target), 'Group Policy Object not found.');
+      if (!target) return;
+      label = `${target.displayName} (${gpoId})`;
+      const affectedContainers = target.links.map((l) => l.containerDn);
+      state.simGpos = (state.simGpos || []).filter((g) => g.id.toUpperCase() !== gpoId);
+      for (const cDn of affectedContainers) {
+        normalizeSimContainerOrders(state, cDn);
+      }
+      store.save();
+    }
+
+    const audit = store.appendAudit(
+      createAuditEntry({
+        actor: req.auth!.username,
+        actorType: req.auth!.accountType,
+        category: 'gpo',
+        summary: `Deleted GPO ${label}`,
+        command: commandUsed,
+        mode: system.mode,
+        exitCode: 0,
+        durationMs: 120,
+      })
+    );
+    res.json({ ok: true, audit });
+  } catch (err) {
+    sendError(res, err);
+  }
+});
+
+app.post('/api/ad/gpos/:gpoId/links', requireAuth, requireGpoManage, async (req: AuthedRequest, res) => {
+  try {
+    const system = await inspectSystemStatus();
+    assertValid(system.role === 'ad_dc', 'Linking GPOs requires an Active Directory Domain Controller.');
+    const gpoId = cleanText(req.params.gpoId, 64).toUpperCase();
+    const containerDn = cleanText(req.body?.containerDn, 256);
+    const enforced = Boolean(req.body?.enforced);
+    const enabled = req.body?.enabled !== false;
+
+    assertValid(GPO_GUID_RE.test(gpoId), 'Invalid GPO GUID.');
+    assertValid(DN_RE.test(containerDn), 'Invalid container DN.');
+
+    const baseDn = system.baseDn || store.get().baseDn || '';
+    let commandUsed = `ldbmodify gPLink on ${containerDn}`;
+
+    if (system.mode === 'live') {
+      const existing = await readLiveContainerGpLinks(containerDn);
+      const next = [
+        { gpoGuid: gpoId, enforced, enabled },
+        ...existing
+          .filter((l) => l.gpoGuid !== gpoId)
+          .map((l) => ({ gpoGuid: l.gpoGuid, enforced: l.enforced, enabled: l.enabled })),
+      ];
+      const modRes = await writeLiveContainerGpLinks(containerDn, next, baseDn);
+      commandUsed = modRes.command;
+      if (modRes.exitCode !== 0) {
+        res.status(500).json({ error: modRes.stderr || 'Failed to link GPO to container.' });
+        return;
+      }
+    } else {
+      const state = store.get();
+      store.ensureSimulatorGpoSeed();
+      const gpo = (state.simGpos || []).find((g) => g.id.toUpperCase() === gpoId);
+      assertValid(Boolean(gpo), 'Group Policy Object not found.');
+      if (!gpo) return;
+      const existing = gpo.links.find((l) => l.containerDn.toLowerCase() === containerDn.toLowerCase());
+      if (existing) {
+        existing.enforced = enforced;
+        existing.enabled = enabled;
+      } else {
+        const info = getSimContainerDisplayName(state, containerDn);
+        const maxOrder = (state.simGpos || []).reduce((max, g) => {
+          const match = g.links.find((l) => l.containerDn.toLowerCase() === containerDn.toLowerCase());
+          return match ? Math.max(max, match.order) : max;
+        }, 0);
+        gpo.links.push({
+          containerDn,
+          containerName: info.name,
+          isDomainRoot: info.isDomainRoot,
+          enforced,
+          enabled,
+          order: maxOrder + 1,
+        });
+      }
+      gpo.modifiedAt = new Date().toISOString();
+      normalizeSimContainerOrders(state, containerDn);
+      store.save();
+    }
+
+    const audit = store.appendAudit(
+      createAuditEntry({
+        actor: req.auth!.username,
+        actorType: req.auth!.accountType,
+        category: 'gpo',
+        summary: `Linked GPO ${gpoId} to ${containerDn} (enforced=${enforced}, enabled=${enabled})`,
+        command: commandUsed,
+        mode: system.mode,
+        exitCode: 0,
+        durationMs: 85,
+      })
+    );
+    res.json({ ok: true, audit });
+  } catch (err) {
+    sendError(res, err);
+  }
+});
+
+app.patch('/api/ad/gpos/:gpoId/links', requireAuth, requireGpoManage, async (req: AuthedRequest, res) => {
+  try {
+    const system = await inspectSystemStatus();
+    assertValid(system.role === 'ad_dc', 'Updating GPO links requires an Active Directory Domain Controller.');
+    const gpoId = cleanText(req.params.gpoId, 64).toUpperCase();
+    const containerDn = cleanText(req.body?.containerDn, 256);
+    const moveDirection = req.body?.moveDirection === 'up' || req.body?.moveDirection === 'down'
+      ? req.body.moveDirection
+      : null;
+
+    assertValid(GPO_GUID_RE.test(gpoId), 'Invalid GPO GUID.');
+    assertValid(DN_RE.test(containerDn), 'Invalid container DN.');
+
+    const baseDn = system.baseDn || store.get().baseDn || '';
+    let commandUsed = `ldbmodify gPLink on ${containerDn}`;
+
+    if (system.mode === 'live') {
+      const existing = await readLiveContainerGpLinks(containerDn);
+      const idx = existing.findIndex((l) => l.gpoGuid === gpoId);
+      assertValid(idx >= 0, 'GPO is not linked to that container.');
+      const next = existing.map((l) => ({
+        gpoGuid: l.gpoGuid,
+        enforced: l.enforced,
+        enabled: l.enabled,
+      }));
+      if (req.body?.enforced !== undefined) next[idx].enforced = Boolean(req.body.enforced);
+      if (req.body?.enabled !== undefined) next[idx].enabled = Boolean(req.body.enabled);
+      if (moveDirection === 'up' && idx > 0) {
+        [next[idx - 1], next[idx]] = [next[idx], next[idx - 1]];
+      } else if (moveDirection === 'down' && idx < next.length - 1) {
+        [next[idx + 1], next[idx]] = [next[idx], next[idx + 1]];
+      }
+      const modRes = await writeLiveContainerGpLinks(containerDn, next, baseDn);
+      commandUsed = modRes.command;
+      if (modRes.exitCode !== 0) {
+        res.status(500).json({ error: modRes.stderr || 'Failed to update GPO link.' });
+        return;
+      }
+    } else {
+      const state = store.get();
+      store.ensureSimulatorGpoSeed();
+      const key = containerDn.toLowerCase();
+      const gpo = (state.simGpos || []).find((g) => g.id.toUpperCase() === gpoId);
+      assertValid(Boolean(gpo), 'Group Policy Object not found.');
+      const link = gpo?.links.find((l) => l.containerDn.toLowerCase() === key);
+      assertValid(Boolean(link), 'GPO is not linked to that container.');
+      if (link) {
+        if (req.body?.enforced !== undefined) link.enforced = Boolean(req.body.enforced);
+        if (req.body?.enabled !== undefined) link.enabled = Boolean(req.body.enabled);
+      }
+      if (moveDirection) {
+        const ordered = (state.simGpos || [])
+          .map((g) => ({ gpo: g, link: g.links.find((l) => l.containerDn.toLowerCase() === key) }))
+          .filter((x): x is { gpo: GpoObject; link: GpoObject['links'][number] } => Boolean(x.link))
+          .sort((a, b) => a.link.order - b.link.order);
+        const idx = ordered.findIndex((x) => x.gpo.id.toUpperCase() === gpoId);
+        if (moveDirection === 'up' && idx > 0) {
+          [ordered[idx - 1], ordered[idx]] = [ordered[idx], ordered[idx - 1]];
+        } else if (moveDirection === 'down' && idx < ordered.length - 1) {
+          [ordered[idx + 1], ordered[idx]] = [ordered[idx], ordered[idx + 1]];
+        }
+        ordered.forEach((x, i) => {
+          x.link.order = i + 1;
+        });
+      }
+      if (gpo) gpo.modifiedAt = new Date().toISOString();
+      store.save();
+    }
+
+    const audit = store.appendAudit(
+      createAuditEntry({
+        actor: req.auth!.username,
+        actorType: req.auth!.accountType,
+        category: 'gpo',
+        summary: `Updated GPO link ${gpoId} on ${containerDn}`,
+        command: commandUsed,
+        mode: system.mode,
+        exitCode: 0,
+        durationMs: 75,
+      })
+    );
+    res.json({ ok: true, audit });
+  } catch (err) {
+    sendError(res, err);
+  }
+});
+
+app.delete('/api/ad/gpos/:gpoId/links', requireAuth, requireGpoManage, async (req: AuthedRequest, res) => {
+  try {
+    const system = await inspectSystemStatus();
+    assertValid(system.role === 'ad_dc', 'Unlinking GPOs requires an Active Directory Domain Controller.');
+    const gpoId = cleanText(req.params.gpoId, 64).toUpperCase();
+    const containerDn = cleanText(req.body?.containerDn || req.query.containerDn, 256);
+
+    assertValid(GPO_GUID_RE.test(gpoId), 'Invalid GPO GUID.');
+    assertValid(DN_RE.test(containerDn), 'Invalid container DN.');
+
+    const baseDn = system.baseDn || store.get().baseDn || '';
+    let commandUsed = `samba-tool gpo dellink "${containerDn}" ${gpoId}`;
+
+    if (system.mode === 'live') {
+      const existing = await readLiveContainerGpLinks(containerDn);
+      const next = existing
+        .filter((l) => l.gpoGuid !== gpoId)
+        .map((l) => ({ gpoGuid: l.gpoGuid, enforced: l.enforced, enabled: l.enabled }));
+      const modRes = await writeLiveContainerGpLinks(containerDn, next, baseDn);
+      commandUsed = modRes.command;
+      if (modRes.exitCode !== 0) {
+        res.status(500).json({ error: modRes.stderr || 'Failed to unlink GPO.' });
+        return;
+      }
+    } else {
+      const state = store.get();
+      store.ensureSimulatorGpoSeed();
+      const gpo = (state.simGpos || []).find((g) => g.id.toUpperCase() === gpoId);
+      assertValid(Boolean(gpo), 'Group Policy Object not found.');
+      if (gpo) {
+        gpo.links = gpo.links.filter((l) => l.containerDn.toLowerCase() !== containerDn.toLowerCase());
+        gpo.modifiedAt = new Date().toISOString();
+      }
+      normalizeSimContainerOrders(state, containerDn);
+      store.save();
+    }
+
+    const audit = store.appendAudit(
+      createAuditEntry({
+        actor: req.auth!.username,
+        actorType: req.auth!.accountType,
+        category: 'gpo',
+        summary: `Unlinked GPO ${gpoId} from ${containerDn}`,
+        command: commandUsed,
+        mode: system.mode,
+        exitCode: 0,
+        durationMs: 70,
+      })
+    );
+    res.json({ ok: true, audit });
+  } catch (err) {
+    sendError(res, err);
+  }
+});
+
+app.put('/api/ad/gpos/containers/inheritance', requireAuth, requireGpoManage, async (req: AuthedRequest, res) => {
+  try {
+    const system = await inspectSystemStatus();
+    assertValid(system.role === 'ad_dc', 'Updating GPO inheritance requires an Active Directory Domain Controller.');
+    const containerDn = cleanText(req.body?.containerDn, 256);
+    const blockInheritance = Boolean(req.body?.blockInheritance);
+    assertValid(DN_RE.test(containerDn), 'Invalid container DN.');
+
+    const modeArg = blockInheritance ? 'block' : 'inherit';
+    let commandUsed = `samba-tool gpo setinheritance "${containerDn}" ${modeArg}`;
+
+    if (system.mode === 'live') {
+      const inhRes = await runSafeCommand('samba-tool', ['gpo', 'setinheritance', containerDn, modeArg], { timeoutMs: 12000 });
+      commandUsed = inhRes.command;
+      if (inhRes.exitCode !== 0) {
+        res.status(500).json({ error: inhRes.stderr || 'Failed to update container GPO inheritance.' });
+        return;
+      }
+    } else {
+      const state = store.get();
+      store.ensureSimulatorGpoSeed();
+      const current = new Set((state.simGpoBlockedContainers || []).map((dn) => dn.toLowerCase()));
+      const key = containerDn.toLowerCase();
+      if (blockInheritance) {
+        if (!current.has(key)) {
+          state.simGpoBlockedContainers = [...(state.simGpoBlockedContainers || []), containerDn];
+        }
+      } else {
+        state.simGpoBlockedContainers = (state.simGpoBlockedContainers || []).filter((dn) => dn.toLowerCase() !== key);
+      }
+      store.save();
+    }
+
+    const audit = store.appendAudit(
+      createAuditEntry({
+        actor: req.auth!.username,
+        actorType: req.auth!.accountType,
+        category: 'gpo',
+        summary: `Set GPO inheritance to "${modeArg}" on ${containerDn}`,
+        command: commandUsed,
+        mode: system.mode,
+        exitCode: 0,
+        durationMs: 65,
+      })
+    );
+    res.json({ ok: true, audit });
+  } catch (err) {
+    sendError(res, err);
+  }
+});
+
+app.post('/api/ad/gpos/:gpoId/security', requireAuth, requireGpoManage, async (req: AuthedRequest, res) => {
+  try {
+    const system = await inspectSystemStatus();
+    assertValid(system.role === 'ad_dc', 'Modifying GPO security requires an Active Directory Domain Controller.');
+    const gpoId = cleanText(req.params.gpoId, 64).toUpperCase();
+    const principal = cleanText(req.body?.principal, 128);
+    const permission = cleanText(req.body?.permission, 32) as GpoSecurityPermission;
+    const rawType = cleanText(req.body?.principalType, 24);
+    const principalType: 'group' | 'user' | 'well_known' =
+      rawType === 'user' || rawType === 'well_known' ? rawType : 'group';
+
+    assertValid(GPO_GUID_RE.test(gpoId), 'Invalid GPO GUID.');
+    assertValid(principal.length > 0, 'Select a user or group principal.');
+    assertValid(VALID_GPO_PERMISSIONS.has(permission), 'Invalid GPO security permission.');
+
+    const baseDn = system.baseDn || store.get().baseDn || '';
+    const gpoDn = `CN=${gpoId},CN=Policies,CN=System,${baseDn}`;
+    let commandUsed = `samba-tool dsacl set --objectdn="${gpoDn}" (${principal}: ${permission})`;
+
+    if (system.mode === 'live') {
+      await deleteLiveGpoSecurityAce(gpoDn, principal, system.workgroup);
+      const aclRes = await addLiveGpoSecurityAce(gpoDn, principal, permission, system.workgroup);
+      commandUsed = aclRes.command;
+      if (aclRes.exitCode !== 0) {
+        res.status(500).json({ error: aclRes.stderr || 'Failed to update GPO security descriptor.' });
+        return;
+      }
+    } else {
+      const state = store.get();
+      store.ensureSimulatorGpoSeed();
+      const gpo = (state.simGpos || []).find((g) => g.id.toUpperCase() === gpoId);
+      assertValid(Boolean(gpo), 'Group Policy Object not found.');
+      if (!gpo) return;
+      const existing = gpo.security.find((a) => a.principal.toLowerCase() === principal.toLowerCase());
+      if (existing) {
+        existing.permission = permission;
+      } else {
+        gpo.security.push({
+          id: `ace-${crypto.randomUUID().slice(0, 8)}`,
+          principal,
+          principalType,
+          permission,
+          inherited: false,
+        });
+      }
+      gpo.security.sort((a, b) => a.principal.localeCompare(b.principal, undefined, { sensitivity: 'base' }));
+      gpo.modifiedAt = new Date().toISOString();
+      store.save();
+    }
+
+    const audit = store.appendAudit(
+      createAuditEntry({
+        actor: req.auth!.username,
+        actorType: req.auth!.accountType,
+        category: 'gpo',
+        summary: `Set GPO security on ${gpoId}: ${principal} → ${permission}`,
+        command: commandUsed,
+        mode: system.mode,
+        exitCode: 0,
+        durationMs: 110,
+      })
+    );
+    res.json({ ok: true, audit });
+  } catch (err) {
+    sendError(res, err);
+  }
+});
+
+app.delete('/api/ad/gpos/:gpoId/security', requireAuth, requireGpoManage, async (req: AuthedRequest, res) => {
+  try {
+    const system = await inspectSystemStatus();
+    assertValid(system.role === 'ad_dc', 'Modifying GPO security requires an Active Directory Domain Controller.');
+    const gpoId = cleanText(req.params.gpoId, 64).toUpperCase();
+    const principal = cleanText(req.body?.principal || req.query.principal, 128);
+    assertValid(GPO_GUID_RE.test(gpoId), 'Invalid GPO GUID.');
+    assertValid(principal.length > 0, 'Specify a principal to remove.');
+
+    const baseDn = system.baseDn || store.get().baseDn || '';
+    const gpoDn = `CN=${gpoId},CN=Policies,CN=System,${baseDn}`;
+    let commandUsed = `samba-tool dsacl set --action=delete --objectdn="${gpoDn}" (${principal})`;
+
+    if (system.mode === 'live') {
+      const aclRes = await deleteLiveGpoSecurityAce(gpoDn, principal, system.workgroup);
+      commandUsed = aclRes.command;
+      if (aclRes.exitCode !== 0) {
+        res.status(500).json({ error: aclRes.stderr || 'Failed to remove security entry from GPO.' });
+        return;
+      }
+    } else {
+      const state = store.get();
+      store.ensureSimulatorGpoSeed();
+      const gpo = (state.simGpos || []).find((g) => g.id.toUpperCase() === gpoId);
+      assertValid(Boolean(gpo), 'Group Policy Object not found.');
+      if (gpo) {
+        gpo.security = gpo.security.filter((a) => a.principal.toLowerCase() !== principal.toLowerCase());
+        gpo.modifiedAt = new Date().toISOString();
+      }
+      store.save();
+    }
+
+    const audit = store.appendAudit(
+      createAuditEntry({
+        actor: req.auth!.username,
+        actorType: req.auth!.accountType,
+        category: 'gpo',
+        summary: `Removed GPO security entry for ${principal} on ${gpoId}`,
+        command: commandUsed,
+        mode: system.mode,
+        exitCode: 0,
+        durationMs: 90,
+      })
+    );
+    res.json({ ok: true, audit });
+  } catch (err) {
+    sendError(res, err);
+  }
+});
+
+app.post('/api/ad/gpos/:gpoId/backup', requireAuth, requireGpoManage, async (req: AuthedRequest, res) => {
+  try {
+    const system = await inspectSystemStatus();
+    assertValid(system.role === 'ad_dc', 'Backing up GPOs requires an Active Directory Domain Controller.');
+    const gpoId = cleanText(req.params.gpoId, 64).toUpperCase();
+    assertValid(GPO_GUID_RE.test(gpoId), 'Invalid GPO GUID.');
+
+    const stamp = new Date().toISOString().replace(/[:.]/g, '-');
+    const backupDir = path.join('/var/lib/samba/gpo-backups', `${gpoId}-${stamp}`);
+    let commandUsed = `samba-tool gpo backup ${gpoId} --tmpdir=${backupDir}`;
+
+    if (system.mode === 'live') {
+      fs.mkdirSync(backupDir, { recursive: true, mode: 0o700 });
+      const bkpRes = await runSafeCommand('samba-tool', ['gpo', 'backup', gpoId, `--tmpdir=${backupDir}`], { timeoutMs: 30000 });
+      commandUsed = bkpRes.command;
+      if (bkpRes.exitCode !== 0) {
+        res.status(500).json({ error: bkpRes.stderr || 'GPO backup failed.' });
+        return;
+      }
+    }
+
+    const audit = store.appendAudit(
+      createAuditEntry({
+        actor: req.auth!.username,
+        actorType: req.auth!.accountType,
+        category: 'gpo',
+        summary: `Backed up GPO ${gpoId} to ${backupDir}`,
+        command: commandUsed,
+        mode: system.mode,
+        exitCode: 0,
+        durationMs: 320,
+      })
+    );
+    res.json({ ok: true, backupPath: backupDir, audit });
+  } catch (err) {
+    sendError(res, err);
   }
 });
 

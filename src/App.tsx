@@ -21,6 +21,7 @@ import { SharesView } from './components/SharesView.tsx';
 import { UsersView } from './components/UsersView.tsx';
 import { GroupsView } from './components/GroupsView.tsx';
 import { OuTreeView } from './components/OuTreeView.tsx';
+import { GroupPolicyView } from './components/GroupPolicyView.tsx';
 import { PolicySysvolView } from './components/PolicySysvolView.tsx';
 import { AccessControlView } from './components/AccessControlView.tsx';
 import { ConfigView } from './components/ConfigView.tsx';
@@ -189,9 +190,9 @@ export default function App() {
   const handleStatusChange = (next: SystemStatus) => {
     setStatus(next);
     loadOverview();
-    if (next.role === 'standalone' && ['users', 'groups', 'ous', 'policy', 'access'].includes(activeView)) {
+    if (next.role === 'standalone' && ['users', 'groups', 'ous', 'gpo', 'policy', 'access'].includes(activeView)) {
       setActiveView('overview');
-    } else if (next.role !== 'ad_dc' && activeView === 'policy') {
+    } else if (next.role !== 'ad_dc' && (activeView === 'gpo' || activeView === 'policy')) {
       setActiveView('overview');
     }
   };
@@ -316,6 +317,8 @@ export default function App() {
           <GroupsView user={user} baseDn={status.baseDn} onNotify={showToast} />
         ) : activeView === 'ous' && isDomainActive ? (
           <OuTreeView user={user} onNotify={showToast} />
+        ) : activeView === 'gpo' && status.role === 'ad_dc' ? (
+          <GroupPolicyView status={status} user={user} onNotify={showToast} />
         ) : activeView === 'policy' && status.role === 'ad_dc' ? (
           <PolicySysvolView status={status} user={user} onNotify={showToast} />
         ) : activeView === 'access' && isDomainActive && (user.role === 'root' || user.capabilities.manageAccessControl) ? (

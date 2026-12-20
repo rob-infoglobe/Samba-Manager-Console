@@ -1,9 +1,19 @@
-import React, { useEffect, useMemo, useState } from 'react';
-import { Box, ChevronDown, ChevronRight, Folder, FolderPlus, Trash2 } from 'lucide-react';
+import React, { useEffect, useMemo, useRef, useState } from 'react';
+import { Box, ChevronDown, ChevronRight, Folder, FolderPlus, GripVertical, Trash2 } from 'lucide-react';
 import type { AdGroup, AdUser, AuthUser, OrganizationalUnit } from '../types.ts';
-import { apiFetch } from '../api.ts';
+import { apiFetch, formatOuPath } from '../api.ts';
 import { Button, ConfirmModal, Field, inputCls, monoInputCls, NoticeBanner } from './UiPrimitives.tsx';
 import { SortableHeader, TableFooter, TableSearchInput, useClientTable } from './TableControls.tsx';
+
+type DragPayload = {
+  kind: 'user' | 'group';
+  id: string;
+  name: string;
+  label: string;
+  sourceOuDn: string;
+};
+
+const DRAG_MIME = 'application/x-samba-ad-object';
 
 export function OuTreeView({
   user,
@@ -13,6 +23,8 @@ export function OuTreeView({
   onNotify: (msg: string) => void;
 }) {
   const canEdit = user.role === 'root' || user.capabilities.manageOus;
+  const canMoveUsers = user.role === 'root' || user.capabilities.manageUsers;
+  const canMoveGroups = user.role === 'root' || user.capabilities.manageGroups;
   const [baseDn, setBaseDn] = useState<string>('');
   const [ous, setOus] = useState<OrganizationalUnit[]>([]);
   const [users, setUsers] = useState<AdUser[]>([]);
@@ -29,6 +41,9 @@ export function OuTreeView({
   const [deleteTarget, setDeleteTarget] = useState<OrganizationalUnit | null>(null);
   const [error, setError] = useState<string | null>(null);
   const [busy, setBusy] = useState(false);
+  const [dragging, setDragging] = useState<DragPayload | null>(null);
+  const [dropTargetDn, setDropTargetDn] = useState<string | null>(null);
+  const draggingRef = useRef<DragPayload | null>(null);
 
   const load = async () => {
     try {
@@ -160,6 +175,95 @@ export function OuTreeView({
     },
   });
 
+  const canDropOnDn = (targetDn: string, item: DragPayload | null): boolean => {
+    if (!item || !targetDn) return false;
+    const norm = targetDn.trim().toLowerCase();
+    if (baseDn && norm === baseDn.toLowerCase()) return false;
+    if (/^dc=/i.test(targetDn.trim())) return false;
+    if (norm === item.sourceOuDn.toLowerCase()) return false;
+    return true;
+  };
+
+  const handleDragStart = (e: React.DragEvent, payload: DragPayload) => {
+    draggingRef.current = payload;
+    setDragging(payload);
+    setError(null);
+    e.dataTransfer.effectAllowed = 'move';
+    try {
+      e.dataTransfer.setData(DRAG_MIME, JSON.stringify(payload));
+      e.dataTransfer.setData('text/plain', payload.name);
+    } catch {
+      // ignore restricted dataTransfer contexts
+    }
+  };
+
+  const handleDragEnd = () => {
+    draggingRef.current = null;
+    setDragging(null);
+    setDropTargetDn(null);
+  };
+
+  const handleTreeDragOver = (e: React.DragEvent, targetDn: string) => {
+    const item = draggingRef.current || dragging;
+    if (!canDropOnDn(targetDn, item)) {
+      if (dropTargetDn && dropTargetDn.toLowerCase() === targetDn.toLowerCase()) {
+        setDropTargetDn(null);
+      }
+      return;
+    }
+    e.preventDefault();
+    e.dataTransfer.dropEffect = 'move';
+    if (!dropTargetDn || dropTargetDn.toLowerCase() !== targetDn.toLowerCase()) {
+      setDropTargetDn(targetDn);
+    }
+  };
+
+  const handleTreeDragLeave = (e: React.DragEvent, targetDn: string) => {
+    const related = e.relatedTarget as Node | null;
+    if (related && e.currentTarget.contains(related)) return;
+    if (dropTargetDn && dropTargetDn.toLowerCase() === targetDn.toLowerCase()) {
+      setDropTargetDn(null);
+    }
+  };
+
+  const handleTreeDrop = async (e: React.DragEvent, targetDn: string) => {
+    e.preventDefault();
+    let item: DragPayload | null = draggingRef.current || dragging;
+    if (!item) {
+      try {
+        const raw = e.dataTransfer.getData(DRAG_MIME);
+        if (raw) item = JSON.parse(raw) as DragPayload;
+      } catch {
+        item = null;
+      }
+    }
+    draggingRef.current = null;
+    setDragging(null);
+    setDropTargetDn(null);
+
+    if (!item) return;
+    if (!canDropOnDn(targetDn, item)) return;
+
+    setBusy(true);
+    setError(null);
+    try {
+      const endpoint =
+        item.kind === 'user'
+          ? `/api/ad/users/${encodeURIComponent(item.id)}/move`
+          : `/api/ad/groups/${encodeURIComponent(item.id)}/move`;
+      await apiFetch(endpoint, {
+        method: 'POST',
+        body: JSON.stringify({ targetOuDn: targetDn }),
+      });
+      onNotify(`Moved ${item.label} to ${formatOuPath(targetDn)}`);
+      await load();
+    } catch (err) {
+      setError(err instanceof Error ? err.message : `Failed moving ${item.kind}.`);
+    } finally {
+      setBusy(false);
+    }
+  };
+
   const renderBranch = (parentDn: string, depth: number): React.ReactNode => {
     const children = ous
       .filter((o) => o.parentDn.toLowerCase() === parentDn.toLowerCase())
@@ -180,14 +284,25 @@ export function OuTreeView({
       );
       const isOpen = visibleOuSet ? true : expanded.has(key);
       const isSelected = selectedDn.toLowerCase() === key;
+      const isDropHover = Boolean(dropTargetDn && dropTargetDn.toLowerCase() === key);
+      const isValidTarget = dragging ? canDropOnDn(ou.dn, dragging) : false;
       const Icon = ou.isContainer ? Box : Folder;
       return (
         <div key={ou.id}>
           <button
             type="button"
             onClick={() => setSelectedDn(ou.dn)}
-            className={`w-full flex items-center gap-1.5 rounded-md px-2 py-1.5 text-left text-sm cursor-pointer ${
-              isSelected ? 'bg-[#EBF4FF] text-[#0052A3] font-medium' : 'text-[#334155] hover:bg-[#F1F5F9]'
+            onDragOver={(e) => handleTreeDragOver(e, ou.dn)}
+            onDragLeave={(e) => handleTreeDragLeave(e, ou.dn)}
+            onDrop={(e) => handleTreeDrop(e, ou.dn)}
+            className={`w-full flex items-center gap-1.5 rounded-md px-2 py-1.5 text-left text-sm cursor-pointer transition-colors ${
+              isDropHover
+                ? 'bg-[#EBF4FF] text-[#0052A3] font-medium ring-2 ring-[#0066CC]'
+                : isSelected
+                  ? 'bg-[#EBF4FF] text-[#0052A3] font-medium'
+                  : dragging && isValidTarget
+                    ? 'text-[#334155] hover:bg-[#EBF4FF]'
+                    : 'text-[#334155] hover:bg-[#F1F5F9]'
             }`}
             style={{ paddingLeft: `${12 + depth * 18}px` }}
           >
@@ -209,7 +324,7 @@ export function OuTreeView({
             ) : (
               <span className="w-4.5 shrink-0" />
             )}
-            <Icon className={`h-4 w-4 shrink-0 ${isSelected ? 'text-[#0066CC]' : 'text-[#64748B]'}`} />
+            <Icon className={`h-4 w-4 shrink-0 ${isSelected || isDropHover ? 'text-[#0066CC]' : 'text-[#64748B]'}`} />
             <span className="truncate flex-1">{ou.name}</span>
             <span className="text-xs font-mono text-[#64748B] tabular-nums shrink-0">{ou.objectCount ?? 0}</span>
           </button>
@@ -271,7 +386,7 @@ export function OuTreeView({
         <div>
           <h1 className="text-2xl font-semibold text-[#0F172A]">Organizational Unit Tree</h1>
           <p className="mt-0.5 text-sm text-[#64748B]">
-            Browse OUs and AD containers, create child OUs, and inspect contained users and groups.
+            Browse OUs and AD containers, create child OUs, and drag users or groups onto a destination OU to move them.
             {sourceHint ? ` · ${sourceHint}` : ''}
           </p>
         </div>
@@ -320,10 +435,15 @@ export function OuTreeView({
                   <button
                     type="button"
                     onClick={() => setSelectedDn(`CN=Users,${baseDn}`)}
-                    className={`w-full flex items-center gap-2 rounded-md px-2 py-1.5 pl-7 text-left text-sm cursor-pointer ${
-                      selectedDn.toLowerCase() === `CN=Users,${baseDn}`.toLowerCase()
-                        ? 'bg-[#EBF4FF] text-[#0052A3] font-medium'
-                        : 'text-[#334155] hover:bg-[#F1F5F9]'
+                    onDragOver={(e) => handleTreeDragOver(e, `CN=Users,${baseDn}`)}
+                    onDragLeave={(e) => handleTreeDragLeave(e, `CN=Users,${baseDn}`)}
+                    onDrop={(e) => handleTreeDrop(e, `CN=Users,${baseDn}`)}
+                    className={`w-full flex items-center gap-2 rounded-md px-2 py-1.5 pl-7 text-left text-sm cursor-pointer transition-colors ${
+                      dropTargetDn && dropTargetDn.toLowerCase() === `CN=Users,${baseDn}`.toLowerCase()
+                        ? 'bg-[#EBF4FF] text-[#0052A3] font-medium ring-2 ring-[#0066CC]'
+                        : selectedDn.toLowerCase() === `CN=Users,${baseDn}`.toLowerCase()
+                          ? 'bg-[#EBF4FF] text-[#0052A3] font-medium'
+                          : 'text-[#334155] hover:bg-[#F1F5F9]'
                     }`}
                   >
                     <Box className="h-4 w-4 shrink-0 text-[#64748B]" />
@@ -390,16 +510,46 @@ export function OuTreeView({
                       </tr>
                     </thead>
                     <tbody className="divide-y divide-[#E2E8F0]">
-                      {usersTable.visibleRows.map((u) => (
-                        <tr key={u.id} className="hover:bg-[#F8FAFC]">
-                          <td className="px-5 py-2.5 font-medium text-[#0F172A]">{u.displayName}</td>
-                          <td className="px-4 py-2.5 font-mono text-xs text-[#334155]">{u.samAccountName}</td>
-                          <td className="px-4 py-2.5 text-xs text-[#64748B]">{u.department || '—'}</td>
-                          <td className="px-5 py-2.5 text-right text-xs text-[#475569] whitespace-nowrap">
-                            {u.lockedOut ? 'Locked' : u.enabled ? 'Enabled' : 'Disabled'}
-                          </td>
-                        </tr>
-                      ))}
+                      {usersTable.visibleRows.map((u) => {
+                        const isDraggingRow = dragging?.kind === 'user' && dragging.id === u.id;
+                        const label = u.displayName ? `${u.displayName} (${u.samAccountName})` : u.samAccountName;
+                        return (
+                          <tr
+                            key={u.id}
+                            draggable={canMoveUsers && !busy}
+                            onDragStart={
+                              canMoveUsers
+                                ? (e) =>
+                                    handleDragStart(e, {
+                                      kind: 'user',
+                                      id: u.id,
+                                      name: u.samAccountName,
+                                      label,
+                                      sourceOuDn: u.ouDn,
+                                    })
+                                : undefined
+                            }
+                            onDragEnd={handleDragEnd}
+                            className={`hover:bg-[#F8FAFC] ${
+                              canMoveUsers ? 'cursor-grab active:cursor-grabbing' : ''
+                            } ${isDraggingRow ? 'opacity-50' : ''}`}
+                          >
+                            <td className="px-5 py-2.5 font-medium text-[#0F172A]">
+                              <div className="flex items-center gap-2">
+                                {canMoveUsers ? (
+                                  <GripVertical className="h-3.5 w-3.5 text-[#94A3B8] shrink-0" aria-hidden="true" />
+                                ) : null}
+                                <span className="truncate">{u.displayName}</span>
+                              </div>
+                            </td>
+                            <td className="px-4 py-2.5 font-mono text-xs text-[#334155]">{u.samAccountName}</td>
+                            <td className="px-4 py-2.5 text-xs text-[#64748B]">{u.department || '—'}</td>
+                            <td className="px-5 py-2.5 text-right text-xs text-[#475569] whitespace-nowrap">
+                              {u.lockedOut ? 'Locked' : u.enabled ? 'Enabled' : 'Disabled'}
+                            </td>
+                          </tr>
+                        );
+                      })}
                     </tbody>
                   </table>
                 </div>
@@ -446,20 +596,49 @@ export function OuTreeView({
                       </tr>
                     </thead>
                     <tbody className="divide-y divide-[#E2E8F0]">
-                      {groupsTable.visibleRows.map((g) => (
-                        <tr key={g.id} className="hover:bg-[#F8FAFC]">
-                          <td className="px-5 py-2.5">
-                            <p className="font-medium text-[#0F172A]">{g.samAccountName}</p>
-                            {g.description ? <p className="text-xs text-[#64748B]">{g.description}</p> : null}
-                          </td>
-                          <td className="px-4 py-2.5 text-xs text-[#475569] capitalize whitespace-nowrap">
-                            {g.groupType} · {g.groupScope.replace('_', ' ')}
-                          </td>
-                          <td className="px-5 py-2.5 text-right font-mono text-xs text-[#0F172A] tabular-nums">
-                            {g.members.length}
-                          </td>
-                        </tr>
-                      ))}
+                      {groupsTable.visibleRows.map((g) => {
+                        const isDraggingRow = dragging?.kind === 'group' && dragging.id === g.id;
+                        return (
+                          <tr
+                            key={g.id}
+                            draggable={canMoveGroups && !busy}
+                            onDragStart={
+                              canMoveGroups
+                                ? (e) =>
+                                    handleDragStart(e, {
+                                      kind: 'group',
+                                      id: g.id,
+                                      name: g.samAccountName,
+                                      label: g.samAccountName,
+                                      sourceOuDn: g.ouDn,
+                                    })
+                                : undefined
+                            }
+                            onDragEnd={handleDragEnd}
+                            className={`hover:bg-[#F8FAFC] ${
+                              canMoveGroups ? 'cursor-grab active:cursor-grabbing' : ''
+                            } ${isDraggingRow ? 'opacity-50' : ''}`}
+                          >
+                            <td className="px-5 py-2.5">
+                              <div className="flex items-start gap-2">
+                                {canMoveGroups ? (
+                                  <GripVertical className="h-3.5 w-3.5 mt-1 text-[#94A3B8] shrink-0" aria-hidden="true" />
+                                ) : null}
+                                <div className="min-w-0">
+                                  <p className="font-medium text-[#0F172A]">{g.samAccountName}</p>
+                                  {g.description ? <p className="text-xs text-[#64748B]">{g.description}</p> : null}
+                                </div>
+                              </div>
+                            </td>
+                            <td className="px-4 py-2.5 text-xs text-[#475569] capitalize whitespace-nowrap">
+                              {g.groupType} · {g.groupScope.replace('_', ' ')}
+                            </td>
+                            <td className="px-5 py-2.5 text-right font-mono text-xs text-[#0F172A] tabular-nums">
+                              {g.members.length}
+                            </td>
+                          </tr>
+                        );
+                      })}
                     </tbody>
                   </table>
                 </div>

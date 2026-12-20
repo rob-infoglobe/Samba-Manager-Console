@@ -1,9 +1,21 @@
-import { execFile } from 'node:child_process';
+import crypto from 'node:crypto';
+import { execFile, spawn } from 'node:child_process';
 import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
 import { promisify } from 'node:util';
-import type { BinaryProbe, ConfigValidationResult, SambaRole, SmbLock, SmbSession } from '../src/types.ts';
+import type {
+  BinaryProbe,
+  ConfigValidationResult,
+  GpoContainerLinks,
+  GpoObject,
+  GpoSecurityAce,
+  GpoSecurityPermission,
+  GpoStatusMode,
+  SambaRole,
+  SmbLock,
+  SmbSession,
+} from '../src/types.ts';
 import { detectConfigFromSmbConf, validateSmbConfLocally } from './smbConf.ts';
 import { formatCommandPreview } from './validation.ts';
 
@@ -27,6 +39,7 @@ const KNOWN_BIN_PATHS: Record<string, string[]> = {
   wbinfo: ['/usr/bin/wbinfo', '/usr/local/bin/wbinfo'],
   getent: ['/usr/bin/getent', '/bin/getent'],
   ldbsearch: ['/usr/bin/ldbsearch', '/usr/local/bin/ldbsearch'],
+  ldbmodify: ['/usr/bin/ldbmodify', '/usr/local/bin/ldbmodify'],
   ldapsearch: ['/usr/bin/ldapsearch', '/usr/local/bin/ldapsearch'],
   smbclient: ['/usr/bin/smbclient', '/usr/local/bin/smbclient'],
   smbpasswd: ['/usr/bin/smbpasswd', '/usr/local/bin/smbpasswd'],
@@ -35,6 +48,8 @@ const KNOWN_BIN_PATHS: Record<string, string[]> = {
   '7z': ['/usr/bin/7z', '/usr/local/bin/7z'],
   dig: ['/usr/bin/dig', '/usr/local/bin/dig'],
   python3: ['/usr/bin/python3'],
+  id: ['/usr/bin/id', '/bin/id'],
+  chpasswd: ['/usr/sbin/chpasswd', '/sbin/chpasswd'],
 };
 
 export function resolveBinary(name: string): string | null {
@@ -1314,3 +1329,799 @@ export async function changeLiveAdPassword(params: {
     command: `kpasswd ${principal}`,
   };
 }
+
+// ---------- Group Policy (GPO) live helpers ----------
+
+const SAM_LDB_PATH = '/var/lib/samba/private/sam.ldb';
+const APPLY_GPO_RIGHT_GUID = 'edacfd8f-ffb3-11d1-b41d-00a0c968f939';
+
+const WELL_KNOWN_SDDL_PRINCIPALS: Record<string, string> = {
+  DA: 'Domain Admins',
+  EA: 'Enterprise Admins',
+  SA: 'Schema Admins',
+  SY: 'SYSTEM',
+  AU: 'Authenticated Users',
+  DU: 'Domain Users',
+  DC: 'Domain Computers',
+  DD: 'Domain Controllers',
+  ED: 'ENTERPRISE DOMAIN CONTROLLERS',
+  PA: 'Group Policy Creator Owners',
+  BA: 'Administrators',
+  WD: 'Everyone',
+  RO: 'Enterprise Read-only Domain Controllers',
+  CA: 'Cert Publishers',
+};
+
+const PRINCIPAL_TO_SDDL_ALIAS: Record<string, string> = {
+  'domain admins': 'DA',
+  'enterprise admins': 'EA',
+  'schema admins': 'SA',
+  system: 'SY',
+  'authenticated users': 'AU',
+  'domain users': 'DU',
+  'domain computers': 'DC',
+  'domain controllers': 'DD',
+  'enterprise domain controllers': 'ED',
+  'group policy creator owners': 'PA',
+  administrators: 'BA',
+  everyone: 'WD',
+};
+
+export function flagsToGpoStatus(flags: number): GpoStatusMode {
+  const masked = flags & 3;
+  if (masked === 1) return 'user_disabled';
+  if (masked === 2) return 'computer_disabled';
+  if (masked === 3) return 'all_disabled';
+  return 'enabled';
+}
+
+export function gpoStatusToFlags(status: GpoStatusMode): number {
+  if (status === 'user_disabled') return 1;
+  if (status === 'computer_disabled') return 2;
+  if (status === 'all_disabled') return 3;
+  return 0;
+}
+
+function parseGeneralizedTime(raw: string | undefined): string {
+  if (!raw) return new Date().toISOString();
+  const m = raw.trim().match(/^(\d{4})(\d{2})(\d{2})(\d{2})(\d{2})(\d{2})/);
+  if (!m) return raw.trim();
+  return `${m[1]}-${m[2]}-${m[3]}T${m[4]}:${m[5]}:${m[6]}.000Z`;
+}
+
+export interface RawGpLinkItem {
+  gpoDn: string;
+  gpoGuid: string;
+  flags: number;
+  enforced: boolean;
+  enabled: boolean;
+}
+
+export function parseGpLink(raw: string | undefined): RawGpLinkItem[] {
+  if (!raw || !raw.trim()) return [];
+  const matches: RawGpLinkItem[] = [];
+  const re = /\[LDAP:\/\/([^;\]]+);(\d+)\]/gi;
+  let match: RegExpExecArray | null;
+  while ((match = re.exec(raw)) !== null) {
+    const gpoDn = match[1].trim();
+    const flags = Number(match[2]) || 0;
+    const guidMatch = gpoDn.match(/cn=(\{[0-9A-Fa-f\-]{36}\})/i);
+    if (!guidMatch) continue;
+    matches.push({
+      gpoDn,
+      gpoGuid: guidMatch[1].toUpperCase(),
+      flags,
+      enforced: (flags & 2) !== 0,
+      enabled: (flags & 1) === 0,
+    });
+  }
+  // MS-GPOL evaluates gPLink right-to-left: rightmost entry is precedence order 1
+  return matches.reverse();
+}
+
+export function formatGpLink(orderedLinks: Array<{ gpoGuid: string; enforced: boolean; enabled: boolean }>, baseDn: string): string {
+  if (orderedLinks.length === 0) return '';
+  // Reverse back so order 1 sits rightmost per MS-GPOL specification
+  return [...orderedLinks]
+    .reverse()
+    .map((l) => {
+      const guid = l.gpoGuid.toUpperCase();
+      const flags = (l.enabled ? 0 : 1) | (l.enforced ? 2 : 0);
+      return `[LDAP://CN=${guid},CN=Policies,CN=System,${baseDn};${flags}]`;
+    })
+    .join('');
+}
+
+function containerDisplayName(dn: string, realm: string | null): string {
+  if (/^DC=/i.test(dn)) {
+    return (realm || dn.split(',').map((p) => p.replace(/^DC=/i, '')).join('.')).toLowerCase();
+  }
+  const first = dn.split(',')[0] || dn;
+  return first.replace(/^(OU|CN)=/i, '');
+}
+
+function parseSddlAces(sddl: string, sidNameMap: Map<string, string>): GpoSecurityAce[] {
+  const daclIdx = sddl.indexOf('D:');
+  if (daclIdx < 0) return [];
+  const afterDacl = sddl.slice(daclIdx + 2);
+  const saclIdx = afterDacl.indexOf('S:');
+  const daclStr = saclIdx >= 0 ? afterDacl.slice(0, saclIdx) : afterDacl;
+  const aceRe = /\(([^)]+)\)/g;
+  const byPrincipal = new Map<string, {
+    principal: string;
+    principalType: GpoSecurityAce['principalType'];
+    sid: string;
+    allowGa: boolean;
+    allowWrite: boolean;
+    allowRead: boolean;
+    allowApply: boolean;
+    denyApply: boolean;
+    inherited: boolean;
+  }>();
+
+  let m: RegExpExecArray | null;
+  while ((m = aceRe.exec(daclStr)) !== null) {
+    const parts = m[1].split(';');
+    if (parts.length < 6) continue;
+    const [aceType, aceFlags, rights, objectGuid, , trustee] = parts;
+    if (!trustee) continue;
+    const t = trustee.trim();
+    const upperT = t.toUpperCase();
+    const resolved = WELL_KNOWN_SDDL_PRINCIPALS[upperT] || sidNameMap.get(t) || t;
+    const principalType: GpoSecurityAce['principalType'] = WELL_KNOWN_SDDL_PRINCIPALS[upperT]
+      ? 'well_known'
+      : 'group';
+
+    const existing = byPrincipal.get(t) || {
+      principal: resolved,
+      principalType,
+      sid: t,
+      allowGa: false,
+      allowWrite: false,
+      allowRead: false,
+      allowApply: false,
+      denyApply: false,
+      inherited: (aceFlags || '').includes('ID'),
+    };
+    const r = (rights || '').toUpperCase();
+    const g = (objectGuid || '').toLowerCase();
+    const isApplyGuid = g === APPLY_GPO_RIGHT_GUID;
+
+    if (aceType === 'A' || aceType === 'OA') {
+      if (r.includes('GA') || r.includes('WD') || r.includes('WO')) existing.allowGa = true;
+      if (r.includes('WP') || r.includes('GW') || r.includes('SD') || r.includes('CC')) existing.allowWrite = true;
+      if (r.includes('RP') || r.includes('LC') || r.includes('LO') || r.includes('GR')) existing.allowRead = true;
+      if (r.includes('CR') && (isApplyGuid || !g)) existing.allowApply = true;
+    } else if (aceType === 'D' || aceType === 'OD') {
+      if (r.includes('CR') && (isApplyGuid || !g)) existing.denyApply = true;
+    }
+    byPrincipal.set(t, existing);
+  }
+
+  const aces: GpoSecurityAce[] = [];
+  for (const entry of byPrincipal.values()) {
+    let permission: GpoSecurityPermission | null = null;
+    if (entry.denyApply) permission = 'deny_apply';
+    else if (entry.allowGa) permission = 'edit_delete';
+    else if (entry.allowWrite) permission = 'edit';
+    else if (entry.allowApply) permission = 'apply_group_policy';
+    else if (entry.allowRead) permission = 'read';
+    if (!permission) continue;
+    aces.push({
+      id: `ace-${crypto.createHash('sha1').update(entry.sid).digest('hex').slice(0, 10)}`,
+      principal: entry.principal,
+      principalType: entry.principalType,
+      sid: entry.sid,
+      permission,
+      inherited: entry.inherited,
+    });
+  }
+  return aces.sort((a, b) => a.principal.localeCompare(b.principal, undefined, { sensitivity: 'base' }));
+}
+
+export async function resolveSidForPrincipal(principal: string, workgroup: string): Promise<string | null> {
+  const cleaned = principal.trim();
+  const alias = PRINCIPAL_TO_SDDL_ALIAS[cleaned.toLowerCase()];
+  if (alias) return alias;
+  if (/^S-\d+-\d+(-\d+)+$/i.test(cleaned)) return cleaned;
+  if (resolveBinary('wbinfo')) {
+    const candidates = workgroup && !cleaned.includes('\\')
+      ? [`${workgroup}\\${cleaned}`, cleaned]
+      : [cleaned];
+    for (const candidate of candidates) {
+      const res = await runSafeCommand('wbinfo', ['-n', candidate], { timeoutMs: 8000 });
+      if (res.exitCode === 0 && res.stdout.trim()) {
+        const sid = res.stdout.trim().split(/\s+/)[0];
+        if (/^S-\d+-\d+(-\d+)+$/i.test(sid)) return sid;
+      }
+    }
+  }
+  return null;
+}
+
+export async function applyLdifModify(ldifContent: string): Promise<ExecResult> {
+  const tmpFile = path.join(os.tmpdir(), `samba-gpo-${crypto.randomUUID()}.ldif`);
+  fs.writeFileSync(tmpFile, ldifContent, { mode: 0o600 });
+  try {
+    return await runSafeCommand('ldbmodify', ['-H', SAM_LDB_PATH, tmpFile], { timeoutMs: 15000 });
+  } finally {
+    try {
+      fs.unlinkSync(tmpFile);
+    } catch {
+      // ignore cleanup error
+    }
+  }
+}
+
+export async function readLiveGpos(ctx: LiveAdContext): Promise<{
+  gpos: GpoObject[];
+  containers: GpoContainerLinks[];
+}> {
+  if (ctx.role !== 'ad_dc' || !resolveBinary('ldbsearch')) {
+    return { gpos: [], containers: [] };
+  }
+  const realmLower = (ctx.realm || ctx.workgroup || 'domain.local').toLowerCase();
+  const baseDn = ctx.baseDn || `DC=${realmLower.split('.').join(',DC=')}`;
+
+  const [gpoRes, containerRes] = await Promise.all([
+    runSafeCommand(
+      'ldbsearch',
+      [
+        '-H',
+        SAM_LDB_PATH,
+        '(objectClass=groupPolicyContainer)',
+        'cn',
+        'displayName',
+        'description',
+        'flags',
+        'versionNumber',
+        'gPCFileSysPath',
+        'gPCWQLFilter',
+        'whenCreated',
+        'whenChanged',
+        'distinguishedName',
+      ],
+      { timeoutMs: 15000 }
+    ),
+    runSafeCommand(
+      'ldbsearch',
+      [
+        '-H',
+        SAM_LDB_PATH,
+        '(|(objectClass=domainDNS)(objectClass=organizationalUnit))',
+        'distinguishedName',
+        'name',
+        'gPLink',
+        'gPOptions',
+      ],
+      { timeoutMs: 15000 }
+    ),
+  ]);
+
+  const gpoMap = new Map<string, GpoObject>();
+  if (gpoRes.exitCode === 0) {
+    for (const rec of parseLdifRecords(gpoRes.stdout)) {
+      const guid = (rec.cn?.[0] || '').trim().toUpperCase();
+      if (!guid) continue;
+      const dn = rec.distinguishedname?.[0] || `CN=${guid},CN=Policies,CN=System,${baseDn}`;
+      const flags = Number(rec.flags?.[0] || 0);
+      const versionNumber = Number(rec.versionnumber?.[0] || 0);
+      const userVersion = (versionNumber >>> 16) & 0xffff;
+      const computerVersion = versionNumber & 0xffff;
+      const upperGuid = guid.toUpperCase();
+      const builtIn =
+        upperGuid === '{31B2F340-016D-11D2-945F-00C04FB984F9}' ||
+        upperGuid === '{6AC1786C-016F-11D2-945F-00C04FB984F9}';
+      gpoMap.set(upperGuid, {
+        id: upperGuid,
+        dn,
+        displayName: rec.displayname?.[0] || upperGuid,
+        description: rec.description?.[0] || '',
+        status: flagsToGpoStatus(flags),
+        flags,
+        userVersion,
+        computerVersion,
+        gpcFileSysPath: rec.gpcfilesyspath?.[0] || `\\\\${realmLower}\\SysVol\\${realmLower}\\Policies\\${upperGuid}`,
+        wmiFilter: rec.gpcwqlfilter?.[0] || '',
+        createdAt: parseGeneralizedTime(rec.whencreated?.[0]),
+        modifiedAt: parseGeneralizedTime(rec.whenchanged?.[0]),
+        builtIn,
+        links: [],
+        security: [],
+      });
+    }
+  }
+
+  const containers: GpoContainerLinks[] = [];
+  if (containerRes.exitCode === 0) {
+    for (const rec of parseLdifRecords(containerRes.stdout)) {
+      const dn = rec.distinguishedname?.[0] || '';
+      if (!dn) continue;
+      const isDomainRoot = dn.toLowerCase() === baseDn.toLowerCase();
+      const gpOptions = Number(rec.gpoptions?.[0] || 0);
+      const rawLinks = parseGpLink(rec.gplink?.[0]);
+      const linksList: GpoContainerLinks['links'] = [];
+
+      rawLinks.forEach((lk, idx) => {
+        const order = idx + 1;
+        const gpoObj = gpoMap.get(lk.gpoGuid);
+        linksList.push({
+          gpoId: lk.gpoGuid,
+          gpoDisplayName: gpoObj?.displayName || lk.gpoGuid,
+          enforced: lk.enforced,
+          enabled: lk.enabled,
+          order,
+        });
+        if (gpoObj) {
+          gpoObj.links.push({
+            containerDn: dn,
+            containerName: containerDisplayName(dn, ctx.realm),
+            isDomainRoot,
+            enforced: lk.enforced,
+            enabled: lk.enabled,
+            order,
+          });
+        }
+      });
+
+      containers.push({
+        containerDn: dn,
+        containerName: containerDisplayName(dn, ctx.realm),
+        isDomainRoot,
+        blockInheritance: (gpOptions & 1) !== 0,
+        links: linksList,
+      });
+    }
+  }
+
+  // Read DACL SDDL for each GPO (bounded concurrency)
+  const sidNameMap = new Map<string, string>();
+  const resolveSidCached = async (sid: string): Promise<void> => {
+    if (sidNameMap.has(sid) || !/^S-\d+-\d+(-\d+)+$/i.test(sid) || !resolveBinary('wbinfo')) return;
+    const res = await runSafeCommand('wbinfo', ['-s', sid], { timeoutMs: 5000 });
+    if (res.exitCode === 0 && res.stdout.trim()) {
+      const cleaned = res.stdout.replace(/\s+\d+\s*$/, '').trim();
+      const shortName = cleaned.includes('\\') ? cleaned.split('\\').slice(1).join('\\') : cleaned;
+      sidNameMap.set(sid, shortName || cleaned);
+    }
+  };
+
+  if (resolveBinary('samba-tool')) {
+    const gpoList = Array.from(gpoMap.values()).slice(0, 150);
+    for (const gpo of gpoList) {
+      const aclRes = await runSafeCommand('samba-tool', ['dsacl', 'get', `--objectdn=${gpo.dn}`], { timeoutMs: 8000 });
+      if (aclRes.exitCode === 0 && aclRes.stdout.includes('D:')) {
+        const sddlLine = aclRes.stdout.split(/\r?\n/).find((l) => l.includes('O:') && l.includes('D:')) || aclRes.stdout;
+        const sidMatches = sddlLine.match(/S-\d+-\d+(?:-\d+)+/g) || [];
+        for (const sid of Array.from(new Set(sidMatches)).slice(0, 32)) {
+          await resolveSidCached(sid);
+        }
+        gpo.security = parseSddlAces(sddlLine, sidNameMap);
+      }
+    }
+  }
+
+  const gpos = Array.from(gpoMap.values()).sort((a, b) =>
+    a.displayName.localeCompare(b.displayName, undefined, { numeric: true, sensitivity: 'base' })
+  );
+  containers.sort((a, b) => {
+    if (a.isDomainRoot !== b.isDomainRoot) return a.isDomainRoot ? -1 : 1;
+    return a.containerName.localeCompare(b.containerName, undefined, { numeric: true, sensitivity: 'base' });
+  });
+  return { gpos, containers };
+}
+
+export async function readLiveContainerGpLinks(containerDn: string): Promise<RawGpLinkItem[]> {
+  if (!resolveBinary('ldbsearch')) return [];
+  const res = await runSafeCommand(
+    'ldbsearch',
+    ['-H', SAM_LDB_PATH, '-b', containerDn, '-s', 'base', '(objectClass=*)', 'gPLink'],
+    { timeoutMs: 10000 }
+  );
+  if (res.exitCode !== 0) return [];
+  const recs = parseLdifRecords(res.stdout);
+  return parseGpLink(recs[0]?.gplink?.[0]);
+}
+
+export async function writeLiveContainerGpLinks(
+  containerDn: string,
+  orderedLinks: Array<{ gpoGuid: string; enforced: boolean; enabled: boolean }>,
+  baseDn: string
+): Promise<ExecResult> {
+  const value = formatGpLink(orderedLinks, baseDn);
+  const ldif = value
+    ? `dn: ${containerDn}\nchangetype: modify\nreplace: gPLink\ngPLink: ${value}\n`
+    : `dn: ${containerDn}\nchangetype: modify\ndelete: gPLink\n`;
+  return applyLdifModify(ldif);
+}
+
+export async function updateLiveGpoAttributes(
+  gpoDn: string,
+  updates: { displayName?: string; description?: string; flags?: number; wmiFilter?: string }
+): Promise<ExecResult> {
+  const lines: string[] = [`dn: ${gpoDn}`, 'changetype: modify'];
+  let first = true;
+  const addOp = (attr: string, value: string | undefined) => {
+    if (value === undefined) return;
+    if (!first) lines.push('-');
+    first = false;
+    if (value === '') {
+      lines.push(`delete: ${attr}`);
+    } else {
+      lines.push(`replace: ${attr}`, `${attr}: ${value}`);
+    }
+  };
+  addOp('displayName', updates.displayName);
+  addOp('description', updates.description);
+  addOp('flags', updates.flags !== undefined ? String(updates.flags) : undefined);
+  addOp('gPCWQLFilter', updates.wmiFilter);
+
+  if (first) {
+    return { exitCode: 0, stdout: '', stderr: '', durationMs: 0, command: 'ldbmodify (no-op)' };
+  }
+  return applyLdifModify(`${lines.join('\n')}\n`);
+}
+
+export async function addLiveGpoSecurityAce(
+  gpoDn: string,
+  principal: string,
+  permission: GpoSecurityPermission,
+  workgroup: string
+): Promise<ExecResult> {
+  const sid = await resolveSidForPrincipal(principal, workgroup);
+  if (!sid) {
+    return {
+      exitCode: 1,
+      stdout: '',
+      stderr: `Could not resolve SID for principal "${principal}".`,
+      durationMs: 0,
+      command: `wbinfo -n ${principal}`,
+    };
+  }
+  const sddlAces: Record<GpoSecurityPermission, string> = {
+    apply_group_policy: `(OA;;CR;${APPLY_GPO_RIGHT_GUID};;${sid})(A;;LCRPLORC;;;${sid})`,
+    read: `(A;;LCRPLORC;;;${sid})`,
+    edit: `(A;;CCLCSWLOCRRCWP;;;${sid})`,
+    edit_delete: `(A;;GA;;;${sid})`,
+    deny_apply: `(OD;;CR;${APPLY_GPO_RIGHT_GUID};;${sid})`,
+  };
+  const sddl = sddlAces[permission];
+  return runSafeCommand('samba-tool', ['dsacl', 'set', `--objectdn=${gpoDn}`, `--sddl=${sddl}`], { timeoutMs: 12000 });
+}
+
+export async function deleteLiveGpoSecurityAce(
+  gpoDn: string,
+  principal: string,
+  workgroup: string
+): Promise<ExecResult> {
+  const sid = await resolveSidForPrincipal(principal, workgroup);
+  if (!sid) {
+    return {
+      exitCode: 1,
+      stdout: '',
+      stderr: `Could not resolve SID for principal "${principal}".`,
+      durationMs: 0,
+      command: `wbinfo -n ${principal}`,
+    };
+  }
+  const getRes = await runSafeCommand('samba-tool', ['dsacl', 'get', `--objectdn=${gpoDn}`], { timeoutMs: 10000 });
+  if (getRes.exitCode !== 0) return getRes;
+  const sddlLine = getRes.stdout.split(/\r?\n/).find((l) => l.includes('O:') && l.includes('D:')) || '';
+  const aceMatches = sddlLine.match(/\([^)]+\)/g) || [];
+  const toDelete = aceMatches.filter((ace) => {
+    const parts = ace.slice(1, -1).split(';');
+    const trustee = (parts[5] || '').trim();
+    const flags = parts[1] || '';
+    return trustee.toLowerCase() === sid.toLowerCase() && !flags.includes('ID');
+  });
+  if (toDelete.length === 0) {
+    return { exitCode: 0, stdout: 'No matching explicit ACE found.', stderr: '', durationMs: 0, command: `samba-tool dsacl get --objectdn=${gpoDn}` };
+  }
+  return runSafeCommand(
+    'samba-tool',
+    ['dsacl', 'set', `--objectdn=${gpoDn}`, `--sddl=${toDelete.join('')}`, '--action=delete'],
+    { timeoutMs: 12000 }
+  );
+}
+
+const UNIX_USERNAME_RE = /^[a-z_][a-z0-9_-]{0,31}$/;
+export const SAMBA_CONSOLE_GROUP = 'samba-console';
+
+export function isLiveUnixAuthAvailable(): boolean {
+  if (!resolveBinary('python3')) return false;
+  try {
+    fs.accessSync('/etc/passwd', fs.constants.R_OK);
+    fs.accessSync('/etc/shadow', fs.constants.R_OK);
+    return true;
+  } catch {
+    return false;
+  }
+}
+
+const UNIX_SHADOW_VERIFY_PY = `
+import ctypes, datetime, hmac, json, sys
+
+try:
+    payload = json.load(sys.stdin)
+except Exception:
+    print(json.dumps({"ok": False, "code": "bad_input"}))
+    sys.exit(0)
+
+username = payload.get("username", "")
+password = payload.get("password", "")
+if not isinstance(username, str) or not isinstance(password, str) or not username or not password:
+    print(json.dumps({"ok": False, "code": "invalid"}))
+    sys.exit(0)
+if len(password.encode("utf-8")) > 1024 or "\\x00" in password or "\\r" in password or "\\n" in password:
+    print(json.dumps({"ok": False, "code": "invalid"}))
+    sys.exit(0)
+
+passwd_entry = None
+try:
+    with open("/etc/passwd", "r", encoding="utf-8", errors="replace") as f:
+        for line in f:
+            parts = line.rstrip("\\n").split(":")
+            if len(parts) >= 7 and parts[0] == username:
+                passwd_entry = parts
+                break
+except OSError:
+    print(json.dumps({"ok": False, "code": "unavailable"}))
+    sys.exit(0)
+
+if not passwd_entry:
+    print(json.dumps({"ok": False, "code": "invalid"}))
+    sys.exit(0)
+
+shadow_entry = None
+try:
+    with open("/etc/shadow", "r", encoding="utf-8", errors="replace") as f:
+        for line in f:
+            parts = line.rstrip("\\n").split(":")
+            if len(parts) >= 2 and parts[0] == username:
+                shadow_entry = parts
+                break
+except OSError:
+    print(json.dumps({"ok": False, "code": "unavailable"}))
+    sys.exit(0)
+
+if not shadow_entry:
+    print(json.dumps({"ok": False, "code": "invalid"}))
+    sys.exit(0)
+
+pw_hash = shadow_entry[1]
+if not pw_hash or pw_hash.startswith("!") or pw_hash.startswith("*") or pw_hash == "x":
+    print(json.dumps({"ok": False, "code": "invalid"}))
+    sys.exit(0)
+
+if len(shadow_entry) >= 8 and shadow_entry[7].strip():
+    try:
+        expire_days = int(shadow_entry[7].strip())
+        today_days = (datetime.datetime.now(datetime.timezone.utc).date() - datetime.date(1970, 1, 1)).days
+        if today_days >= expire_days:
+            print(json.dumps({"ok": False, "code": "invalid"}))
+            sys.exit(0)
+    except ValueError:
+        pass
+
+lib = None
+for candidate in ("libcrypt.so.1", "libcrypt.so.2", "libcrypt.so"):
+    try:
+        lib = ctypes.CDLL(candidate)
+        break
+    except OSError:
+        continue
+
+if lib is None:
+    print(json.dumps({"ok": False, "code": "unavailable"}))
+    sys.exit(0)
+
+lib.crypt.argtypes = [ctypes.c_char_p, ctypes.c_char_p]
+lib.crypt.restype = ctypes.c_char_p
+
+computed = lib.crypt(password.encode("utf-8"), pw_hash.encode("utf-8"))
+if not computed or computed.startswith(b"*") or not hmac.compare_digest(computed, pw_hash.encode("utf-8")):
+    print(json.dumps({"ok": False, "code": "invalid"}))
+    sys.exit(0)
+
+gecos = (passwd_entry[4] or "").split(",")[0].strip()
+try:
+    uid = int(passwd_entry[2])
+except ValueError:
+    uid = -1
+
+print(json.dumps({
+    "ok": True,
+    "username": username,
+    "uid": uid,
+    "displayName": gecos or username,
+}))
+`;
+
+function runWithStdin(
+  binPath: string,
+  args: string[],
+  input: string,
+  timeoutMs = 10000
+): Promise<{ exitCode: number; stdout: string; stderr: string }> {
+  return new Promise((resolve) => {
+    const child = spawn(binPath, args, {
+      shell: false,
+      stdio: ['pipe', 'pipe', 'pipe'],
+      env: { ...process.env, LC_ALL: 'C', LANG: 'C' },
+    });
+    let stdout = '';
+    let stderr = '';
+    let settled = false;
+    const finish = (exitCode: number) => {
+      if (settled) return;
+      settled = true;
+      clearTimeout(timer);
+      resolve({ exitCode, stdout, stderr });
+    };
+    const timer = setTimeout(() => {
+      try {
+        child.kill('SIGKILL');
+      } catch {
+        // ignore
+      }
+      stderr += 'Operation timed out.';
+      finish(124);
+    }, timeoutMs);
+
+    child.stdout.on('data', (chunk) => {
+      if (stdout.length < 65536) stdout += String(chunk);
+    });
+    child.stderr.on('data', (chunk) => {
+      if (stderr.length < 65536) stderr += String(chunk);
+    });
+    child.on('error', (err) => {
+      stderr += err.message;
+      finish(1);
+    });
+    child.on('close', (code) => {
+      finish(typeof code === 'number' ? code : 1);
+    });
+    child.stdin.on('error', () => {
+      // ignore EPIPE if child exited early
+    });
+    child.stdin.end(input, 'utf8');
+  });
+}
+
+async function readLocalUnixGroups(username: string): Promise<string[]> {
+  if (resolveBinary('id')) {
+    const res = await runSafeCommand('id', ['-Gn', '--', username], { timeoutMs: 5000 });
+    if (res.exitCode === 0 && res.stdout.trim()) {
+      return res.stdout.trim().split(/\s+/).filter(Boolean);
+    }
+  }
+  const groups = new Set<string>();
+  try {
+    let primaryGid: string | null = null;
+    const passwdLines = fs.readFileSync('/etc/passwd', 'utf8').split(/\r?\n/);
+    for (const line of passwdLines) {
+      const parts = line.split(':');
+      if (parts.length >= 4 && parts[0] === username) {
+        primaryGid = parts[3];
+        break;
+      }
+    }
+    const groupLines = fs.readFileSync('/etc/group', 'utf8').split(/\r?\n/);
+    for (const line of groupLines) {
+      const parts = line.split(':');
+      if (parts.length < 4) continue;
+      const gName = parts[0];
+      const gid = parts[2];
+      const members = parts[3] ? parts[3].split(',').map((m) => m.trim()) : [];
+      if ((primaryGid && gid === primaryGid) || members.includes(username)) {
+        groups.add(gName);
+      }
+    }
+  } catch {
+    // ignore
+  }
+  return Array.from(groups);
+}
+
+export async function authenticateLiveUnixUser(params: {
+  username: string;
+  password: string;
+  requiredGroup?: string;
+}): Promise<{
+  ok: boolean;
+  error?: string;
+  notInGroup?: boolean;
+  unavailable?: boolean;
+  username?: string;
+  displayName?: string;
+  groups?: string[];
+  isRoot?: boolean;
+}> {
+  const username = params.username.trim();
+  if (!UNIX_USERNAME_RE.test(username) || !params.password) {
+    return { ok: false, error: 'Invalid Unix username or password.' };
+  }
+  const pythonBin = resolveBinary('python3');
+  if (!pythonBin || !isLiveUnixAuthAvailable()) {
+    return {
+      ok: false,
+      unavailable: true,
+      error: 'Host Unix authentication is unavailable (service must run as root with /etc/shadow readable).',
+    };
+  }
+
+  const res = await runWithStdin(
+    pythonBin,
+    ['-c', UNIX_SHADOW_VERIFY_PY],
+    JSON.stringify({ username, password: params.password }),
+    10000
+  );
+  if (res.exitCode !== 0 || !res.stdout.trim()) {
+    return { ok: false, unavailable: true, error: 'Unable to verify Unix credentials against the host system.' };
+  }
+
+  let parsed: { ok?: boolean; code?: string; username?: string; uid?: number; displayName?: string };
+  try {
+    parsed = JSON.parse(res.stdout.trim()) as typeof parsed;
+  } catch {
+    return { ok: false, unavailable: true, error: 'Unable to verify Unix credentials against the host system.' };
+  }
+
+  if (!parsed.ok) {
+    if (parsed.code === 'unavailable') {
+      return {
+        ok: false,
+        unavailable: true,
+        error: 'Host Unix authentication is unavailable (libcrypt or /etc/shadow could not be accessed).',
+      };
+    }
+    return { ok: false, error: 'Invalid Unix username or password.' };
+  }
+
+  const verifiedUsername = parsed.username || username;
+  const isRoot = verifiedUsername === 'root' || parsed.uid === 0;
+  const groups = await readLocalUnixGroups(verifiedUsername);
+  const requiredGroup = params.requiredGroup ?? SAMBA_CONSOLE_GROUP;
+
+  if (!isRoot && requiredGroup && !groups.includes(requiredGroup)) {
+    return {
+      ok: false,
+      notInGroup: true,
+      username: verifiedUsername,
+      groups,
+      error: `Your Unix account is not a member of the "${requiredGroup}" group.`,
+    };
+  }
+
+  return {
+    ok: true,
+    username: verifiedUsername,
+    displayName: isRoot ? 'System Administrator (root)' : parsed.displayName || verifiedUsername,
+    groups: groups.length > 0 ? groups : isRoot ? ['root'] : [],
+    isRoot,
+  };
+}
+
+export async function changeLiveUnixPassword(params: {
+  username: string;
+  newPassword: string;
+}): Promise<{ ok: boolean; error?: string }> {
+  const username = params.username.trim();
+  if (!UNIX_USERNAME_RE.test(username)) {
+    return { ok: false, error: 'Invalid Unix username.' };
+  }
+  if (!params.newPassword || /[\0\r\n]/.test(params.newPassword)) {
+    return { ok: false, error: 'Password contains invalid control characters.' };
+  }
+  const chpasswdBin = resolveBinary('chpasswd');
+  if (!chpasswdBin) {
+    return { ok: false, error: 'chpasswd is not available on this host.' };
+  }
+  const res = await runWithStdin(chpasswdBin, [], `${username}:${params.newPassword}\n`, 10000);
+  if (res.exitCode !== 0) {
+    return { ok: false, error: res.stderr.trim() || 'Failed updating Unix system password.' };
+  }
+  return { ok: true };
+}
+
+

@@ -92,7 +92,7 @@ export function ChangePasswordModal({
             <KeyRound className="h-4 w-4 text-[#0066CC] shrink-0" />
             <span>
               Updating password for <strong className="font-mono text-[#0F172A]">{user.username}</strong>{' '}
-              ({user.accountType === 'unix' ? 'Unix account' : `Active Directory · ${user.domain}`}).
+              ({user.accountType === 'unix' ? 'Unix system account' : `Active Directory · ${user.domain}`}).
             </span>
           </div>
 

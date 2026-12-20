@@ -151,3 +151,33 @@ export function formatBytes(bytes: number | null): string {
   if (bytes < 1024 * 1024) return `${(bytes / 1024).toFixed(1)} KB`;
   return `${(bytes / (1024 * 1024)).toFixed(2)} MB`;
 }
+
+export function formatOuPath(dn: string | null | undefined): string {
+  if (!dn || !dn.trim()) return '—';
+  // Split DN on unescaped commas
+  const parts: string[] = [];
+  let current = '';
+  for (let i = 0; i < dn.length; i += 1) {
+    const ch = dn[i];
+    if (ch === '\\' && i + 1 < dn.length) {
+      current += dn[i + 1];
+      i += 1;
+      continue;
+    }
+    if (ch === ',') {
+      if (current.trim()) parts.push(current.trim());
+      current = '';
+      continue;
+    }
+    current += ch;
+  }
+  if (current.trim()) parts.push(current.trim());
+
+  const nonDc = parts.filter((p) => !/^dc=/i.test(p));
+  if (nonDc.length === 0) return 'Domain Root';
+
+  const labels = nonDc.map((p) => p.replace(/^(ou|cn)=/i, '').trim()).filter(Boolean);
+  if (labels.length === 0) return 'Domain Root';
+  return labels.reverse().join(' / ');
+}
+
