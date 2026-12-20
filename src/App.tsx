@@ -7,6 +7,7 @@ import { useCallback, useEffect, useState } from 'react';
 import type { AuthUser, OverviewPayload, PeerSessionStatus, SystemStatus, ViewId } from './types.ts';
 import {
   apiFetch,
+  getAuthToken,
   setActivePeer,
   setAuthToken,
   setPeerAuthRequiredHandler,
@@ -34,6 +35,7 @@ export default function App() {
   const [status, setStatus] = useState<SystemStatus | null>(null);
   const [localHostname, setLocalHostname] = useState('');
   const [user, setUser] = useState<AuthUser | null>(null);
+  const [checkingSession, setCheckingSession] = useState(() => Boolean(getAuthToken()));
   const [overview, setOverview] = useState<OverviewPayload | null>(null);
   const [activeView, setActiveView] = useState<ViewId>('overview');
   const [bootError, setBootError] = useState<string | null>(null);
@@ -109,6 +111,35 @@ export default function App() {
       setPeerAuthRequiredHandler(null);
     };
   }, [loadStatus]);
+
+  useEffect(() => {
+    const token = getAuthToken();
+    if (!token) {
+      setCheckingSession(false);
+      return;
+    }
+    let cancelled = false;
+    apiFetch<{ user: AuthUser }>('/api/auth/me')
+      .then((res) => {
+        if (!cancelled) {
+          setUser(res.user);
+        }
+      })
+      .catch(() => {
+        if (!cancelled) {
+          setAuthToken(null);
+          setUser(null);
+        }
+      })
+      .finally(() => {
+        if (!cancelled) {
+          setCheckingSession(false);
+        }
+      });
+    return () => {
+      cancelled = true;
+    };
+  }, []);
 
   useEffect(() => {
     if (user) {
@@ -229,10 +260,12 @@ export default function App() {
     );
   }
 
-  if (!status) {
+  if (!status || checkingSession) {
     return (
       <div className="min-h-screen flex items-center justify-center bg-[#F4F6F8]">
-        <p className="text-sm text-[#475569]">Inspecting Samba configuration...</p>
+        <p className="text-sm text-[#475569]">
+          {!status ? 'Inspecting Samba configuration...' : 'Restoring session...'}
+        </p>
       </div>
     );
   }

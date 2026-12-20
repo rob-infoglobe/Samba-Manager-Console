@@ -1,12 +1,36 @@
 import type { PeerServer } from './types.ts';
 
-let memoryToken: string | null = null;
+const AUTH_TOKEN_STORAGE_KEY = 'samba_console_auth_token';
+
+function readStoredToken(): string | null {
+  try {
+    return typeof window !== 'undefined' ? window.sessionStorage.getItem(AUTH_TOKEN_STORAGE_KEY) : null;
+  } catch {
+    return null;
+  }
+}
+
+function writeStoredToken(token: string | null): void {
+  try {
+    if (typeof window === 'undefined') return;
+    if (token) {
+      window.sessionStorage.setItem(AUTH_TOKEN_STORAGE_KEY, token);
+    } else {
+      window.sessionStorage.removeItem(AUTH_TOKEN_STORAGE_KEY);
+    }
+  } catch {
+    // ignore storage errors in restricted contexts
+  }
+}
+
+let memoryToken: string | null = readStoredToken();
 let activePeer: PeerServer | null = null;
 let onUnauthorizedHandler: (() => void) | null = null;
 let onPeerAuthRequiredHandler: ((prompt: { peerId: string; peerName: string; error: string }) => void) | null = null;
 
 export function setAuthToken(token: string | null): void {
   memoryToken = token;
+  writeStoredToken(token);
 }
 
 export function getAuthToken(): string | null {
@@ -80,6 +104,7 @@ export async function apiFetch<T>(url: string, options: RequestInit = {}): Promi
 
   if (response.status === 401 && memoryToken && !url.includes('/api/auth/login') && !url.includes('/api/auth/change-password')) {
     memoryToken = null;
+    writeStoredToken(null);
     if (onUnauthorizedHandler) onUnauthorizedHandler();
   }
   if (!response.ok) {
