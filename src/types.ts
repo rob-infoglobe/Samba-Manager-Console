@@ -569,6 +569,14 @@ export interface GpoSettingsDocument {
     userScriptsIni?: boolean;
     userPsScriptsIni?: boolean;
   };
+  sysvolInfo?: {
+    machineSoftwareFiles?: string[];
+    userSoftwareFiles?: string[];
+    machinePrefWindowsFiles?: string[];
+    machinePrefControlPanelFiles?: string[];
+    userPrefWindowsFiles?: string[];
+    userPrefControlPanelFiles?: string[];
+  };
 }
 
 export type AdmxRegistryValue =

@@ -10,12 +10,14 @@ import {
   FolderOpen,
   Globe,
   Monitor,
+  Package,
   Pencil,
   Plus,
   RotateCcw,
   Save,
   Search,
   ShieldCheck,
+  SlidersHorizontal,
   Terminal,
   Trash2,
   User,
@@ -53,12 +55,24 @@ import {
 } from '../admxMapper.ts';
 import { Button, ConfirmModal, Field, inputCls, monoInputCls, NoticeBanner } from './UiPrimitives.tsx';
 
+type SecuritySectionId = 'all' | 'password' | 'lockout' | 'kerberos';
+
+type FolderOverviewSection =
+  | 'policies'
+  | 'software'
+  | 'windows_settings'
+  | 'account_policies'
+  | 'preferences'
+  | 'pref_windows'
+  | 'pref_control_panel';
+
 type SelectedTreeNode =
-  | { kind: 'security' }
+  | { kind: 'security'; section?: SecuritySectionId }
   | { kind: 'scripts'; scope: GpoPolicyScope }
   | { kind: 'custom_registry'; scope: GpoPolicyScope }
   | { kind: 'admx_root'; scope: GpoPolicyScope }
-  | { kind: 'admx_category'; scope: GpoPolicyScope; categoryId: string };
+  | { kind: 'admx_category'; scope: GpoPolicyScope; categoryId: string }
+  | { kind: 'folder_overview'; scope: GpoPolicyScope; section: FolderOverviewSection };
 
 type StateFilter = 'all' | 'configured' | 'enabled' | 'disabled';
 
@@ -177,9 +191,21 @@ export function GroupPolicyEditorView({
   const [saving, setSaving] = useState(false);
   const [confirmLeaveOpen, setConfirmLeaveOpen] = useState(false);
 
-  // Unified Tree state
+  // Unified Tree state (mirrors Microsoft GPME: Policies & Preferences under Computer/User Configuration)
   const [expandedNodes, setExpandedNodes] = useState<Set<string>>(
-    () => new Set(['scope:computer', 'scope:user', 'admx:computer', 'admx:user'])
+    () =>
+      new Set([
+        'scope:computer',
+        'policies:computer',
+        'winset:computer',
+        'admx:computer',
+        'prefs:computer',
+        'scope:user',
+        'policies:user',
+        'winset:user',
+        'admx:user',
+        'prefs:user',
+      ])
   );
   const [selectedNode, setSelectedNode] = useState<SelectedTreeNode>({ kind: 'admx_root', scope: 'computer' });
 
@@ -310,10 +336,49 @@ export function GroupPolicyEditorView({
     [settings?.userPolicies, catalog?.policies]
   );
 
-  const activeSecurityCount = useMemo(() => {
-    if (!settings) return 0;
-    return Object.values(settings.securityPolicy).filter((v) => v !== null && v !== undefined).length;
+  const securityCounts = useMemo(() => {
+    if (!settings) return { password: 0, lockout: 0, kerberos: 0, total: 0 };
+    const sp = settings.securityPolicy;
+    const isDef = (v: unknown) => v !== null && v !== undefined;
+    const password = [
+      sp.minimumPasswordLength,
+      sp.passwordHistorySize,
+      sp.passwordComplexity,
+      sp.maximumPasswordAge,
+      sp.minimumPasswordAge,
+      sp.clearTextPassword,
+    ].filter(isDef).length;
+    const lockout = [sp.lockoutBadCount, sp.lockoutDuration, sp.resetLockoutCount].filter(isDef).length;
+    const kerberos = [
+      sp.maxTicketAge,
+      sp.maxRenewAge,
+      sp.maxServiceAge,
+      sp.maxClockSkew,
+      sp.ticketValidateClient,
+    ].filter(isDef).length;
+    return { password, lockout, kerberos, total: password + lockout + kerberos };
   }, [settings]);
+
+  const activeSecurityCount = securityCounts.total;
+
+  const sysvolInfo = settings?.sysvolInfo;
+  const softwareCounts = useMemo(
+    () => ({
+      computer: sysvolInfo?.machineSoftwareFiles?.length || 0,
+      user: sysvolInfo?.userSoftwareFiles?.length || 0,
+    }),
+    [sysvolInfo]
+  );
+  const prefCounts = useMemo(() => {
+    const cWin = sysvolInfo?.machinePrefWindowsFiles?.length || 0;
+    const cCp = sysvolInfo?.machinePrefControlPanelFiles?.length || 0;
+    const uWin = sysvolInfo?.userPrefWindowsFiles?.length || 0;
+    const uCp = sysvolInfo?.userPrefControlPanelFiles?.length || 0;
+    return {
+      computer: { windows: cWin, controlPanel: cCp, total: cWin + cCp },
+      user: { windows: uWin, controlPanel: uCp, total: uWin + uCp },
+    };
+  }, [sysvolInfo]);
 
   const computerScripts = useMemo(
     () => (settings?.scripts?.entries || []).filter((e) => e.scope === 'computer'),
@@ -357,7 +422,13 @@ export function GroupPolicyEditorView({
       }
     };
 
-    if (q && (selectedNode.kind === 'security' || selectedNode.kind === 'custom_registry')) {
+    if (
+      q &&
+      (selectedNode.kind === 'security' ||
+        selectedNode.kind === 'scripts' ||
+        selectedNode.kind === 'custom_registry' ||
+        selectedNode.kind === 'folder_overview')
+    ) {
       // Global search jumps across both scopes
       appendFromScope('computer', computerTree, null);
       appendFromScope('user', userTree, null);
@@ -435,15 +506,27 @@ export function GroupPolicyEditorView({
     visitTree('computer', computerTree.roots);
     visitTree('user', userTree.roots);
 
-    if (computerTree.totalConfigured > 0) next.add('admx:computer');
-    if (userTree.totalConfigured > 0) next.add('admx:user');
+    const compAdmxTotal = computerTree.totalConfigured + unmappedComputer.length;
+    const userAdmxTotal = userTree.totalConfigured + unmappedUser.length;
+    const compWinTotal = activeSecurityCount + computerScripts.length;
+    const userWinTotal = userScripts.length;
+    const compPoliciesTotal = compAdmxTotal + compWinTotal + softwareCounts.computer;
+    const userPoliciesTotal = userAdmxTotal + userWinTotal + softwareCounts.user;
 
-    const compTotal =
-      computerTree.totalConfigured + unmappedComputer.length + activeSecurityCount + computerScripts.length;
-    const userTotal =
-      userTree.totalConfigured + unmappedUser.length + userScripts.length;
-    if (compTotal > 0) next.add('scope:computer');
-    if (userTotal > 0) next.add('scope:user');
+    if (compAdmxTotal > 0) next.add('admx:computer');
+    if (userAdmxTotal > 0) next.add('admx:user');
+    if (compWinTotal > 0) next.add('winset:computer');
+    if (userWinTotal > 0) next.add('winset:user');
+    if (activeSecurityCount > 0) {
+      next.add('sec:computer');
+      next.add('acctpol:computer');
+    }
+    if (compPoliciesTotal > 0) next.add('policies:computer');
+    if (userPoliciesTotal > 0) next.add('policies:user');
+    if (prefCounts.computer.total > 0) next.add('prefs:computer');
+    if (prefCounts.user.total > 0) next.add('prefs:user');
+    if (compPoliciesTotal + prefCounts.computer.total > 0) next.add('scope:computer');
+    if (userPoliciesTotal + prefCounts.user.total > 0) next.add('scope:user');
 
     return next;
   }, [
@@ -454,6 +537,8 @@ export function GroupPolicyEditorView({
     activeSecurityCount,
     computerScripts.length,
     userScripts.length,
+    softwareCounts,
+    prefCounts,
   ]);
 
   const handleFilterChange = useCallback(
@@ -465,7 +550,12 @@ export function GroupPolicyEditorView({
 
       // Jump straight to a node with configured settings if the current node has none
       const nodeHasConfigured = (): boolean => {
-        if (selectedNode.kind === 'security') return activeSecurityCount > 0;
+        if (selectedNode.kind === 'security') {
+          if (selectedNode.section === 'password') return securityCounts.password > 0;
+          if (selectedNode.section === 'lockout') return securityCounts.lockout > 0;
+          if (selectedNode.section === 'kerberos') return securityCounts.kerberos > 0;
+          return activeSecurityCount > 0;
+        }
         if (selectedNode.kind === 'scripts') {
           return (selectedNode.scope === 'computer' ? computerScripts.length : userScripts.length) > 0;
         }
@@ -474,6 +564,22 @@ export function GroupPolicyEditorView({
         }
         if (selectedNode.kind === 'admx_root') {
           return (selectedNode.scope === 'computer' ? computerTree.totalConfigured : userTree.totalConfigured) > 0;
+        }
+        if (selectedNode.kind === 'folder_overview') {
+          const s = selectedNode.scope;
+          if (selectedNode.section === 'software') return softwareCounts[s] > 0;
+          if (selectedNode.section === 'pref_windows') return prefCounts[s].windows > 0;
+          if (selectedNode.section === 'pref_control_panel') return prefCounts[s].controlPanel > 0;
+          if (selectedNode.section === 'preferences') return prefCounts[s].total > 0;
+          if (selectedNode.section === 'account_policies') return s === 'computer' && activeSecurityCount > 0;
+          if (selectedNode.section === 'windows_settings') {
+            return (s === 'computer' ? activeSecurityCount + computerScripts.length : userScripts.length) > 0;
+          }
+          return (
+            s === 'computer'
+              ? computerTree.totalConfigured + unmappedComputer.length + activeSecurityCount + computerScripts.length + softwareCounts.computer
+              : userTree.totalConfigured + unmappedUser.length + userScripts.length + softwareCounts.user
+          ) > 0;
         }
         const tree = selectedNode.scope === 'computer' ? computerTree : userTree;
         return (tree.nodeMap.get(selectedNode.categoryId)?.configuredCount || 0) > 0;
@@ -489,7 +595,7 @@ export function GroupPolicyEditorView({
         } else if (userScripts.length > 0) {
           setSelectedNode({ kind: 'scripts', scope: 'user' });
         } else if (activeSecurityCount > 0) {
-          setSelectedNode({ kind: 'security' });
+          setSelectedNode({ kind: 'security', section: 'all' });
         } else if (unmappedComputer.length > 0) {
           setSelectedNode({ kind: 'custom_registry', scope: 'computer' });
         } else if (unmappedUser.length > 0) {
@@ -500,6 +606,7 @@ export function GroupPolicyEditorView({
     [
       buildConfiguredExpandedSet,
       selectedNode,
+      securityCounts,
       activeSecurityCount,
       computerScripts.length,
       userScripts.length,
@@ -507,6 +614,8 @@ export function GroupPolicyEditorView({
       unmappedUser.length,
       computerTree,
       userTree,
+      softwareCounts,
+      prefCounts,
     ]
   );
 
@@ -539,6 +648,7 @@ export function GroupPolicyEditorView({
     setExpandedNodes((prev) => {
       const next = new Set(prev);
       next.add(`scope:${item.scope}`);
+      next.add(`policies:${item.scope}`);
       next.add(`admx:${item.scope}`);
       let cur: string | null = item.policy.categoryId;
       while (cur) {
@@ -803,7 +913,7 @@ export function GroupPolicyEditorView({
         <div key={expandId}>
           <div
             className={`group flex items-center gap-1 pr-2 rounded-md text-xs transition-colors ${rowCls}`}
-            style={{ paddingLeft: `${depth * 12 + 20}px` }}
+            style={{ paddingLeft: `${depth * 12 + 12}px` }}
           >
             {hasChildren ? (
               <button
@@ -1040,7 +1150,7 @@ export function GroupPolicyEditorView({
             selectedNode.scope === 'computer' ? computerTree.nodeMap : userTree.nodeMap
           )
         : selectedNode.kind === 'admx_root'
-          ? `${selectedNode.scope === 'computer' ? 'Computer' : 'User'} Configuration / Administrative Templates`
+          ? `${selectedNode.scope === 'computer' ? 'Computer' : 'User'} Configuration / Policies / Administrative Templates`
           : 'Administrative Templates';
 
     const loading = loadingCatalog || loadingSettings;
@@ -1444,16 +1554,27 @@ export function GroupPolicyEditorView({
     );
   };
 
-  const renderSecurityWorkspace = () => {
+  const renderSecurityWorkspace = (section: SecuritySectionId = 'all') => {
     if (!settings) return null;
     const sp = settings.securityPolicy;
+    const showPassword = section === 'all' || section === 'password';
+    const showLockout = section === 'all' || section === 'lockout';
+    const showKerberos = section === 'all' || section === 'kerberos';
+    const heading =
+      section === 'password'
+        ? 'Account Policies / Password Policy'
+        : section === 'lockout'
+          ? 'Account Policies / Account Lockout Policy'
+          : section === 'kerberos'
+            ? 'Account Policies / Kerberos Policy'
+            : 'Security Settings (GptTmpl.inf)';
     return (
       <div className="p-5 space-y-5 overflow-y-auto">
         <div className="flex flex-wrap items-center justify-between gap-2">
           <div>
-            <h2 className="text-sm font-semibold text-[#0F172A]">Security Settings (GptTmpl.inf)</h2>
+            <h2 className="text-sm font-semibold text-[#0F172A]">{heading}</h2>
             <p className="text-xs text-[#64748B] mt-0.5">
-              Password policy, account lockout thresholds, and Kerberos ticket lifetimes for this GPO.
+              Password policy, account lockout thresholds, and Kerberos ticket lifetimes stored in GptTmpl.inf.
             </p>
           </div>
           <span className="font-mono text-[11px] text-[#64748B]">
@@ -1468,6 +1589,7 @@ export function GroupPolicyEditorView({
           </NoticeBanner>
         ) : null}
 
+        {showPassword ? (
         <div className="border-t border-[#E2E8F0] pt-4 space-y-4">
           <h3 className="text-xs font-semibold uppercase tracking-wider text-[#475569]">Password Policy</h3>
           <div className="grid grid-cols-1 sm:grid-cols-2 lg:grid-cols-3 gap-4">
@@ -1545,7 +1667,9 @@ export function GroupPolicyEditorView({
             </Field>
           </div>
         </div>
+        ) : null}
 
+        {showLockout ? (
         <div className="border-t border-[#E2E8F0] pt-4 space-y-4">
           <h3 className="text-xs font-semibold uppercase tracking-wider text-[#475569]">Account Lockout Policy</h3>
           <div className="grid grid-cols-1 sm:grid-cols-3 gap-4">
@@ -1587,7 +1711,9 @@ export function GroupPolicyEditorView({
             </Field>
           </div>
         </div>
+        ) : null}
 
+        {showKerberos ? (
         <div className="border-t border-[#E2E8F0] pt-4 space-y-4">
           <h3 className="text-xs font-semibold uppercase tracking-wider text-[#475569]">Kerberos Policy</h3>
           <div className="grid grid-cols-1 sm:grid-cols-2 lg:grid-cols-3 gap-4">
@@ -1653,6 +1779,7 @@ export function GroupPolicyEditorView({
             </Field>
           </div>
         </div>
+        ) : null}
       </div>
     );
   };
@@ -1876,6 +2003,225 @@ export function GroupPolicyEditorView({
     );
   };
 
+  const renderFolderOverviewWorkspace = (scope: GpoPolicyScope, section: FolderOverviewSection) => {
+    const scopeLabel = scope === 'computer' ? 'Computer Configuration' : 'User Configuration';
+    const scopeFolder = scope === 'computer' ? 'Machine' : 'User';
+    const tree = scope === 'computer' ? computerTree : userTree;
+    const unmapped = scope === 'computer' ? unmappedComputer : unmappedUser;
+    const scopeScripts = scope === 'computer' ? computerScripts : userScripts;
+
+    const renderReadOnlyFiles = (title: string, subtitle: string, sysvolPath: string, files: string[]) => (
+      <div className="p-5 space-y-5 overflow-y-auto flex-1">
+        <div className="flex flex-wrap items-start justify-between gap-2 border-b border-[#E2E8F0] pb-4">
+          <div>
+            <h2 className="text-sm font-semibold text-[#0F172A]">{title}</h2>
+            <p className="text-xs text-[#64748B] mt-0.5">{subtitle}</p>
+          </div>
+          <span className="font-mono text-[11px] text-[#64748B]">{sysvolPath}</span>
+        </div>
+
+        {files.length > 0 ? (
+          <div className="space-y-3">
+            <NoticeBanner tone="info" title={`${files.length} SYSVOL file${files.length === 1 ? '' : 's'} detected`}>
+              Direct web editing for this Group Policy area is not yet supported. Existing files remain untouched in SYSVOL and can be edited with Windows RSAT Group Policy Management Editor.
+            </NoticeBanner>
+            <div className="rounded-md border border-[#E2E8F0] bg-white overflow-hidden">
+              <div className="bg-[#F9FAFB] border-b border-[#E2E8F0] px-3.5 py-2 text-[11px] font-semibold uppercase tracking-wider text-[#64748B]">
+                Detected Files
+              </div>
+              <ul className="divide-y divide-[#F1F5F9] text-xs font-mono text-[#334155]">
+                {files.map((f) => (
+                  <li key={f} className="px-3.5 py-2 break-all">
+                    {sysvolPath}/{f}
+                  </li>
+                ))}
+              </ul>
+            </div>
+          </div>
+        ) : (
+          <div className="rounded-md border border-dashed border-[#CBD5E1] bg-[#F9FAFB] p-8 text-center space-y-1.5">
+            <p className="text-sm font-medium text-[#334155]">No files configured in {sysvolPath}</p>
+            <p className="text-xs text-[#64748B] max-w-md mx-auto">
+              This node mirrors the Microsoft Group Policy Management Editor layout. Direct editing for Software Installation and Group Policy Preferences XML is read-only here; use Windows RSAT GPMC if you need to modify these items.
+            </p>
+          </div>
+        )}
+      </div>
+    );
+
+    if (section === 'software') {
+      const files =
+        (scope === 'computer' ? sysvolInfo?.machineSoftwareFiles : sysvolInfo?.userSoftwareFiles) || [];
+      return renderReadOnlyFiles(
+        `${scopeLabel} / Policies / Software Settings`,
+        'MSI package deployment metadata (Software Installation).',
+        `${scopeFolder}/Applications`,
+        files
+      );
+    }
+
+    if (section === 'pref_windows') {
+      const files =
+        (scope === 'computer' ? sysvolInfo?.machinePrefWindowsFiles : sysvolInfo?.userPrefWindowsFiles) || [];
+      return renderReadOnlyFiles(
+        `${scopeLabel} / Preferences / Windows Settings`,
+        'Group Policy Preferences XML for Environment, Files, Folders, INI Files, Registry, Shortcuts, and Drive Maps.',
+        `${scopeFolder}/Preferences`,
+        files
+      );
+    }
+
+    if (section === 'pref_control_panel') {
+      const files =
+        (scope === 'computer'
+          ? sysvolInfo?.machinePrefControlPanelFiles
+          : sysvolInfo?.userPrefControlPanelFiles) || [];
+      return renderReadOnlyFiles(
+        `${scopeLabel} / Preferences / Control Panel Settings`,
+        'Group Policy Preferences XML for Printers, Scheduled Tasks, Local Users & Groups, Services, and Power Options.',
+        `${scopeFolder}/Preferences`,
+        files
+      );
+    }
+
+    if (section === 'preferences') {
+      const winFiles =
+        (scope === 'computer' ? sysvolInfo?.machinePrefWindowsFiles : sysvolInfo?.userPrefWindowsFiles) || [];
+      const cpFiles =
+        (scope === 'computer'
+          ? sysvolInfo?.machinePrefControlPanelFiles
+          : sysvolInfo?.userPrefControlPanelFiles) || [];
+      return renderReadOnlyFiles(
+        `${scopeLabel} / Preferences`,
+        'Group Policy Preferences XML items stored under SYSVOL.',
+        `${scopeFolder}/Preferences`,
+        [...winFiles, ...cpFiles].sort((a, b) => a.localeCompare(b))
+      );
+    }
+
+    type OverviewRow = { name: string; detail: string; count: number; onOpen: () => void };
+    let heading = '';
+    let subtitle = '';
+    let rows: OverviewRow[] = [];
+
+    if (section === 'policies') {
+      heading = `${scopeLabel} / Policies`;
+      subtitle = 'Select a policy area below or expand it in the left tree.';
+      rows = [
+        {
+          name: 'Software Settings',
+          detail: `${scopeFolder}/Applications (read-only detection)`,
+          count: softwareCounts[scope],
+          onOpen: () => setSelectedNode({ kind: 'folder_overview', scope, section: 'software' }),
+        },
+        {
+          name: 'Windows Settings',
+          detail:
+            scope === 'computer'
+              ? 'Scripts (Startup/Shutdown) and Security Settings (GptTmpl.inf)'
+              : 'Scripts (Logon/Logoff)',
+          count: scopeScripts.length + (scope === 'computer' ? activeSecurityCount : 0),
+          onOpen: () => {
+            setExpandedNodes((prev) => new Set([...prev, `winset:${scope}`]));
+            setSelectedNode({ kind: 'folder_overview', scope, section: 'windows_settings' });
+          },
+        },
+        {
+          name: 'Administrative Templates',
+          detail: `ADMX policy definitions (${tree.totalConfigured} configured) & Custom Registry (${unmapped.length})`,
+          count: tree.totalConfigured + unmapped.length,
+          onOpen: () => {
+            setExpandedNodes((prev) => new Set([...prev, `admx:${scope}`]));
+            setSelectedNode({ kind: 'admx_root', scope });
+          },
+        },
+      ];
+    } else if (section === 'windows_settings') {
+      heading = `${scopeLabel} / Policies / Windows Settings`;
+      subtitle =
+        scope === 'computer'
+          ? 'Manage Startup/Shutdown scripts and Account/Kerberos security policies.'
+          : 'Manage Logon/Logoff scripts for users.';
+      rows = [
+        {
+          name: scope === 'computer' ? 'Scripts (Startup/Shutdown)' : 'Scripts (Logon/Logoff)',
+          detail: `${scopeFolder}/Scripts/{psscripts.ini, scripts.ini}`,
+          count: scopeScripts.length,
+          onOpen: () => setSelectedNode({ kind: 'scripts', scope }),
+        },
+      ];
+      if (scope === 'computer') {
+        rows.push({
+          name: 'Security Settings',
+          detail: 'Account Policies (Password, Lockout, Kerberos) in GptTmpl.inf',
+          count: activeSecurityCount,
+          onOpen: () => {
+            setExpandedNodes((prev) => new Set([...prev, 'sec:computer', 'acctpol:computer']));
+            setSelectedNode({ kind: 'security', section: 'all' });
+          },
+        });
+      }
+    } else {
+      heading = `${scopeLabel} / Policies / Windows Settings / Security Settings / Account Policies`;
+      subtitle = 'Select an account policy category stored in GptTmpl.inf.';
+      rows = [
+        {
+          name: 'Password Policy',
+          detail: 'Minimum length, complexity, history, password age, reversible encryption',
+          count: securityCounts.password,
+          onOpen: () => setSelectedNode({ kind: 'security', section: 'password' }),
+        },
+        {
+          name: 'Account Lockout Policy',
+          detail: 'Lockout threshold, duration, and reset counter',
+          count: securityCounts.lockout,
+          onOpen: () => setSelectedNode({ kind: 'security', section: 'lockout' }),
+        },
+        {
+          name: 'Kerberos Policy',
+          detail: 'Ticket lifetimes, renewal, clock skew, logon restrictions',
+          count: securityCounts.kerberos,
+          onOpen: () => setSelectedNode({ kind: 'security', section: 'kerberos' }),
+        },
+      ];
+    }
+
+    return (
+      <div className="p-5 space-y-4 overflow-y-auto flex-1">
+        <div className="border-b border-[#E2E8F0] pb-3">
+          <h2 className="text-sm font-semibold text-[#0F172A]">{heading}</h2>
+          <p className="text-xs text-[#64748B] mt-0.5">{subtitle}</p>
+        </div>
+        <div className="rounded-md border border-[#E2E8F0] bg-white overflow-hidden">
+          <table className="w-full text-left border-collapse text-xs">
+            <thead className="bg-[#F9FAFB] border-b border-[#E2E8F0] text-[#64748B] font-semibold">
+              <tr>
+                <th className="px-4 py-2.5">Name</th>
+                <th className="px-4 py-2.5">Description</th>
+                <th className="px-4 py-2.5 text-right w-[120px]">Configured</th>
+              </tr>
+            </thead>
+            <tbody className="divide-y divide-[#F1F5F9]">
+              {rows.map((row) => (
+                <tr
+                  key={row.name}
+                  onClick={row.onOpen}
+                  className="hover:bg-[#F8FAFC] cursor-pointer transition-colors"
+                >
+                  <td className="px-4 py-3 font-medium text-[#0052A3] whitespace-nowrap">{row.name}</td>
+                  <td className="px-4 py-3 text-[#475569]">{row.detail}</td>
+                  <td className="px-4 py-3 text-right font-mono tabular-nums font-semibold text-[#0F172A]">
+                    {row.count > 0 ? row.count : <span className="font-normal text-[#94A3B8]">0</span>}
+                  </td>
+                </tr>
+              ))}
+            </tbody>
+          </table>
+        </div>
+      </div>
+    );
+  };
+
   return (
     <div className="space-y-4">
       {/* Top Bar / Breadcrumb + Global Controls */}
@@ -1979,9 +2325,9 @@ export function GroupPolicyEditorView({
       ) : null}
 
       {/* Dual-Pane Editor Frame */}
-      <div className="grid grid-cols-1 lg:grid-cols-[276px_minmax(0,1fr)] rounded-lg border border-[#E2E8F0] bg-white overflow-hidden min-h-[620px]">
-        {/* Left Pane: Unified Tree */}
-        <aside className="border-b lg:border-b-0 lg:border-r border-[#E2E8F0] bg-[#F9FAFB] flex flex-col max-h-[340px] lg:max-h-[calc(100vh-200px)]">
+      <div className="grid grid-cols-1 lg:grid-cols-[300px_minmax(0,1fr)] rounded-lg border border-[#E2E8F0] bg-white overflow-hidden min-h-[620px]">
+        {/* Left Pane: Microsoft GPME-style Unified Tree */}
+        <aside className="border-b lg:border-b-0 lg:border-r border-[#E2E8F0] bg-[#F9FAFB] flex flex-col max-h-[360px] lg:max-h-[calc(100vh-200px)]">
           <div className="flex items-center justify-between gap-2 px-3 py-2 border-b border-[#E2E8F0]">
             <span className="text-[11px] font-semibold uppercase tracking-wider text-[#64748B]">
               Policy Tree
@@ -2008,28 +2354,64 @@ export function GroupPolicyEditorView({
             </div>
           </div>
 
-          <div className="p-2.5 overflow-y-auto flex-1 space-y-1">
+          <div className="p-2 overflow-y-auto flex-1 space-y-1">
           {(['computer', 'user'] as const).map((scope) => {
             const isExpanded = expandedNodes.has(`scope:${scope}`);
+            const policiesExpanded = expandedNodes.has(`policies:${scope}`);
+            const winsetExpanded = expandedNodes.has(`winset:${scope}`);
+            const secExpanded = expandedNodes.has(`sec:${scope}`);
+            const acctPolExpanded = expandedNodes.has(`acctpol:${scope}`);
             const admxExpanded = expandedNodes.has(`admx:${scope}`);
+            const prefsExpanded = expandedNodes.has(`prefs:${scope}`);
+
             const tree = scope === 'computer' ? computerTree : userTree;
             const unmapped = scope === 'computer' ? unmappedComputer : unmappedUser;
             const scopeScripts = scope === 'computer' ? computerScripts : userScripts;
-            const scopeConfiguredTotal =
-              tree.totalConfigured +
-              unmapped.length +
-              scopeScripts.length +
-              (scope === 'computer' ? activeSecurityCount : 0);
+            const scopeSoftware = softwareCounts[scope];
+            const scopePrefs = prefCounts[scope];
+            const winSetCount = scopeScripts.length + (scope === 'computer' ? activeSecurityCount : 0);
+            const admxTotalCount = tree.totalConfigured + unmapped.length;
+            const policiesTotalCount = scopeSoftware + winSetCount + admxTotalCount;
+            const scopeConfiguredTotal = policiesTotalCount + scopePrefs.total;
+
+            const isFolderSel = (section: FolderOverviewSection) =>
+              selectedNode.kind === 'folder_overview' &&
+              selectedNode.scope === scope &&
+              selectedNode.section === section;
+
+            const treeRowClass = (selected: boolean, count: number, highlightDirect = false) =>
+              selected
+                ? 'bg-[#EBF4FF] text-[#0052A3] font-semibold'
+                : configuredMode
+                  ? count > 0
+                    ? highlightDirect
+                      ? 'bg-[#F0F7FF] text-[#0F172A] font-semibold hover:bg-[#EBF4FF]'
+                      : 'text-[#1E293B] font-medium hover:bg-[#F1F5F9]'
+                    : 'text-[#94A3B8] hover:bg-[#F1F5F9]'
+                  : 'text-[#334155] hover:bg-[#F1F5F9]';
+
+            const treeIconClass = (selected: boolean, count: number, accent = '#0066CC') =>
+              selected || count > 0
+                ? accent === '#0066CC'
+                  ? 'h-3.5 w-3.5 shrink-0 text-[#0066CC]'
+                  : 'h-3.5 w-3.5 shrink-0 text-[#475569]'
+                : configuredMode
+                  ? 'h-3.5 w-3.5 shrink-0 text-[#CBD5E1]'
+                  : 'h-3.5 w-3.5 shrink-0 text-[#64748B]';
+
+            const chevronClass = (count: number) =>
+              `p-1 hover:text-[#0F172A] cursor-pointer shrink-0 ${
+                configuredMode && count === 0 ? 'text-[#CBD5E1]' : 'text-[#64748B]'
+              }`;
 
             return (
               <div key={scope} className="space-y-0.5">
+                {/* Root: Computer Configuration / User Configuration */}
                 <button
                   type="button"
                   onClick={() => toggleExpand(`scope:${scope}`)}
                   className={`w-full flex items-center gap-1.5 px-2 py-1.5 rounded-md text-xs font-semibold hover:bg-[#F1F5F9] cursor-pointer text-left transition-colors ${
-                    configuredMode && scopeConfiguredTotal === 0
-                      ? 'text-[#94A3B8]'
-                      : 'text-[#0F172A]'
+                    configuredMode && scopeConfiguredTotal === 0 ? 'text-[#94A3B8]' : 'text-[#0F172A]'
                   }`}
                 >
                   {isExpanded ? (
@@ -2054,171 +2436,446 @@ export function GroupPolicyEditorView({
 
                 {isExpanded ? (
                   <div className="space-y-0.5">
-                    {scope === 'computer' ? (
-                      <button
-                        type="button"
-                        onClick={() => {
-                          setSelectedNode({ kind: 'security' });
-                          setRawEditorOpen(false);
-                        }}
-                        className={`w-full flex items-center gap-2 pl-7 pr-2.5 py-1.5 rounded-md text-xs cursor-pointer text-left transition-colors ${
-                          selectedNode.kind === 'security'
-                            ? 'bg-[#EBF4FF] text-[#0052A3] font-semibold'
-                            : configuredMode
-                              ? activeSecurityCount > 0
-                                ? 'bg-[#F0F7FF] text-[#0F172A] font-semibold hover:bg-[#EBF4FF]'
-                                : 'text-[#94A3B8] hover:bg-[#F1F5F9]'
-                              : 'text-[#334155] hover:bg-[#F1F5F9]'
-                        }`}
-                      >
-                        <ShieldCheck
-                          className={`h-3.5 w-3.5 shrink-0 ${
-                            activeSecurityCount > 0 || selectedNode.kind === 'security'
-                              ? 'text-[#0066CC]'
-                              : configuredMode
-                                ? 'text-[#CBD5E1]'
-                                : 'text-[#475569]'
-                          }`}
-                        />
-                        <span className="flex-1 truncate">Security Settings</span>
-                        {activeSecurityCount > 0 ? (
-                          <span className="font-mono text-[11px] tabular-nums font-semibold text-[#0052A3]">
-                            {activeSecurityCount}
-                          </span>
-                        ) : null}
-                      </button>
-                    ) : null}
-
-                    {/* Administrative Templates */}
+                    {/* Policies folder */}
                     <div>
                       <div
-                        className={`flex items-center gap-1 pr-2 rounded-md text-xs transition-colors ${
-                          selectedNode.kind === 'admx_root' && selectedNode.scope === scope
-                            ? 'bg-[#EBF4FF] text-[#0052A3] font-semibold'
-                            : configuredMode
-                              ? tree.totalConfigured > 0
-                                ? 'text-[#1E293B] font-medium hover:bg-[#F1F5F9]'
-                                : 'text-[#94A3B8] hover:bg-[#F1F5F9]'
-                              : 'text-[#334155] hover:bg-[#F1F5F9]'
-                        }`}
+                        className={`flex items-center gap-0.5 pr-2 rounded-md text-xs transition-colors ${treeRowClass(
+                          isFolderSel('policies'),
+                          policiesTotalCount
+                        )}`}
                         style={{ paddingLeft: '14px' }}
                       >
                         <button
                           type="button"
-                          onClick={() => toggleExpand(`admx:${scope}`)}
-                          className={`p-1 hover:text-[#0F172A] cursor-pointer shrink-0 ${
-                            configuredMode && tree.totalConfigured === 0 ? 'text-[#CBD5E1]' : 'text-[#64748B]'
-                          }`}
+                          onClick={() => toggleExpand(`policies:${scope}`)}
+                          className={chevronClass(policiesTotalCount)}
+                          aria-label={policiesExpanded ? 'Collapse Policies' : 'Expand Policies'}
                         >
-                          {admxExpanded ? (
-                            <ChevronDown className="h-3.5 w-3.5" />
-                          ) : (
-                            <ChevronRight className="h-3.5 w-3.5" />
-                          )}
+                          {policiesExpanded ? <ChevronDown className="h-3.5 w-3.5" /> : <ChevronRight className="h-3.5 w-3.5" />}
                         </button>
                         <button
                           type="button"
                           onClick={() => {
-                            setSelectedNode({ kind: 'admx_root', scope });
+                            setSelectedNode({ kind: 'folder_overview', scope, section: 'policies' });
                             setRawEditorOpen(false);
+                            setScriptEditorOpen(false);
                           }}
                           className="flex flex-1 items-center gap-1.5 py-1.5 min-w-0 text-left cursor-pointer"
                         >
-                          <FolderOpen
-                            className={`h-3.5 w-3.5 shrink-0 ${
-                              tree.totalConfigured > 0 || (selectedNode.kind === 'admx_root' && selectedNode.scope === scope)
-                                ? 'text-[#0066CC]'
-                                : configuredMode
-                                  ? 'text-[#CBD5E1]'
-                                  : 'text-[#0066CC]'
-                            }`}
-                          />
-                          <span className="flex-1 truncate">Administrative Templates</span>
-                          {tree.totalConfigured > 0 ? (
-                            <span className="font-mono text-[11px] tabular-nums font-semibold text-[#0052A3]">
-                              {tree.totalConfigured}
+                          {policiesExpanded ? (
+                            <FolderOpen className={treeIconClass(isFolderSel('policies'), policiesTotalCount)} />
+                          ) : (
+                            <Folder className={treeIconClass(isFolderSel('policies'), policiesTotalCount)} />
+                          )}
+                          <span className="flex-1 truncate">Policies</span>
+                          {policiesTotalCount > 0 ? (
+                            <span className="font-mono text-[11px] tabular-nums font-semibold text-[#0052A3] shrink-0">
+                              {policiesTotalCount}
                             </span>
                           ) : null}
                         </button>
                       </div>
-                      {admxExpanded ? (
+
+                      {policiesExpanded ? (
                         <div className="space-y-0.5 mt-0.5">
-                          {renderCategoryNodes(scope, tree.roots, 1)}
+                          {/* Policies -> Software Settings */}
+                          <button
+                            type="button"
+                            onClick={() => {
+                              setSelectedNode({ kind: 'folder_overview', scope, section: 'software' });
+                              setRawEditorOpen(false);
+                              setScriptEditorOpen(false);
+                            }}
+                            className={`w-full flex items-center gap-1.5 pl-12 pr-2 py-1.5 rounded-md text-xs cursor-pointer text-left transition-colors ${treeRowClass(
+                              isFolderSel('software'),
+                              scopeSoftware,
+                              true
+                            )}`}
+                          >
+                            <Package className={treeIconClass(isFolderSel('software'), scopeSoftware, '#475569')} />
+                            <span className="flex-1 truncate">Software Settings</span>
+                            {scopeSoftware > 0 ? (
+                              <span className="font-mono text-[11px] tabular-nums font-semibold text-[#0052A3]">
+                                {scopeSoftware}
+                              </span>
+                            ) : null}
+                          </button>
+
+                          {/* Policies -> Windows Settings */}
+                          <div>
+                            <div
+                              className={`flex items-center gap-0.5 pr-2 rounded-md text-xs transition-colors ${treeRowClass(
+                                isFolderSel('windows_settings'),
+                                winSetCount
+                              )}`}
+                              style={{ paddingLeft: '26px' }}
+                            >
+                              <button
+                                type="button"
+                                onClick={() => toggleExpand(`winset:${scope}`)}
+                                className={chevronClass(winSetCount)}
+                                aria-label={winsetExpanded ? 'Collapse Windows Settings' : 'Expand Windows Settings'}
+                              >
+                                {winsetExpanded ? <ChevronDown className="h-3.5 w-3.5" /> : <ChevronRight className="h-3.5 w-3.5" />}
+                              </button>
+                              <button
+                                type="button"
+                                onClick={() => {
+                                  setSelectedNode({ kind: 'folder_overview', scope, section: 'windows_settings' });
+                                  setRawEditorOpen(false);
+                                  setScriptEditorOpen(false);
+                                }}
+                                className="flex flex-1 items-center gap-1.5 py-1.5 min-w-0 text-left cursor-pointer"
+                              >
+                                {winsetExpanded ? (
+                                  <FolderOpen className={treeIconClass(isFolderSel('windows_settings'), winSetCount)} />
+                                ) : (
+                                  <Folder className={treeIconClass(isFolderSel('windows_settings'), winSetCount)} />
+                                )}
+                                <span className="flex-1 truncate">Windows Settings</span>
+                                {winSetCount > 0 ? (
+                                  <span className="font-mono text-[11px] tabular-nums font-semibold text-[#0052A3] shrink-0">
+                                    {winSetCount}
+                                  </span>
+                                ) : null}
+                              </button>
+                            </div>
+
+                            {winsetExpanded ? (
+                              <div className="space-y-0.5 mt-0.5">
+                                {/* Scripts (Startup/Shutdown or Logon/Logoff) */}
+                                <button
+                                  type="button"
+                                  onClick={() => {
+                                    setSelectedNode({ kind: 'scripts', scope });
+                                    setRawEditorOpen(false);
+                                    setScriptEditorOpen(false);
+                                  }}
+                                  className={`w-full flex items-center gap-1.5 pl-14 pr-2 py-1.5 rounded-md text-xs cursor-pointer text-left transition-colors ${treeRowClass(
+                                    selectedNode.kind === 'scripts' && selectedNode.scope === scope,
+                                    scopeScripts.length,
+                                    true
+                                  )}`}
+                                >
+                                  <Terminal
+                                    className={treeIconClass(
+                                      selectedNode.kind === 'scripts' && selectedNode.scope === scope,
+                                      scopeScripts.length
+                                    )}
+                                  />
+                                  <span className="flex-1 truncate">
+                                    {scope === 'computer' ? 'Scripts (Startup/Shutdown)' : 'Scripts (Logon/Logoff)'}
+                                  </span>
+                                  {scopeScripts.length > 0 ? (
+                                    <span className="font-mono text-[11px] tabular-nums font-semibold text-[#0052A3]">
+                                      {scopeScripts.length}
+                                    </span>
+                                  ) : null}
+                                </button>
+
+                                {/* Computer -> Security Settings -> Account Policies */}
+                                {scope === 'computer' ? (
+                                  <div>
+                                    <div
+                                      className={`flex items-center gap-0.5 pr-2 rounded-md text-xs transition-colors ${treeRowClass(
+                                        selectedNode.kind === 'security' && (!selectedNode.section || selectedNode.section === 'all'),
+                                        activeSecurityCount
+                                      )}`}
+                                      style={{ paddingLeft: '36px' }}
+                                    >
+                                      <button
+                                        type="button"
+                                        onClick={() => toggleExpand('sec:computer')}
+                                        className={chevronClass(activeSecurityCount)}
+                                        aria-label={secExpanded ? 'Collapse Security Settings' : 'Expand Security Settings'}
+                                      >
+                                        {secExpanded ? <ChevronDown className="h-3.5 w-3.5" /> : <ChevronRight className="h-3.5 w-3.5" />}
+                                      </button>
+                                      <button
+                                        type="button"
+                                        onClick={() => {
+                                          setSelectedNode({ kind: 'security', section: 'all' });
+                                          setRawEditorOpen(false);
+                                          setScriptEditorOpen(false);
+                                        }}
+                                        className="flex flex-1 items-center gap-1.5 py-1.5 min-w-0 text-left cursor-pointer"
+                                      >
+                                        <ShieldCheck
+                                          className={treeIconClass(
+                                            selectedNode.kind === 'security',
+                                            activeSecurityCount
+                                          )}
+                                        />
+                                        <span className="flex-1 truncate">Security Settings</span>
+                                        {activeSecurityCount > 0 ? (
+                                          <span className="font-mono text-[11px] tabular-nums font-semibold text-[#0052A3] shrink-0">
+                                            {activeSecurityCount}
+                                          </span>
+                                        ) : null}
+                                      </button>
+                                    </div>
+
+                                    {secExpanded ? (
+                                      <div className="space-y-0.5 mt-0.5">
+                                        <div
+                                          className={`flex items-center gap-0.5 pr-2 rounded-md text-xs transition-colors ${treeRowClass(
+                                            isFolderSel('account_policies'),
+                                            activeSecurityCount
+                                          )}`}
+                                          style={{ paddingLeft: '48px' }}
+                                        >
+                                          <button
+                                            type="button"
+                                            onClick={() => toggleExpand('acctpol:computer')}
+                                            className={chevronClass(activeSecurityCount)}
+                                            aria-label={acctPolExpanded ? 'Collapse Account Policies' : 'Expand Account Policies'}
+                                          >
+                                            {acctPolExpanded ? <ChevronDown className="h-3.5 w-3.5" /> : <ChevronRight className="h-3.5 w-3.5" />}
+                                          </button>
+                                          <button
+                                            type="button"
+                                            onClick={() => {
+                                              setSelectedNode({ kind: 'folder_overview', scope: 'computer', section: 'account_policies' });
+                                              setRawEditorOpen(false);
+                                              setScriptEditorOpen(false);
+                                            }}
+                                            className="flex flex-1 items-center gap-1.5 py-1.5 min-w-0 text-left cursor-pointer"
+                                          >
+                                            {acctPolExpanded ? (
+                                              <FolderOpen className={treeIconClass(isFolderSel('account_policies'), activeSecurityCount)} />
+                                            ) : (
+                                              <Folder className={treeIconClass(isFolderSel('account_policies'), activeSecurityCount)} />
+                                            )}
+                                            <span className="flex-1 truncate">Account Policies</span>
+                                            {activeSecurityCount > 0 ? (
+                                              <span className="font-mono text-[11px] tabular-nums font-semibold text-[#0052A3] shrink-0">
+                                                {activeSecurityCount}
+                                              </span>
+                                            ) : null}
+                                          </button>
+                                        </div>
+
+                                        {acctPolExpanded ? (
+                                          <div className="space-y-0.5 mt-0.5">
+                                            {(
+                                              [
+                                                { id: 'password', label: 'Password Policy', count: securityCounts.password },
+                                                { id: 'lockout', label: 'Account Lockout Policy', count: securityCounts.lockout },
+                                                { id: 'kerberos', label: 'Kerberos Policy', count: securityCounts.kerberos },
+                                              ] as const
+                                            ).map((sub) => {
+                                              const isSel = selectedNode.kind === 'security' && selectedNode.section === sub.id;
+                                              return (
+                                                <button
+                                                  key={sub.id}
+                                                  type="button"
+                                                  onClick={() => {
+                                                    setSelectedNode({ kind: 'security', section: sub.id });
+                                                    setRawEditorOpen(false);
+                                                    setScriptEditorOpen(false);
+                                                  }}
+                                                  className={`w-full flex items-center gap-1.5 pl-[72px] pr-2 py-1.5 rounded-md text-xs cursor-pointer text-left transition-colors ${treeRowClass(
+                                                    isSel,
+                                                    sub.count,
+                                                    true
+                                                  )}`}
+                                                >
+                                                  <ShieldCheck className={treeIconClass(isSel, sub.count)} />
+                                                  <span className="flex-1 truncate">{sub.label}</span>
+                                                  {sub.count > 0 ? (
+                                                    <span className="font-mono text-[11px] tabular-nums font-semibold text-[#0052A3]">
+                                                      {sub.count}
+                                                    </span>
+                                                  ) : null}
+                                                </button>
+                                              );
+                                            })}
+                                          </div>
+                                        ) : null}
+                                      </div>
+                                    ) : null}
+                                  </div>
+                                ) : null}
+                              </div>
+                            ) : null}
+                          </div>
+
+                          {/* Policies -> Administrative Templates */}
+                          <div>
+                            <div
+                              className={`flex items-center gap-0.5 pr-2 rounded-md text-xs transition-colors ${treeRowClass(
+                                selectedNode.kind === 'admx_root' && selectedNode.scope === scope,
+                                admxTotalCount
+                              )}`}
+                              style={{ paddingLeft: '26px' }}
+                            >
+                              <button
+                                type="button"
+                                onClick={() => toggleExpand(`admx:${scope}`)}
+                                className={chevronClass(admxTotalCount)}
+                                aria-label={admxExpanded ? 'Collapse Administrative Templates' : 'Expand Administrative Templates'}
+                              >
+                                {admxExpanded ? <ChevronDown className="h-3.5 w-3.5" /> : <ChevronRight className="h-3.5 w-3.5" />}
+                              </button>
+                              <button
+                                type="button"
+                                onClick={() => {
+                                  setSelectedNode({ kind: 'admx_root', scope });
+                                  setRawEditorOpen(false);
+                                  setScriptEditorOpen(false);
+                                }}
+                                className="flex flex-1 items-center gap-1.5 py-1.5 min-w-0 text-left cursor-pointer"
+                              >
+                                {admxExpanded ? (
+                                  <FolderOpen
+                                    className={treeIconClass(
+                                      selectedNode.kind === 'admx_root' && selectedNode.scope === scope,
+                                      admxTotalCount
+                                    )}
+                                  />
+                                ) : (
+                                  <Folder
+                                    className={treeIconClass(
+                                      selectedNode.kind === 'admx_root' && selectedNode.scope === scope,
+                                      admxTotalCount
+                                    )}
+                                  />
+                                )}
+                                <span className="flex-1 truncate">Administrative Templates</span>
+                                {admxTotalCount > 0 ? (
+                                  <span className="font-mono text-[11px] tabular-nums font-semibold text-[#0052A3] shrink-0">
+                                    {admxTotalCount}
+                                  </span>
+                                ) : null}
+                              </button>
+                            </div>
+                            {admxExpanded ? (
+                              <div className="space-y-0.5 mt-0.5">
+                                {renderCategoryNodes(scope, tree.roots, 2)}
+                                {/* Unmapped / raw Registry.pol entries under Administrative Templates */}
+                                <button
+                                  type="button"
+                                  onClick={() => {
+                                    setSelectedNode({ kind: 'custom_registry', scope });
+                                    setRawEditorOpen(false);
+                                    setScriptEditorOpen(false);
+                                  }}
+                                  className={`w-full flex items-center gap-1.5 pl-[56px] pr-2 py-1.5 rounded-md text-xs cursor-pointer text-left transition-colors ${treeRowClass(
+                                    selectedNode.kind === 'custom_registry' && selectedNode.scope === scope,
+                                    unmapped.length,
+                                    true
+                                  )}`}
+                                >
+                                  <Database
+                                    className={treeIconClass(
+                                      selectedNode.kind === 'custom_registry' && selectedNode.scope === scope,
+                                      unmapped.length
+                                    )}
+                                  />
+                                  <span className="flex-1 truncate">Custom Registry</span>
+                                  {unmapped.length > 0 ? (
+                                    <span className="font-mono text-[11px] tabular-nums font-semibold text-[#0052A3]">
+                                      {unmapped.length}
+                                    </span>
+                                  ) : null}
+                                </button>
+                              </div>
+                            ) : null}
+                          </div>
                         </div>
                       ) : null}
                     </div>
 
-                    {/* Scripts (Startup/Shutdown or Logon/Logoff) */}
-                    <button
-                      type="button"
-                      onClick={() => {
-                        setSelectedNode({ kind: 'scripts', scope });
-                        setRawEditorOpen(false);
-                        setScriptEditorOpen(false);
-                      }}
-                      className={`w-full flex items-center gap-2 pl-7 pr-2.5 py-1.5 rounded-md text-xs cursor-pointer text-left transition-colors ${
-                        selectedNode.kind === 'scripts' && selectedNode.scope === scope
-                          ? 'bg-[#EBF4FF] text-[#0052A3] font-semibold'
-                          : configuredMode
-                            ? scopeScripts.length > 0
-                              ? 'bg-[#F0F7FF] text-[#0F172A] font-semibold hover:bg-[#EBF4FF]'
-                              : 'text-[#94A3B8] hover:bg-[#F1F5F9]'
-                            : 'text-[#334155] hover:bg-[#F1F5F9]'
-                      }`}
-                    >
-                      <Terminal
-                        className={`h-3.5 w-3.5 shrink-0 ${
-                          scopeScripts.length > 0 || (selectedNode.kind === 'scripts' && selectedNode.scope === scope)
-                            ? 'text-[#0066CC]'
-                            : configuredMode
-                              ? 'text-[#CBD5E1]'
-                              : 'text-[#475569]'
-                        }`}
-                      />
-                      <span className="flex-1 truncate">
-                        Scripts ({scope === 'computer' ? 'Startup' : 'Logon'})
-                      </span>
-                      {scopeScripts.length > 0 ? (
-                        <span className="font-mono text-[11px] tabular-nums font-semibold text-[#0052A3]">
-                          {scopeScripts.length}
-                        </span>
-                      ) : null}
-                    </button>
+                    {/* Preferences folder */}
+                    <div>
+                      <div
+                        className={`flex items-center gap-0.5 pr-2 rounded-md text-xs transition-colors ${treeRowClass(
+                          isFolderSel('preferences'),
+                          scopePrefs.total
+                        )}`}
+                        style={{ paddingLeft: '14px' }}
+                      >
+                        <button
+                          type="button"
+                          onClick={() => toggleExpand(`prefs:${scope}`)}
+                          className={chevronClass(scopePrefs.total)}
+                          aria-label={prefsExpanded ? 'Collapse Preferences' : 'Expand Preferences'}
+                        >
+                          {prefsExpanded ? <ChevronDown className="h-3.5 w-3.5" /> : <ChevronRight className="h-3.5 w-3.5" />}
+                        </button>
+                        <button
+                          type="button"
+                          onClick={() => {
+                            setSelectedNode({ kind: 'folder_overview', scope, section: 'preferences' });
+                            setRawEditorOpen(false);
+                            setScriptEditorOpen(false);
+                          }}
+                          className="flex flex-1 items-center gap-1.5 py-1.5 min-w-0 text-left cursor-pointer"
+                        >
+                          {prefsExpanded ? (
+                            <FolderOpen className={treeIconClass(isFolderSel('preferences'), scopePrefs.total, '#475569')} />
+                          ) : (
+                            <Folder className={treeIconClass(isFolderSel('preferences'), scopePrefs.total, '#475569')} />
+                          )}
+                          <span className="flex-1 truncate">Preferences</span>
+                          {scopePrefs.total > 0 ? (
+                            <span className="font-mono text-[11px] tabular-nums font-semibold text-[#0052A3] shrink-0">
+                              {scopePrefs.total}
+                            </span>
+                          ) : null}
+                        </button>
+                      </div>
 
-                    {/* Custom Registry */}
-                    <button
-                      type="button"
-                      onClick={() => {
-                        setSelectedNode({ kind: 'custom_registry', scope });
-                        setRawEditorOpen(false);
-                        setScriptEditorOpen(false);
-                      }}
-                      className={`w-full flex items-center gap-2 pl-7 pr-2.5 py-1.5 rounded-md text-xs cursor-pointer text-left transition-colors ${
-                        selectedNode.kind === 'custom_registry' && selectedNode.scope === scope
-                          ? 'bg-[#EBF4FF] text-[#0052A3] font-semibold'
-                          : configuredMode
-                            ? unmapped.length > 0
-                              ? 'bg-[#F0F7FF] text-[#0F172A] font-semibold hover:bg-[#EBF4FF]'
-                              : 'text-[#94A3B8] hover:bg-[#F1F5F9]'
-                            : 'text-[#334155] hover:bg-[#F1F5F9]'
-                      }`}
-                    >
-                      <Database
-                        className={`h-3.5 w-3.5 shrink-0 ${
-                          unmapped.length > 0 || (selectedNode.kind === 'custom_registry' && selectedNode.scope === scope)
-                            ? 'text-[#0066CC]'
-                            : configuredMode
-                              ? 'text-[#CBD5E1]'
-                              : 'text-[#475569]'
-                        }`}
-                      />
-                      <span className="flex-1 truncate">Custom Registry</span>
-                      {unmapped.length > 0 ? (
-                        <span className="font-mono text-[11px] tabular-nums font-semibold text-[#0052A3]">
-                          {unmapped.length}
-                        </span>
+                      {prefsExpanded ? (
+                        <div className="space-y-0.5 mt-0.5">
+                          <button
+                            type="button"
+                            onClick={() => {
+                              setSelectedNode({ kind: 'folder_overview', scope, section: 'pref_windows' });
+                              setRawEditorOpen(false);
+                              setScriptEditorOpen(false);
+                            }}
+                            className={`w-full flex items-center gap-1.5 pl-12 pr-2 py-1.5 rounded-md text-xs cursor-pointer text-left transition-colors ${treeRowClass(
+                              isFolderSel('pref_windows'),
+                              scopePrefs.windows,
+                              true
+                            )}`}
+                          >
+                            <Folder className={treeIconClass(isFolderSel('pref_windows'), scopePrefs.windows, '#475569')} />
+                            <span className="flex-1 truncate">Windows Settings</span>
+                            {scopePrefs.windows > 0 ? (
+                              <span className="font-mono text-[11px] tabular-nums font-semibold text-[#0052A3]">
+                                {scopePrefs.windows}
+                              </span>
+                            ) : null}
+                          </button>
+
+                          <button
+                            type="button"
+                            onClick={() => {
+                              setSelectedNode({ kind: 'folder_overview', scope, section: 'pref_control_panel' });
+                              setRawEditorOpen(false);
+                              setScriptEditorOpen(false);
+                            }}
+                            className={`w-full flex items-center gap-1.5 pl-12 pr-2 py-1.5 rounded-md text-xs cursor-pointer text-left transition-colors ${treeRowClass(
+                              isFolderSel('pref_control_panel'),
+                              scopePrefs.controlPanel,
+                              true
+                            )}`}
+                          >
+                            <SlidersHorizontal
+                              className={treeIconClass(isFolderSel('pref_control_panel'), scopePrefs.controlPanel, '#475569')}
+                            />
+                            <span className="flex-1 truncate">Control Panel Settings</span>
+                            {scopePrefs.controlPanel > 0 ? (
+                              <span className="font-mono text-[11px] tabular-nums font-semibold text-[#0052A3]">
+                                {scopePrefs.controlPanel}
+                              </span>
+                            ) : null}
+                          </button>
+                        </div>
                       ) : null}
-                    </button>
+                    </div>
                   </div>
                 ) : null}
               </div>
@@ -2229,11 +2886,17 @@ export function GroupPolicyEditorView({
 
         {/* Right Pane: Dynamic Workspace */}
         <section className="min-w-0 flex flex-col">
-          {search.trim() && (selectedNode.kind === 'security' || selectedNode.kind === 'scripts' || selectedNode.kind === 'custom_registry')
+          {search.trim() &&
+          (selectedNode.kind === 'security' ||
+            selectedNode.kind === 'scripts' ||
+            selectedNode.kind === 'custom_registry' ||
+            selectedNode.kind === 'folder_overview')
             ? renderPolicyEditorWorkspace()
             : selectedNode.kind === 'security'
-              ? renderSecurityWorkspace()
-              : selectedNode.kind === 'scripts'
+              ? renderSecurityWorkspace(selectedNode.section || 'all')
+              : selectedNode.kind === 'folder_overview'
+                ? renderFolderOverviewWorkspace(selectedNode.scope, selectedNode.section)
+                : selectedNode.kind === 'scripts'
                 ? (() => {
                     const scope = selectedNode.scope;
                     const phases: Array<{ id: GpoScriptPhase; label: string }> =

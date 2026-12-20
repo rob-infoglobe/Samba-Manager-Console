@@ -4341,6 +4341,79 @@ app.get('/api/ad/gpos/:gpoId/settings', requireAuth, async (req, res) => {
         ...userClassic.entries,
       ].map((e) => ({ ...e, fileExists: checkScriptFileExists(e) }));
 
+      const listSafeRelativeFiles = (baseDir: string | null, maxItems = 60): string[] => {
+        if (!baseDir) return [];
+        const out: string[] = [];
+        const walk = (dir: string, relPrefix: string, depth: number) => {
+          if (out.length >= maxItems || depth > 2) return;
+          let entries: fs.Dirent[] = [];
+          try {
+            entries = fs.readdirSync(dir, { withFileTypes: true });
+          } catch {
+            return;
+          }
+          for (const ent of entries) {
+            if (out.length >= maxItems) break;
+            if (ent.isSymbolicLink()) continue;
+            const rel = relPrefix ? `${relPrefix}/${ent.name}` : ent.name;
+            const full = path.join(dir, ent.name);
+            if (ent.isDirectory()) {
+              walk(full, rel, depth + 1);
+            } else if (ent.isFile()) {
+              out.push(rel);
+            }
+          }
+        };
+        try {
+          if (fs.existsSync(baseDir) && fs.statSync(baseDir).isDirectory()) {
+            walk(baseDir, '', 0);
+          }
+        } catch {
+          return [];
+        }
+        return out.sort((a, b) => a.localeCompare(b));
+      };
+
+      const PREF_WINDOWS_FOLDERS = new Set([
+        'applications',
+        'drives',
+        'environment',
+        'files',
+        'folders',
+        'inifiles',
+        'networkshares',
+        'registry',
+        'shortcuts',
+      ]);
+
+      const splitPrefFiles = (files: string[]) => {
+        const windowsFiles: string[] = [];
+        const controlPanelFiles: string[] = [];
+        for (const f of files) {
+          const top = (f.split('/')[0] || '').toLowerCase();
+          if (PREF_WINDOWS_FOLDERS.has(top)) windowsFiles.push(f);
+          else controlPanelFiles.push(f);
+        }
+        return { windowsFiles, controlPanelFiles };
+      };
+
+      const machApps = listSafeRelativeFiles(
+        resolveCaseInsensitivePathUnderRoot(sysvolRealmDir, `Policies/${gpoId}/Machine/Applications`)
+      );
+      const userApps = listSafeRelativeFiles(
+        resolveCaseInsensitivePathUnderRoot(sysvolRealmDir, `Policies/${gpoId}/User/Applications`)
+      );
+      const machPrefs = splitPrefFiles(
+        listSafeRelativeFiles(
+          resolveCaseInsensitivePathUnderRoot(sysvolRealmDir, `Policies/${gpoId}/Machine/Preferences`)
+        )
+      );
+      const userPrefs = splitPrefFiles(
+        listSafeRelativeFiles(
+          resolveCaseInsensitivePathUnderRoot(sysvolRealmDir, `Policies/${gpoId}/User/Preferences`)
+        )
+      );
+
       const doc: GpoSettingsDocument = {
         gpoId,
         displayName: gpo.displayName,
@@ -4365,6 +4438,14 @@ app.get('/api/ad/gpos/:gpoId/settings', requireAuth, async (req, res) => {
           machinePsScriptsIni: hasMachPsScripts,
           userScriptsIni: hasUserScripts,
           userPsScriptsIni: hasUserPsScripts,
+        },
+        sysvolInfo: {
+          machineSoftwareFiles: machApps,
+          userSoftwareFiles: userApps,
+          machinePrefWindowsFiles: machPrefs.windowsFiles,
+          machinePrefControlPanelFiles: machPrefs.controlPanelFiles,
+          userPrefWindowsFiles: userPrefs.windowsFiles,
+          userPrefControlPanelFiles: userPrefs.controlPanelFiles,
         },
       };
       res.json(doc);
