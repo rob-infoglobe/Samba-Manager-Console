@@ -87,6 +87,7 @@ import {
   readLiveOus,
   readLiveSmbSessions,
   resolveBinary,
+  resolveCaseInsensitivePathUnderRoot,
   resolveLiveAdmxTargetDir,
   resolveLiveSysvolRealmDir,
   runLiveSysvolReset,
@@ -4232,10 +4233,10 @@ app.get('/api/ad/gpos/:gpoId/settings', requireAuth, async (req, res) => {
       if (!gpo) return;
 
       const sysvolRealmDir = resolveLiveSysvolRealmDir(system.realm);
-      const gptIniPath = safeJoinUnderRoot(sysvolRealmDir, `Policies/${gpoId}/GPT.INI`);
-      const machinePolPath = safeJoinUnderRoot(sysvolRealmDir, `Policies/${gpoId}/Machine/Registry.pol`);
-      const userPolPath = safeJoinUnderRoot(sysvolRealmDir, `Policies/${gpoId}/User/Registry.pol`);
-      const infPath = safeJoinUnderRoot(
+      const gptIniPath = resolveCaseInsensitivePathUnderRoot(sysvolRealmDir, `Policies/${gpoId}/GPT.INI`);
+      const machinePolPath = resolveCaseInsensitivePathUnderRoot(sysvolRealmDir, `Policies/${gpoId}/Machine/Registry.pol`);
+      const userPolPath = resolveCaseInsensitivePathUnderRoot(sysvolRealmDir, `Policies/${gpoId}/User/Registry.pol`);
+      const infPath = resolveCaseInsensitivePathUnderRoot(
         sysvolRealmDir,
         `Policies/${gpoId}/Machine/Microsoft/Windows NT/SecEdit/GptTmpl.inf`
       );
@@ -4294,7 +4295,9 @@ app.get('/api/ad/gpos/:gpoId/settings', requireAuth, async (req, res) => {
     assertValid(Boolean(gpo), `GPO ${gpoId} not found.`);
     if (!gpo) return;
 
-    const existing = state.simGpoSettings?.[gpoId];
+    const simSettingsMap = state.simGpoSettings || {};
+    const existingKey = Object.keys(simSettingsMap).find((k) => k.toUpperCase() === gpoId);
+    const existing = existingKey ? simSettingsMap[existingKey] : undefined;
     const doc: GpoSettingsDocument = existing
       ? {
           ...existing,
@@ -4355,10 +4358,10 @@ app.put('/api/ad/gpos/:gpoId/settings', requireAuth, requireGpoManage, async (re
       if (!gpo) return;
 
       const sysvolRealmDir = resolveLiveSysvolRealmDir(system.realm);
-      const gptIniPath = safeJoinUnderRoot(sysvolRealmDir, `Policies/${gpoId}/GPT.INI`);
-      const machinePolPath = safeJoinUnderRoot(sysvolRealmDir, `Policies/${gpoId}/Machine/Registry.pol`);
-      const userPolPath = safeJoinUnderRoot(sysvolRealmDir, `Policies/${gpoId}/User/Registry.pol`);
-      const infPath = safeJoinUnderRoot(
+      const gptIniPath = resolveCaseInsensitivePathUnderRoot(sysvolRealmDir, `Policies/${gpoId}/GPT.INI`);
+      const machinePolPath = resolveCaseInsensitivePathUnderRoot(sysvolRealmDir, `Policies/${gpoId}/Machine/Registry.pol`);
+      const userPolPath = resolveCaseInsensitivePathUnderRoot(sysvolRealmDir, `Policies/${gpoId}/User/Registry.pol`);
+      const infPath = resolveCaseInsensitivePathUnderRoot(
         sysvolRealmDir,
         `Policies/${gpoId}/Machine/Microsoft/Windows NT/SecEdit/GptTmpl.inf`
       );

@@ -343,7 +343,7 @@ export function GroupPolicyEditorView({
     return { scope: selectedPolicyKey.scope, policy: pol };
   }, [selectedPolicyKey, catalog]);
 
-  // Synchronize draft element editor when switching selected policy or loading settings
+  // Synchronize draft element editor when switching selected policy or finishing settings load
   useEffect(() => {
     if (!activePolicy || !settings) {
       setElementErrors({});
@@ -354,7 +354,7 @@ export function GroupPolicyEditorView({
     setDraftPolicyState(resolved.state);
     setDraftElementValues(resolved.elementValues);
     setElementErrors({});
-  }, [activePolicy?.scope, activePolicy?.policy.id]); // eslint-disable-line react-hooks/exhaustive-deps
+  }, [activePolicy?.scope, activePolicy?.policy.id, loadingSettings]); // eslint-disable-line react-hooks/exhaustive-deps
 
   // Keep selected policy coherent if list changes
   useEffect(() => {
@@ -1069,24 +1069,102 @@ export function GroupPolicyEditorView({
               ))}
             </div>
           ) : listedPolicies.length === 0 ? (
-            <div className="p-8 text-center space-y-2">
+            <div className="p-8 text-center space-y-3">
               <p className="text-sm font-medium text-[#334155]">No policies match your current view</p>
               <p className="text-xs text-[#64748B]">
                 {search.trim() || stateFilter !== 'all'
-                  ? 'Adjust your search text or state filter to see available settings.'
+                  ? stateFilter === 'configured' &&
+                    computerTree.totalConfigured === 0 &&
+                    userTree.totalConfigured === 0 &&
+                    activeSecurityCount === 0 &&
+                    unmappedComputer.length === 0 &&
+                    unmappedUser.length === 0
+                    ? 'No configured entries were found in Registry.pol or GptTmpl.inf for this GPO.'
+                    : 'Adjust your search text or state filter, or jump to another section with configured settings.'
                   : 'Select a subfolder in the left tree to view its settings.'}
               </p>
+              {stateFilter === 'configured' &&
+              (computerTree.totalConfigured > 0 ||
+                userTree.totalConfigured > 0 ||
+                activeSecurityCount > 0 ||
+                unmappedComputer.length > 0 ||
+                unmappedUser.length > 0) ? (
+                <div className="flex flex-wrap items-center justify-center gap-2 pt-1">
+                  {computerTree.totalConfigured > 0 ? (
+                    <Button
+                      variant="secondary"
+                      size="sm"
+                      onClick={() => {
+                        setSearch('');
+                        setSelectedNode({ kind: 'admx_root', scope: 'computer' });
+                      }}
+                    >
+                      Computer ADMX ({computerTree.totalConfigured})
+                    </Button>
+                  ) : null}
+                  {userTree.totalConfigured > 0 ? (
+                    <Button
+                      variant="secondary"
+                      size="sm"
+                      onClick={() => {
+                        setSearch('');
+                        setSelectedNode({ kind: 'admx_root', scope: 'user' });
+                      }}
+                    >
+                      User ADMX ({userTree.totalConfigured})
+                    </Button>
+                  ) : null}
+                  {activeSecurityCount > 0 ? (
+                    <Button
+                      variant="secondary"
+                      size="sm"
+                      onClick={() => {
+                        setSearch('');
+                        setSelectedNode({ kind: 'security' });
+                      }}
+                    >
+                      Security Settings ({activeSecurityCount})
+                    </Button>
+                  ) : null}
+                  {unmappedComputer.length > 0 ? (
+                    <Button
+                      variant="secondary"
+                      size="sm"
+                      onClick={() => {
+                        setSearch('');
+                        setSelectedNode({ kind: 'custom_registry', scope: 'computer' });
+                      }}
+                    >
+                      Computer Custom Registry ({unmappedComputer.length})
+                    </Button>
+                  ) : null}
+                  {unmappedUser.length > 0 ? (
+                    <Button
+                      variant="secondary"
+                      size="sm"
+                      onClick={() => {
+                        setSearch('');
+                        setSelectedNode({ kind: 'custom_registry', scope: 'user' });
+                      }}
+                    >
+                      User Custom Registry ({unmappedUser.length})
+                    </Button>
+                  ) : null}
+                </div>
+              ) : null}
               {(search.trim() || stateFilter !== 'all') ? (
-                <Button
-                  variant="secondary"
-                  size="sm"
-                  onClick={() => {
-                    setSearch('');
-                    handleFilterChange('all');
-                  }}
-                >
-                  Clear Filters
-                </Button>
+                <div className="pt-1">
+                  <Button
+                    variant="secondary"
+                    size="sm"
+                    onClick={() => {
+                      setSearch('');
+                      handleFilterChange('all');
+                    }}
+                  >
+                    Clear Filters
+                  </Button>
+                </div>
               ) : null}
             </div>
           ) : (

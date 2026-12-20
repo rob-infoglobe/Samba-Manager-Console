@@ -103,7 +103,7 @@ export function parseRegistryPol(buf: Buffer, scope: GpoPolicyScope): GpoRegistr
     offset += 4;
 
     const afterSep4 = expectUtf16Char(buf, offset, ';');
-    if (afterSep4 === null || offset + size > buf.length) break;
+    if (afterSep4 === null || afterSep4 + size > buf.length) break;
     offset = afterSep4;
 
     const dataBuf = buf.subarray(offset, offset + size);

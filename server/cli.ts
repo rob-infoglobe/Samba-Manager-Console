@@ -929,14 +929,53 @@ export async function readLiveAdUserGroups(username: string, workgroup: string):
   return Array.from(names).sort((a, b) => a.localeCompare(b, undefined, { numeric: true, sensitivity: 'base' }));
 }
 
+export function resolveCaseInsensitivePathUnderRoot(rootDir: string, relativePath: string): string | null {
+  const normalizedRel = relativePath.replace(/\\/g, '/').replace(/^\/+/, '');
+  if (!normalizedRel || normalizedRel.includes('\0') || normalizedRel.split('/').some((seg) => seg === '..' || seg === '')) {
+    return null;
+  }
+  const base = path.resolve(rootDir);
+  const segments = normalizedRel.split('/');
+  let current = base;
+  let matchingOnDisk = fs.existsSync(base);
+
+  for (const seg of segments) {
+    if (matchingOnDisk) {
+      try {
+        const entries = fs.readdirSync(current, { withFileTypes: true });
+        const exact = entries.find((e) => e.name === seg && !e.isSymbolicLink());
+        const ci = exact || entries.find((e) => e.name.toLowerCase() === seg.toLowerCase() && !e.isSymbolicLink());
+        if (ci) {
+          current = path.join(current, ci.name);
+        } else {
+          matchingOnDisk = false;
+          current = path.join(current, seg);
+        }
+      } catch {
+        matchingOnDisk = false;
+        current = path.join(current, seg);
+      }
+    } else {
+      current = path.join(current, seg);
+    }
+  }
+
+  const resolved = path.resolve(current);
+  if (!resolved.startsWith(`${base}${path.sep}`)) return null;
+  return resolved;
+}
+
 export function resolveLiveAdmxTargetDir(realm: string | null): string {
-  const safeRealm = (realm || 'domain.local').toLowerCase().replace(/[^a-z0-9.\-]/g, '');
-  return path.join('/var/lib/samba/sysvol', safeRealm, 'Policies', 'PolicyDefinitions');
+  const realmDir = resolveLiveSysvolRealmDir(realm);
+  return resolveCaseInsensitivePathUnderRoot(realmDir, 'Policies/PolicyDefinitions')
+    || path.join(realmDir, 'Policies', 'PolicyDefinitions');
 }
 
 export function resolveLiveSysvolRealmDir(realm: string | null): string {
   const safeRealm = (realm || 'domain.local').toLowerCase().replace(/[^a-z0-9.\-]/g, '');
-  return path.join('/var/lib/samba/sysvol', safeRealm);
+  const sysvolRoot = '/var/lib/samba/sysvol';
+  return resolveCaseInsensitivePathUnderRoot(sysvolRoot, safeRealm)
+    || path.join(sysvolRoot, safeRealm);
 }
 
 export function safeJoinUnderRoot(rootDir: string, relativePath: string): string | null {
