@@ -1,6 +1,8 @@
 import React, { useCallback, useEffect, useMemo, useRef, useState } from 'react';
 import {
+  ArrowDown,
   ArrowLeft,
+  ArrowUp,
   ChevronDown,
   ChevronRight,
   Database,
@@ -14,6 +16,7 @@ import {
   Save,
   Search,
   ShieldCheck,
+  Terminal,
   Trash2,
   User,
   X,
@@ -26,6 +29,10 @@ import type {
   GpoPolicyScope,
   GpoRegistryEntry,
   GpoRegistryValueType,
+  GpoScriptEngine,
+  GpoScriptEntry,
+  GpoScriptPhase,
+  GpoScriptsSettings,
   GpoSecurityPolicySettings,
   GpoSettingsDocument,
 } from '../types.ts';
@@ -48,6 +55,7 @@ import { Button, ConfirmModal, Field, inputCls, monoInputCls, NoticeBanner } fro
 
 type SelectedTreeNode =
   | { kind: 'security' }
+  | { kind: 'scripts'; scope: GpoPolicyScope }
   | { kind: 'custom_registry'; scope: GpoPolicyScope }
   | { kind: 'admx_root'; scope: GpoPolicyScope }
   | { kind: 'admx_category'; scope: GpoPolicyScope; categoryId: string };
@@ -89,10 +97,29 @@ function makeDraftSignature(doc: GpoSettingsDocument | null): string {
         deleteValue: Boolean(e.deleteValue),
       }))
       .sort((a, b) => `${a.key}\\${a.valueName}`.localeCompare(`${b.key}\\${b.valueName}`));
+  const normScripts = (s: GpoScriptsSettings | undefined) => ({
+    computerPsFirst: s?.computerPsFirst ?? null,
+    userPsFirst: s?.userPsFirst ?? null,
+    entries: [...(s?.entries || [])]
+      .map((e) => ({
+        scope: e.scope,
+        phase: e.phase,
+        engine: e.engine,
+        command: e.command,
+        parameters: e.parameters || '',
+        order: e.order,
+      }))
+      .sort((a, b) =>
+        `${a.scope}:${a.phase}:${a.engine}:${String(a.order).padStart(4, '0')}`.localeCompare(
+          `${b.scope}:${b.phase}:${b.engine}:${String(b.order).padStart(4, '0')}`
+        )
+      ),
+  });
   return JSON.stringify({
     computer: normList(doc.computerPolicies),
     user: normList(doc.userPolicies),
     security: doc.securityPolicy,
+    scripts: normScripts(doc.scripts),
   });
 }
 
@@ -176,6 +203,15 @@ export function GroupPolicyEditorView({
   const [rawData, setRawData] = useState('1');
   const [rawDelete, setRawDelete] = useState(false);
   const [rawError, setRawError] = useState<string | null>(null);
+
+  // Scripts sub-view state
+  const [scriptEditorOpen, setScriptEditorOpen] = useState(false);
+  const [scriptEditingId, setScriptEditingId] = useState<string | null>(null);
+  const [scriptPhase, setScriptPhase] = useState<GpoScriptPhase>('startup');
+  const [scriptEngine, setScriptEngine] = useState<GpoScriptEngine>('powershell');
+  const [scriptCommand, setScriptCommand] = useState('');
+  const [scriptParams, setScriptParams] = useState('');
+  const [scriptError, setScriptError] = useState<string | null>(null);
 
   const listRef = useRef<HTMLDivElement | null>(null);
 
@@ -278,6 +314,16 @@ export function GroupPolicyEditorView({
     if (!settings) return 0;
     return Object.values(settings.securityPolicy).filter((v) => v !== null && v !== undefined).length;
   }, [settings]);
+
+  const computerScripts = useMemo(
+    () => (settings?.scripts?.entries || []).filter((e) => e.scope === 'computer'),
+    [settings?.scripts?.entries]
+  );
+
+  const userScripts = useMemo(
+    () => (settings?.scripts?.entries || []).filter((e) => e.scope === 'user'),
+    [settings?.scripts?.entries]
+  );
 
   // Compute policies visible in the right-hand list
   const listedPolicies = useMemo((): ListedPolicyItem[] => {
@@ -392,8 +438,10 @@ export function GroupPolicyEditorView({
     if (computerTree.totalConfigured > 0) next.add('admx:computer');
     if (userTree.totalConfigured > 0) next.add('admx:user');
 
-    const compTotal = computerTree.totalConfigured + unmappedComputer.length + activeSecurityCount;
-    const userTotal = userTree.totalConfigured + unmappedUser.length;
+    const compTotal =
+      computerTree.totalConfigured + unmappedComputer.length + activeSecurityCount + computerScripts.length;
+    const userTotal =
+      userTree.totalConfigured + unmappedUser.length + userScripts.length;
     if (compTotal > 0) next.add('scope:computer');
     if (userTotal > 0) next.add('scope:user');
 
@@ -404,6 +452,8 @@ export function GroupPolicyEditorView({
     unmappedComputer.length,
     unmappedUser.length,
     activeSecurityCount,
+    computerScripts.length,
+    userScripts.length,
   ]);
 
   const handleFilterChange = useCallback(
@@ -416,6 +466,9 @@ export function GroupPolicyEditorView({
       // Jump straight to a node with configured settings if the current node has none
       const nodeHasConfigured = (): boolean => {
         if (selectedNode.kind === 'security') return activeSecurityCount > 0;
+        if (selectedNode.kind === 'scripts') {
+          return (selectedNode.scope === 'computer' ? computerScripts.length : userScripts.length) > 0;
+        }
         if (selectedNode.kind === 'custom_registry') {
           return (selectedNode.scope === 'computer' ? unmappedComputer.length : unmappedUser.length) > 0;
         }
@@ -431,6 +484,10 @@ export function GroupPolicyEditorView({
           setSelectedNode({ kind: 'admx_root', scope: 'computer' });
         } else if (userTree.totalConfigured > 0) {
           setSelectedNode({ kind: 'admx_root', scope: 'user' });
+        } else if (computerScripts.length > 0) {
+          setSelectedNode({ kind: 'scripts', scope: 'computer' });
+        } else if (userScripts.length > 0) {
+          setSelectedNode({ kind: 'scripts', scope: 'user' });
         } else if (activeSecurityCount > 0) {
           setSelectedNode({ kind: 'security' });
         } else if (unmappedComputer.length > 0) {
@@ -444,6 +501,8 @@ export function GroupPolicyEditorView({
       buildConfiguredExpandedSet,
       selectedNode,
       activeSecurityCount,
+      computerScripts.length,
+      userScripts.length,
       unmappedComputer.length,
       unmappedUser.length,
       computerTree,
@@ -551,6 +610,7 @@ export function GroupPolicyEditorView({
             computerPolicies: settings.computerPolicies,
             userPolicies: settings.userPolicies,
             securityPolicy: settings.securityPolicy,
+            scripts: settings.scripts || { entries: [], computerPsFirst: null, userPsFirst: null },
             computerChanged: computerChanged || !userChanged,
             userChanged,
           }),
@@ -1077,9 +1137,11 @@ export function GroupPolicyEditorView({
                     computerTree.totalConfigured === 0 &&
                     userTree.totalConfigured === 0 &&
                     activeSecurityCount === 0 &&
+                    computerScripts.length === 0 &&
+                    userScripts.length === 0 &&
                     unmappedComputer.length === 0 &&
                     unmappedUser.length === 0
-                    ? 'No configured entries were found in Registry.pol or GptTmpl.inf for this GPO.'
+                    ? 'No configured entries were found in Registry.pol, GptTmpl.inf, or Scripts INI files for this GPO.'
                     : 'Adjust your search text or state filter, or jump to another section with configured settings.'
                   : 'Select a subfolder in the left tree to view its settings.'}
               </p>
@@ -1087,6 +1149,8 @@ export function GroupPolicyEditorView({
               (computerTree.totalConfigured > 0 ||
                 userTree.totalConfigured > 0 ||
                 activeSecurityCount > 0 ||
+                computerScripts.length > 0 ||
+                userScripts.length > 0 ||
                 unmappedComputer.length > 0 ||
                 unmappedUser.length > 0) ? (
                 <div className="flex flex-wrap items-center justify-center gap-2 pt-1">
@@ -1112,6 +1176,30 @@ export function GroupPolicyEditorView({
                       }}
                     >
                       User ADMX ({userTree.totalConfigured})
+                    </Button>
+                  ) : null}
+                  {computerScripts.length > 0 ? (
+                    <Button
+                      variant="secondary"
+                      size="sm"
+                      onClick={() => {
+                        setSearch('');
+                        setSelectedNode({ kind: 'scripts', scope: 'computer' });
+                      }}
+                    >
+                      Computer Scripts ({computerScripts.length})
+                    </Button>
+                  ) : null}
+                  {userScripts.length > 0 ? (
+                    <Button
+                      variant="secondary"
+                      size="sm"
+                      onClick={() => {
+                        setSearch('');
+                        setSelectedNode({ kind: 'scripts', scope: 'user' });
+                      }}
+                    >
+                      User Scripts ({userScripts.length})
                     </Button>
                   ) : null}
                   {activeSecurityCount > 0 ? (
@@ -1926,8 +2014,12 @@ export function GroupPolicyEditorView({
             const admxExpanded = expandedNodes.has(`admx:${scope}`);
             const tree = scope === 'computer' ? computerTree : userTree;
             const unmapped = scope === 'computer' ? unmappedComputer : unmappedUser;
+            const scopeScripts = scope === 'computer' ? computerScripts : userScripts;
             const scopeConfiguredTotal =
-              tree.totalConfigured + unmapped.length + (scope === 'computer' ? activeSecurityCount : 0);
+              tree.totalConfigured +
+              unmapped.length +
+              scopeScripts.length +
+              (scope === 'computer' ? activeSecurityCount : 0);
 
             return (
               <div key={scope} className="space-y-0.5">
@@ -2056,12 +2148,50 @@ export function GroupPolicyEditorView({
                       ) : null}
                     </div>
 
+                    {/* Scripts (Startup/Shutdown or Logon/Logoff) */}
+                    <button
+                      type="button"
+                      onClick={() => {
+                        setSelectedNode({ kind: 'scripts', scope });
+                        setRawEditorOpen(false);
+                        setScriptEditorOpen(false);
+                      }}
+                      className={`w-full flex items-center gap-2 pl-7 pr-2.5 py-1.5 rounded-md text-xs cursor-pointer text-left transition-colors ${
+                        selectedNode.kind === 'scripts' && selectedNode.scope === scope
+                          ? 'bg-[#EBF4FF] text-[#0052A3] font-semibold'
+                          : configuredMode
+                            ? scopeScripts.length > 0
+                              ? 'bg-[#F0F7FF] text-[#0F172A] font-semibold hover:bg-[#EBF4FF]'
+                              : 'text-[#94A3B8] hover:bg-[#F1F5F9]'
+                            : 'text-[#334155] hover:bg-[#F1F5F9]'
+                      }`}
+                    >
+                      <Terminal
+                        className={`h-3.5 w-3.5 shrink-0 ${
+                          scopeScripts.length > 0 || (selectedNode.kind === 'scripts' && selectedNode.scope === scope)
+                            ? 'text-[#0066CC]'
+                            : configuredMode
+                              ? 'text-[#CBD5E1]'
+                              : 'text-[#475569]'
+                        }`}
+                      />
+                      <span className="flex-1 truncate">
+                        Scripts ({scope === 'computer' ? 'Startup' : 'Logon'})
+                      </span>
+                      {scopeScripts.length > 0 ? (
+                        <span className="font-mono text-[11px] tabular-nums font-semibold text-[#0052A3]">
+                          {scopeScripts.length}
+                        </span>
+                      ) : null}
+                    </button>
+
                     {/* Custom Registry */}
                     <button
                       type="button"
                       onClick={() => {
                         setSelectedNode({ kind: 'custom_registry', scope });
                         setRawEditorOpen(false);
+                        setScriptEditorOpen(false);
                       }}
                       className={`w-full flex items-center gap-2 pl-7 pr-2.5 py-1.5 rounded-md text-xs cursor-pointer text-left transition-colors ${
                         selectedNode.kind === 'custom_registry' && selectedNode.scope === scope
@@ -2099,13 +2229,351 @@ export function GroupPolicyEditorView({
 
         {/* Right Pane: Dynamic Workspace */}
         <section className="min-w-0 flex flex-col">
-          {search.trim() && (selectedNode.kind === 'security' || selectedNode.kind === 'custom_registry')
+          {search.trim() && (selectedNode.kind === 'security' || selectedNode.kind === 'scripts' || selectedNode.kind === 'custom_registry')
             ? renderPolicyEditorWorkspace()
             : selectedNode.kind === 'security'
               ? renderSecurityWorkspace()
-              : selectedNode.kind === 'custom_registry'
-                ? renderCustomRegistryWorkspace(selectedNode.scope)
-                : renderPolicyEditorWorkspace()}
+              : selectedNode.kind === 'scripts'
+                ? (() => {
+                    const scope = selectedNode.scope;
+                    const phases: Array<{ id: GpoScriptPhase; label: string }> =
+                      scope === 'computer'
+                        ? [
+                            { id: 'startup', label: 'Startup' },
+                            { id: 'shutdown', label: 'Shutdown' },
+                          ]
+                        : [
+                            { id: 'logon', label: 'Logon' },
+                            { id: 'logoff', label: 'Logoff' },
+                          ];
+                    const currentScripts = (settings?.scripts || { entries: [] });
+                    const scopedEntries = currentScripts.entries.filter((e) => e.scope === scope);
+                    const psFirstVal = scope === 'computer' ? currentScripts.computerPsFirst : currentScripts.userPsFirst;
+
+                    const updateScripts = (next: GpoScriptsSettings) => {
+                      if (!settings || !canManage) return;
+                      setSettings({ ...settings, scripts: next });
+                      if (scope === 'user') setUserChanged(true);
+                      else setComputerChanged(true);
+                    };
+
+                    const openAddScript = (defaultPhase: GpoScriptPhase) => {
+                      setScriptEditingId(null);
+                      setScriptPhase(defaultPhase);
+                      setScriptEngine('powershell');
+                      setScriptCommand('');
+                      setScriptParams('');
+                      setScriptError(null);
+                      setScriptEditorOpen(true);
+                    };
+
+                    const openEditScript = (entry: GpoScriptEntry) => {
+                      setScriptEditingId(entry.id);
+                      setScriptPhase(entry.phase);
+                      setScriptEngine(entry.engine);
+                      setScriptCommand(entry.command);
+                      setScriptParams(entry.parameters);
+                      setScriptError(null);
+                      setScriptEditorOpen(true);
+                    };
+
+                    const commitScript = () => {
+                      const cmd = scriptCommand.trim();
+                      if (!cmd) return setScriptError('Script name or command path is required.');
+                      if (/[\r\n]/.test(cmd) || /[\r\n]/.test(scriptParams)) {
+                        return setScriptError('Script command and parameters cannot contain newlines.');
+                      }
+                      const all = currentScripts.entries;
+                      let nextEntries: GpoScriptEntry[];
+                      if (scriptEditingId) {
+                        nextEntries = all.map((e) =>
+                          e.id === scriptEditingId
+                            ? { ...e, phase: scriptPhase, engine: scriptEngine, command: cmd, parameters: scriptParams }
+                            : e
+                        );
+                      } else {
+                        const bucketCount = all.filter(
+                          (e) => e.scope === scope && e.phase === scriptPhase && e.engine === scriptEngine
+                        ).length;
+                        nextEntries = [
+                          ...all,
+                          {
+                            id: `scr-${Math.random().toString(36).slice(2, 10)}`,
+                            scope,
+                            phase: scriptPhase,
+                            engine: scriptEngine,
+                            command: cmd,
+                            parameters: scriptParams,
+                            order: bucketCount,
+                          },
+                        ];
+                      }
+                      updateScripts({ ...currentScripts, entries: nextEntries });
+                      setScriptEditorOpen(false);
+                    };
+
+                    const removeScript = (id: string) => {
+                      updateScripts({
+                        ...currentScripts,
+                        entries: currentScripts.entries.filter((e) => e.id !== id),
+                      });
+                    };
+
+                    const moveScript = (target: GpoScriptEntry, dir: -1 | 1) => {
+                      const bucket = currentScripts.entries
+                        .filter(
+                          (e) => e.scope === target.scope && e.phase === target.phase && e.engine === target.engine
+                        )
+                        .sort((a, b) => a.order - b.order);
+                      const idx = bucket.findIndex((e) => e.id === target.id);
+                      const swapIdx = idx + dir;
+                      if (idx < 0 || swapIdx < 0 || swapIdx >= bucket.length) return;
+                      const reordered = [...bucket];
+                      const tmp = reordered[idx];
+                      reordered[idx] = reordered[swapIdx];
+                      reordered[swapIdx] = tmp;
+                      const orderMap = new Map(reordered.map((item, i) => [item.id, i]));
+                      updateScripts({
+                        ...currentScripts,
+                        entries: currentScripts.entries.map((e) =>
+                          orderMap.has(e.id) ? { ...e, order: orderMap.get(e.id)! } : e
+                        ),
+                      });
+                    };
+
+                    return (
+                      <div className="flex flex-col h-full">
+                        <div className="flex flex-wrap items-center justify-between gap-2.5 border-b border-[#E2E8F0] bg-[#F9FAFB] px-4 py-2.5">
+                          <div className="min-w-0">
+                            <h2 className="text-xs font-semibold text-[#0F172A]">
+                              {scope === 'computer' ? 'Computer' : 'User'} Configuration / Scripts ({scope === 'computer' ? 'Startup & Shutdown' : 'Logon & Logoff'})
+                            </h2>
+                            <p className="text-[11px] text-[#64748B] font-mono">
+                              {scope === 'computer' ? 'Machine' : 'User'}/Scripts/{'{psscripts.ini, scripts.ini}'}
+                            </p>
+                          </div>
+                          <div className="flex items-center gap-2">
+                            <select
+                              disabled={!canManage}
+                              value={psFirstVal === null || psFirstVal === undefined ? '' : psFirstVal ? '1' : '0'}
+                              onChange={(e) => {
+                                const val = e.target.value === '' ? null : e.target.value === '1';
+                                updateScripts({
+                                  ...currentScripts,
+                                  ...(scope === 'computer' ? { computerPsFirst: val } : { userPsFirst: val }),
+                                });
+                              }}
+                              aria-label="PowerShell script execution order"
+                              className="rounded-md border border-[#CBD5E1] bg-white px-2.5 py-1.5 text-xs text-[#0F172A] focus:border-[#0066CC] focus:outline-none"
+                            >
+                              <option value="">Execution order: Default</option>
+                              <option value="1">Run PowerShell scripts first</option>
+                              <option value="0">Run classic scripts first</option>
+                            </select>
+                            {canManage ? (
+                              <Button variant="primary" size="sm" onClick={() => openAddScript(phases[0].id)}>
+                                <Plus className="h-3.5 w-3.5" />
+                                Add Script
+                              </Button>
+                            ) : null}
+                          </div>
+                        </div>
+
+                        <div className="p-5 space-y-5 overflow-y-auto flex-1">
+                          {scriptEditorOpen ? (
+                            <div className="rounded-md border border-[#CBD5E1] bg-[#F8FAFC] p-4 space-y-3">
+                              <div className="flex items-center justify-between gap-2">
+                                <h3 className="text-xs font-semibold text-[#0F172A]">
+                                  {scriptEditingId ? 'Edit' : 'Add'} {scope === 'computer' ? 'Computer' : 'User'} Script
+                                </h3>
+                                <button
+                                  type="button"
+                                  onClick={() => setScriptEditorOpen(false)}
+                                  className="p-1 text-[#64748B] hover:text-[#0F172A] cursor-pointer"
+                                >
+                                  <X className="h-4 w-4" />
+                                </button>
+                              </div>
+                              {scriptError ? <NoticeBanner tone="error">{scriptError}</NoticeBanner> : null}
+                              <div className="grid grid-cols-1 sm:grid-cols-2 gap-3">
+                                <Field label="Trigger Phase">
+                                  <select
+                                    value={scriptPhase}
+                                    onChange={(e) => setScriptPhase(e.target.value as GpoScriptPhase)}
+                                    className={inputCls}
+                                  >
+                                    {phases.map((p) => (
+                                      <option key={p.id} value={p.id}>
+                                        {p.label}
+                                      </option>
+                                    ))}
+                                  </select>
+                                </Field>
+                                <Field label="Script Engine">
+                                  <select
+                                    value={scriptEngine}
+                                    onChange={(e) => setScriptEngine(e.target.value as GpoScriptEngine)}
+                                    className={inputCls}
+                                  >
+                                    <option value="powershell">PowerShell (psscripts.ini)</option>
+                                    <option value="classic">Classic Batch / Exe (scripts.ini)</option>
+                                  </select>
+                                </Field>
+                                <div className="sm:col-span-2">
+                                  <Field
+                                    label="Script Name or Path"
+                                    required
+                                    hint="e.g. Deploy-Agent.ps1 (inside SYSVOL Scripts folder) or \\\\server\\share\\script.ps1"
+                                  >
+                                    <input
+                                      type="text"
+                                      value={scriptCommand}
+                                      onChange={(e) => setScriptCommand(e.target.value)}
+                                      placeholder={scriptEngine === 'powershell' ? 'Startup-Baseline.ps1' : 'startup.bat'}
+                                      className={monoInputCls}
+                                    />
+                                  </Field>
+                                </div>
+                                <div className="sm:col-span-2">
+                                  <Field label="Script Parameters (optional)">
+                                    <input
+                                      type="text"
+                                      value={scriptParams}
+                                      onChange={(e) => setScriptParams(e.target.value)}
+                                      placeholder="-ExecutionPolicy Bypass -Quiet"
+                                      className={monoInputCls}
+                                    />
+                                  </Field>
+                                </div>
+                              </div>
+                              <div className="flex justify-end gap-2">
+                                <Button variant="secondary" size="sm" onClick={() => setScriptEditorOpen(false)}>
+                                  Cancel
+                                </Button>
+                                <Button variant="primary" size="sm" onClick={commitScript}>
+                                  {scriptEditingId ? 'Apply Change' : 'Add Script'}
+                                </Button>
+                              </div>
+                            </div>
+                          ) : null}
+
+                          {phases.map((phase) => {
+                            const phaseRows = scopedEntries
+                              .filter((e) => e.phase === phase.id)
+                              .sort((a, b) => {
+                                if (a.engine !== b.engine) return a.engine === 'powershell' ? -1 : 1;
+                                return a.order - b.order;
+                              });
+                            return (
+                              <div key={phase.id} className="space-y-2">
+                                <div className="flex items-center justify-between gap-2">
+                                  <h3 className="text-xs font-semibold uppercase tracking-wider text-[#475569]">
+                                    {phase.label} Scripts ({phaseRows.length})
+                                  </h3>
+                                  {canManage ? (
+                                    <Button variant="ghost" size="sm" onClick={() => openAddScript(phase.id)}>
+                                      <Plus className="h-3.5 w-3.5" />
+                                      Add {phase.label}
+                                    </Button>
+                                  ) : null}
+                                </div>
+                                {phaseRows.length === 0 ? (
+                                  <div className="rounded-md border border-dashed border-[#CBD5E1] bg-[#F9FAFB] px-4 py-5 text-xs text-[#64748B] text-center">
+                                    No {phase.label.toLowerCase()} scripts defined.
+                                  </div>
+                                ) : (
+                                  <div className="rounded-md border border-[#E2E8F0] overflow-x-auto bg-white">
+                                    <table className="w-full text-left border-collapse text-xs">
+                                      <thead className="bg-[#F9FAFB] border-b border-[#E2E8F0] text-[#64748B] font-semibold">
+                                        <tr>
+                                          <th className="px-3 py-2 w-[100px]">Engine</th>
+                                          <th className="px-3 py-2">Script / Command</th>
+                                          <th className="px-3 py-2">Parameters</th>
+                                          <th className="px-3 py-2 w-[130px]">SYSVOL File</th>
+                                          {canManage ? <th className="px-3 py-2 w-[120px] text-right">Actions</th> : null}
+                                        </tr>
+                                      </thead>
+                                      <tbody className="divide-y divide-[#E2E8F0]">
+                                        {phaseRows.map((entry) => {
+                                          const engineBucket = phaseRows.filter((r) => r.engine === entry.engine);
+                                          const pos = engineBucket.findIndex((r) => r.id === entry.id);
+                                          return (
+                                            <tr key={entry.id} className="hover:bg-[#F9FAFB] align-top">
+                                              <td className="px-3 py-2.5 whitespace-nowrap font-medium text-[#334155]">
+                                                {entry.engine === 'powershell' ? 'PowerShell' : 'Classic'}
+                                              </td>
+                                              <td className="px-3 py-2.5 font-mono text-[#0F172A] break-all">
+                                                {entry.command}
+                                              </td>
+                                              <td className="px-3 py-2.5 font-mono text-[#475569] break-all">
+                                                {entry.parameters || <span className="text-[#94A3B8]">—</span>}
+                                              </td>
+                                              <td className="px-3 py-2.5 whitespace-nowrap">
+                                                {entry.fileExists === true ? (
+                                                  <span className="text-[#15803D] font-medium">Found</span>
+                                                ) : entry.fileExists === false ? (
+                                                  <span className="text-[#B45309] font-medium">Missing file</span>
+                                                ) : (
+                                                  <span className="text-[#64748B]">External / Path</span>
+                                                )}
+                                              </td>
+                                              {canManage ? (
+                                                <td className="px-3 py-2.5 text-right whitespace-nowrap">
+                                                  <div className="inline-flex items-center gap-0.5">
+                                                    <button
+                                                      type="button"
+                                                      disabled={pos <= 0}
+                                                      onClick={() => moveScript(entry, -1)}
+                                                      className="p-1 text-[#64748B] hover:text-[#0F172A] disabled:opacity-30 cursor-pointer"
+                                                      title="Move up"
+                                                    >
+                                                      <ArrowUp className="h-3.5 w-3.5" />
+                                                    </button>
+                                                    <button
+                                                      type="button"
+                                                      disabled={pos < 0 || pos >= engineBucket.length - 1}
+                                                      onClick={() => moveScript(entry, 1)}
+                                                      className="p-1 text-[#64748B] hover:text-[#0F172A] disabled:opacity-30 cursor-pointer"
+                                                      title="Move down"
+                                                    >
+                                                      <ArrowDown className="h-3.5 w-3.5" />
+                                                    </button>
+                                                    <button
+                                                      type="button"
+                                                      onClick={() => openEditScript(entry)}
+                                                      className="p-1 text-[#475569] hover:text-[#0052A3] hover:bg-[#EBF4FF] rounded cursor-pointer"
+                                                      title="Edit script"
+                                                    >
+                                                      <Pencil className="h-3.5 w-3.5" />
+                                                    </button>
+                                                    <button
+                                                      type="button"
+                                                      onClick={() => removeScript(entry.id)}
+                                                      className="p-1 text-[#B91C1C] hover:bg-[#FEF2F2] rounded cursor-pointer"
+                                                      title="Remove script"
+                                                    >
+                                                      <Trash2 className="h-3.5 w-3.5" />
+                                                    </button>
+                                                  </div>
+                                                </td>
+                                              ) : null}
+                                            </tr>
+                                          );
+                                        })}
+                                      </tbody>
+                                    </table>
+                                  </div>
+                                )}
+                              </div>
+                            );
+                          })}
+                        </div>
+                      </div>
+                    );
+                  })()
+                : selectedNode.kind === 'custom_registry'
+                  ? renderCustomRegistryWorkspace(selectedNode.scope)
+                  : renderPolicyEditorWorkspace()}
         </section>
       </div>
 

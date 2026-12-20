@@ -42,15 +42,20 @@ import type {
 } from './src/types.ts';
 import {
   CSE_MACHINE_REGISTRY,
+  CSE_MACHINE_SCRIPTS,
   CSE_MACHINE_SECURITY,
   CSE_USER_REGISTRY,
+  CSE_USER_SCRIPTS,
   hasAnySecurityPolicySetting,
   mergeExtensionNames,
+  parseGpoScriptsIni,
   parseGptTmplInf,
   parseRegistryPol,
+  serializeGpoScriptsIni,
   serializeGptTmplInf,
   serializeRegistryPol,
   updateGptIniVersion,
+  validateGpoScripts,
   validateRegistryEntries,
   validateSecurityPolicySettings,
 } from './server/gpoSettings.ts';
@@ -4240,7 +4245,32 @@ app.get('/api/ad/gpos/:gpoId/settings', requireAuth, async (req, res) => {
         sysvolRealmDir,
         `Policies/${gpoId}/Machine/Microsoft/Windows NT/SecEdit/GptTmpl.inf`
       );
-      if (!gptIniPath || !machinePolPath || !userPolPath || !infPath) {
+      const machScriptsIniPath = resolveCaseInsensitivePathUnderRoot(
+        sysvolRealmDir,
+        `Policies/${gpoId}/Machine/Scripts/scripts.ini`
+      );
+      const machPsScriptsIniPath = resolveCaseInsensitivePathUnderRoot(
+        sysvolRealmDir,
+        `Policies/${gpoId}/Machine/Scripts/psscripts.ini`
+      );
+      const userScriptsIniPath = resolveCaseInsensitivePathUnderRoot(
+        sysvolRealmDir,
+        `Policies/${gpoId}/User/Scripts/scripts.ini`
+      );
+      const userPsScriptsIniPath = resolveCaseInsensitivePathUnderRoot(
+        sysvolRealmDir,
+        `Policies/${gpoId}/User/Scripts/psscripts.ini`
+      );
+      if (
+        !gptIniPath ||
+        !machinePolPath ||
+        !userPolPath ||
+        !infPath ||
+        !machScriptsIniPath ||
+        !machPsScriptsIniPath ||
+        !userScriptsIniPath ||
+        !userPsScriptsIniPath
+      ) {
         res.status(400).json({ error: 'Invalid GPO SYSVOL path.' });
         return;
       }
@@ -4257,6 +4287,10 @@ app.get('/api/ad/gpos/:gpoId/settings', requireAuth, async (req, res) => {
       const hasMachinePol = exists(machinePolPath);
       const hasUserPol = exists(userPolPath);
       const hasInf = exists(infPath);
+      const hasMachScripts = exists(machScriptsIniPath);
+      const hasMachPsScripts = exists(machPsScriptsIniPath);
+      const hasUserScripts = exists(userScriptsIniPath);
+      const hasUserPsScripts = exists(userPsScriptsIniPath);
 
       const computerPolicies = hasMachinePol
         ? parseRegistryPol(fs.readFileSync(machinePolPath), 'computer')
@@ -4268,6 +4302,45 @@ app.get('/api/ad/gpos/:gpoId/settings', requireAuth, async (req, res) => {
         ? parseGptTmplInf(fs.readFileSync(infPath))
         : { securityPolicy: {}, extraInfSections: [] };
 
+      const machClassic = hasMachScripts
+        ? parseGpoScriptsIni(fs.readFileSync(machScriptsIniPath), 'computer', 'classic')
+        : { entries: [], psFirst: null };
+      const machPs = hasMachPsScripts
+        ? parseGpoScriptsIni(fs.readFileSync(machPsScriptsIniPath), 'computer', 'powershell')
+        : { entries: [], psFirst: null };
+      const userClassic = hasUserScripts
+        ? parseGpoScriptsIni(fs.readFileSync(userScriptsIniPath), 'user', 'classic')
+        : { entries: [], psFirst: null };
+      const userPs = hasUserPsScripts
+        ? parseGpoScriptsIni(fs.readFileSync(userPsScriptsIniPath), 'user', 'powershell')
+        : { entries: [], psFirst: null };
+
+      const checkScriptFileExists = (entry: { scope: 'computer' | 'user'; phase: string; command: string }): boolean | undefined => {
+        const cmd = entry.command.trim();
+        if (!cmd || cmd.includes('\\') || cmd.includes('/') || cmd.includes(':')) return undefined;
+        const scopeFolder = entry.scope === 'computer' ? 'Machine' : 'User';
+        const phaseFolder =
+          entry.phase === 'startup'
+            ? 'Startup'
+            : entry.phase === 'shutdown'
+              ? 'Shutdown'
+              : entry.phase === 'logon'
+                ? 'Logon'
+                : 'Logoff';
+        const filePath = resolveCaseInsensitivePathUnderRoot(
+          sysvolRealmDir,
+          `Policies/${gpoId}/${scopeFolder}/Scripts/${phaseFolder}/${cmd}`
+        );
+        return filePath ? exists(filePath) : false;
+      };
+
+      const allScriptEntries = [
+        ...machPs.entries,
+        ...machClassic.entries,
+        ...userPs.entries,
+        ...userClassic.entries,
+      ].map((e) => ({ ...e, fileExists: checkScriptFileExists(e) }));
+
       const doc: GpoSettingsDocument = {
         gpoId,
         displayName: gpo.displayName,
@@ -4277,12 +4350,21 @@ app.get('/api/ad/gpos/:gpoId/settings', requireAuth, async (req, res) => {
         userPolicies,
         securityPolicy: parsedInf.securityPolicy,
         extraInfSections: parsedInf.extraInfSections,
+        scripts: {
+          entries: allScriptEntries,
+          computerPsFirst: machPs.psFirst ?? machClassic.psFirst ?? null,
+          userPsFirst: userPs.psFirst ?? userClassic.psFirst ?? null,
+        },
         source: 'sysvol',
         sysvolFiles: {
           gptIni: hasGptIni,
           machineRegistryPol: hasMachinePol,
           userRegistryPol: hasUserPol,
           gptTmplInf: hasInf,
+          machineScriptsIni: hasMachScripts,
+          machinePsScriptsIni: hasMachPsScripts,
+          userScriptsIni: hasUserScripts,
+          userPsScriptsIni: hasUserPsScripts,
         },
       };
       res.json(doc);
@@ -4304,6 +4386,7 @@ app.get('/api/ad/gpos/:gpoId/settings', requireAuth, async (req, res) => {
           displayName: gpo.displayName,
           computerVersion: gpo.computerVersion,
           userVersion: gpo.userVersion,
+          scripts: existing.scripts || { entries: [], computerPsFirst: null, userPsFirst: null },
           source: 'simulator',
         }
       : {
@@ -4315,6 +4398,7 @@ app.get('/api/ad/gpos/:gpoId/settings', requireAuth, async (req, res) => {
           userPolicies: [],
           securityPolicy: {},
           extraInfSections: [],
+          scripts: { entries: [], computerPsFirst: null, userPsFirst: null },
           source: 'simulator',
           sysvolFiles: {
             gptIni: true,
@@ -4341,6 +4425,8 @@ app.put('/api/ad/gpos/:gpoId/settings', requireAuth, requireGpoManage, async (re
     const userPolicies = validateRegistryEntries(req.body?.userPolicies, 'user');
     const securityPolicy = validateSecurityPolicySettings(req.body?.securityPolicy);
     const hasSecurity = hasAnySecurityPolicySetting(securityPolicy);
+    const hasScriptsPayload = req.body?.scripts !== undefined;
+    const scripts = hasScriptsPayload ? validateGpoScripts(req.body?.scripts) : undefined;
 
     const computerChanged = Boolean(req.body?.computerChanged ?? true);
     const userChanged = Boolean(req.body?.userChanged ?? true);
@@ -4425,13 +4511,71 @@ app.put('/api/ad/gpos/:gpoId/settings', requireAuth, requireGpoManage, async (re
         if (userMatch) existingUserExt = userMatch[1].trim();
       }
 
+      // Write scripts.ini / psscripts.ini when provided
+      const machScriptsIniPath = resolveCaseInsensitivePathUnderRoot(
+        sysvolRealmDir,
+        `Policies/${gpoId}/Machine/Scripts/scripts.ini`
+      );
+      const machPsScriptsIniPath = resolveCaseInsensitivePathUnderRoot(
+        sysvolRealmDir,
+        `Policies/${gpoId}/Machine/Scripts/psscripts.ini`
+      );
+      const userScriptsIniPath = resolveCaseInsensitivePathUnderRoot(
+        sysvolRealmDir,
+        `Policies/${gpoId}/User/Scripts/scripts.ini`
+      );
+      const userPsScriptsIniPath = resolveCaseInsensitivePathUnderRoot(
+        sysvolRealmDir,
+        `Policies/${gpoId}/User/Scripts/psscripts.ini`
+      );
+
+      let hasAnyMachScripts = Boolean(
+        (machScriptsIniPath && fs.existsSync(machScriptsIniPath)) ||
+        (machPsScriptsIniPath && fs.existsSync(machPsScriptsIniPath))
+      );
+      let hasAnyUserScripts = Boolean(
+        (userScriptsIniPath && fs.existsSync(userScriptsIniPath)) ||
+        (userPsScriptsIniPath && fs.existsSync(userPsScriptsIniPath))
+      );
+
+      if (scripts && machScriptsIniPath && machPsScriptsIniPath && userScriptsIniPath && userPsScriptsIniPath) {
+        const mcEntries = scripts.entries.filter((e) => e.scope === 'computer' && e.engine === 'classic');
+        const mpEntries = scripts.entries.filter((e) => e.scope === 'computer' && e.engine === 'powershell');
+        const ucEntries = scripts.entries.filter((e) => e.scope === 'user' && e.engine === 'classic');
+        const upEntries = scripts.entries.filter((e) => e.scope === 'user' && e.engine === 'powershell');
+
+        const writeScriptFile = (
+          filePath: string,
+          scope: 'computer' | 'user',
+          engine: 'powershell' | 'classic',
+          count: number,
+          psFirst?: boolean | null
+        ) => {
+          if (count > 0 || fs.existsSync(filePath)) {
+            const existing = fs.existsSync(filePath) ? fs.readFileSync(filePath) : null;
+            fs.mkdirSync(path.dirname(filePath), { recursive: true });
+            fs.writeFileSync(filePath, serializeGpoScriptsIni(existing, scope, engine, scripts.entries, psFirst));
+          }
+        };
+
+        writeScriptFile(machScriptsIniPath, 'computer', 'classic', mcEntries.length);
+        writeScriptFile(machPsScriptsIniPath, 'computer', 'powershell', mpEntries.length, scripts.computerPsFirst);
+        writeScriptFile(userScriptsIniPath, 'user', 'classic', ucEntries.length);
+        writeScriptFile(userPsScriptsIniPath, 'user', 'powershell', upEntries.length, scripts.userPsFirst);
+
+        hasAnyMachScripts = mcEntries.length > 0 || mpEntries.length > 0;
+        hasAnyUserScripts = ucEntries.length > 0 || upEntries.length > 0;
+      }
+
       const addMachCse: string[] = [];
       if (computerPolicies.length > 0) addMachCse.push(CSE_MACHINE_REGISTRY);
       if (hasSecurity || fs.existsSync(infPath)) addMachCse.push(CSE_MACHINE_SECURITY);
+      if (hasAnyMachScripts) addMachCse.push(CSE_MACHINE_SCRIPTS);
       const nextMachExt = addMachCse.length > 0 ? mergeExtensionNames(existingMachExt, addMachCse) : existingMachExt;
 
       const addUserCse: string[] = [];
       if (userPolicies.length > 0) addUserCse.push(CSE_USER_REGISTRY);
+      if (hasAnyUserScripts) addUserCse.push(CSE_USER_SCRIPTS);
       const nextUserExt = addUserCse.length > 0 ? mergeExtensionNames(existingUserExt, addUserCse) : existingUserExt;
 
       const ldifLines = [
@@ -4454,6 +4598,7 @@ app.put('/api/ad/gpos/:gpoId/settings', requireAuth, requireGpoManage, async (re
 
       clearLiveAdCache();
 
+      const scriptCount = scripts?.entries.length || 0;
       const doc: GpoSettingsDocument = {
         gpoId,
         displayName: gpo.displayName,
@@ -4463,12 +4608,17 @@ app.put('/api/ad/gpos/:gpoId/settings', requireAuth, requireGpoManage, async (re
         userPolicies,
         securityPolicy,
         extraInfSections,
+        scripts: scripts || { entries: [], computerPsFirst: null, userPsFirst: null },
         source: 'sysvol',
         sysvolFiles: {
           gptIni: fs.existsSync(gptIniPath),
           machineRegistryPol: fs.existsSync(machinePolPath),
           userRegistryPol: fs.existsSync(userPolPath),
           gptTmplInf: fs.existsSync(infPath),
+          machineScriptsIni: Boolean(machScriptsIniPath && fs.existsSync(machScriptsIniPath)),
+          machinePsScriptsIni: Boolean(machPsScriptsIniPath && fs.existsSync(machPsScriptsIniPath)),
+          userScriptsIni: Boolean(userScriptsIniPath && fs.existsSync(userScriptsIniPath)),
+          userPsScriptsIni: Boolean(userPsScriptsIniPath && fs.existsSync(userPsScriptsIniPath)),
         },
       };
 
@@ -4477,8 +4627,8 @@ app.put('/api/ad/gpos/:gpoId/settings', requireAuth, requireGpoManage, async (re
           actor: req.auth!.username,
           actorType: req.auth!.accountType,
           category: 'gpo',
-          summary: `Updated policy settings for GPO "${gpo.displayName}" (${computerPolicies.length} computer, ${userPolicies.length} user${hasSecurity ? ', security policy' : ''})`,
-          command: `write SYSVOL/Policies/${gpoId}/{Registry.pol,GptTmpl.inf,GPT.INI} && ldbmodify versionNumber=${combinedVersion}`,
+          summary: `Updated policy settings for GPO "${gpo.displayName}" (${computerPolicies.length} computer, ${userPolicies.length} user${hasSecurity ? ', security policy' : ''}${scriptCount > 0 ? `, ${scriptCount} script(s)` : ''})`,
+          command: `write SYSVOL/Policies/${gpoId}/{Registry.pol,GptTmpl.inf,scripts.ini,psscripts.ini,GPT.INI} && ldbmodify versionNumber=${combinedVersion}`,
           mode: system.mode,
           exitCode: 0,
           durationMs: 140,
@@ -4504,6 +4654,7 @@ app.put('/api/ad/gpos/:gpoId/settings', requireAuth, requireGpoManage, async (re
 
     if (!state.simGpoSettings) state.simGpoSettings = {};
     const prev = state.simGpoSettings[gpoId];
+    const nextScripts = scripts ?? prev?.scripts ?? { entries: [], computerPsFirst: null, userPsFirst: null };
     const doc: GpoSettingsDocument = {
       gpoId,
       displayName: gpo.displayName,
@@ -4513,12 +4664,17 @@ app.put('/api/ad/gpos/:gpoId/settings', requireAuth, requireGpoManage, async (re
       userPolicies,
       securityPolicy,
       extraInfSections: prev?.extraInfSections || [],
+      scripts: nextScripts,
       source: 'simulator',
       sysvolFiles: {
         gptIni: true,
         machineRegistryPol: computerPolicies.length > 0,
         userRegistryPol: userPolicies.length > 0,
         gptTmplInf: hasSecurity || (prev?.extraInfSections?.length || 0) > 0,
+        machineScriptsIni: nextScripts.entries.some((e) => e.scope === 'computer' && e.engine === 'classic'),
+        machinePsScriptsIni: nextScripts.entries.some((e) => e.scope === 'computer' && e.engine === 'powershell'),
+        userScriptsIni: nextScripts.entries.some((e) => e.scope === 'user' && e.engine === 'classic'),
+        userPsScriptsIni: nextScripts.entries.some((e) => e.scope === 'user' && e.engine === 'powershell'),
       },
     };
     state.simGpoSettings[gpoId] = doc;

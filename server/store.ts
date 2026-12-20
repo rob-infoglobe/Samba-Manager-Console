@@ -1134,8 +1134,30 @@ export class StateStore {
           ticketValidateClient: true,
         },
         extraInfSections: [],
+        scripts: {
+          entries: [
+            {
+              id: 'sim-scr-startup-ps1',
+              scope: 'computer',
+              phase: 'startup',
+              engine: 'powershell',
+              command: 'Register-DeviceBaseline.ps1',
+              parameters: '-Mode Quiet',
+              order: 0,
+              fileExists: true,
+            },
+          ],
+          computerPsFirst: true,
+          userPsFirst: null,
+        },
         source: 'simulator',
-        sysvolFiles: { gptIni: true, machineRegistryPol: true, userRegistryPol: false, gptTmplInf: true },
+        sysvolFiles: {
+          gptIni: true,
+          machineRegistryPol: true,
+          userRegistryPol: false,
+          gptTmplInf: true,
+          machinePsScriptsIni: true,
+        },
       },
       [g2]: {
         gpoId: g2,

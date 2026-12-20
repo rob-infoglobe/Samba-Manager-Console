@@ -3,6 +3,10 @@ import type {
   GpoPolicyScope,
   GpoRegistryEntry,
   GpoRegistryValueType,
+  GpoScriptEngine,
+  GpoScriptEntry,
+  GpoScriptPhase,
+  GpoScriptsSettings,
   GpoSecurityPolicySettings,
 } from '../src/types.ts';
 
@@ -32,6 +36,8 @@ const CODE_TO_REG_TYPE: Record<number, GpoRegistryValueType> = {
 export const CSE_MACHINE_REGISTRY = '[{35378EAC-683F-11D2-A89A-00C04FBBCFA2}{D02B1F72-3407-48AE-BA88-E8213C6761F1}]';
 export const CSE_USER_REGISTRY = '[{35378EAC-683F-11D2-A89A-00C04FBBCFA2}{D02B1F73-3407-48AE-BA88-E8213C6761F1}]';
 export const CSE_MACHINE_SECURITY = '[{827D319E-6EAC-11D2-A4EA-00C04F79F83A}{803E14A0-B4FB-11D0-A0D0-00A0C90F574B}]';
+export const CSE_MACHINE_SCRIPTS = '[{42B5FAAE-6536-11D2-AE5A-0000F87571E3}{40B6664F-4972-11D1-A7CA-0000F87571E3}]';
+export const CSE_USER_SCRIPTS = '[{42B5FAAE-6536-11D2-AE5A-0000F87571E3}{40B66650-4972-11D1-A7CA-0000F87571E3}]';
 
 export function makeRegistryEntryId(scope: GpoPolicyScope, key: string, valueName: string): string {
   return `reg-${crypto.createHash('sha1').update(`${scope}:${key.toLowerCase()}:${valueName.toLowerCase()}`).digest('hex').slice(0, 10)}`;
@@ -588,3 +594,249 @@ export function mergeExtensionNames(existing: string | null | undefined, addPair
     .map(([, val]) => val)
     .join('');
 }
+
+// ---------------------------------------------------------------------------
+// GPO Scripts (scripts.ini & psscripts.ini — UTF-16LE with BOM)
+// ---------------------------------------------------------------------------
+
+function makeScriptEntryId(scope: GpoPolicyScope, phase: GpoScriptPhase, engine: GpoScriptEngine, order: number, cmd: string): string {
+  return `scr-${crypto.createHash('sha1').update(`${scope}:${phase}:${engine}:${order}:${cmd.toLowerCase()}`).digest('hex').slice(0, 10)}`;
+}
+
+function sectionNameForPhase(phase: GpoScriptPhase): string {
+  if (phase === 'startup') return 'Startup';
+  if (phase === 'shutdown') return 'Shutdown';
+  if (phase === 'logon') return 'Logon';
+  return 'Logoff';
+}
+
+export function parseGpoScriptsIni(
+  buf: Buffer,
+  scope: GpoPolicyScope,
+  engine: GpoScriptEngine
+): { entries: GpoScriptEntry[]; psFirst: boolean | null } {
+  const text = decodeInfBuffer(buf);
+  const parsed = parseInfStructure(text);
+  const allowedPhases: GpoScriptPhase[] =
+    scope === 'computer' ? ['startup', 'shutdown'] : ['logon', 'logoff'];
+
+  const entries: GpoScriptEntry[] = [];
+  let psFirst: boolean | null = null;
+
+  for (const secName of parsed.sectionOrder) {
+    const lowerSec = secName.toLowerCase();
+    const lines = parsed.sections.get(secName) || [];
+
+    if (lowerSec === 'scriptsconfig') {
+      let startVal: boolean | null = null;
+      let endVal: boolean | null = null;
+      for (const ln of lines) {
+        if (!ln.key) continue;
+        const lk = ln.key.toLowerCase();
+        const v = (ln.value || '').trim().toLowerCase();
+        const parsedBool = v === 'true' || v === '1' ? true : v === 'false' || v === '0' ? false : null;
+        if (lk === 'startexecutepsfirst' && parsedBool !== null) {
+          startVal = parsedBool;
+        } else if (lk === 'endexecutepsfirst' && parsedBool !== null) {
+          endVal = parsedBool;
+        }
+      }
+      psFirst = startVal !== null ? startVal : endVal;
+      continue;
+    }
+
+    const phase = allowedPhases.find((p) => p === lowerSec);
+    if (!phase) continue;
+
+    const indexed = new Map<number, { command: string; parameters: string }>();
+    for (const ln of lines) {
+      if (!ln.key) continue;
+      const m = ln.key.match(/^(\d+)(CmdLine|Parameters)$/i);
+      if (!m) continue;
+      const idx = parseInt(m[1], 10);
+      const field = m[2].toLowerCase();
+      const rec = indexed.get(idx) || { command: '', parameters: '' };
+      if (field === 'cmdline') rec.command = ln.value ?? '';
+      else rec.parameters = ln.value ?? '';
+      indexed.set(idx, rec);
+    }
+
+    const sortedIndices = Array.from(indexed.keys()).sort((a, b) => a - b);
+    let order = 0;
+    for (const idx of sortedIndices) {
+      const rec = indexed.get(idx)!;
+      if (!rec.command.trim()) continue;
+      entries.push({
+        id: makeScriptEntryId(scope, phase, engine, order, rec.command),
+        scope,
+        phase,
+        engine,
+        command: rec.command,
+        parameters: rec.parameters,
+        order,
+      });
+      order += 1;
+    }
+  }
+
+  return { entries, psFirst };
+}
+
+export function serializeGpoScriptsIni(
+  existingBuf: Buffer | null,
+  scope: GpoPolicyScope,
+  engine: GpoScriptEngine,
+  allEntries: GpoScriptEntry[],
+  psFirst?: boolean | null
+): Buffer {
+  const existingText = existingBuf ? decodeInfBuffer(existingBuf) : '';
+  const parsed: ParsedInf = existingText
+    ? parseInfStructure(existingText)
+    : { sections: new Map(), sectionOrder: [] };
+
+  const phases: GpoScriptPhase[] =
+    scope === 'computer' ? ['startup', 'shutdown'] : ['logon', 'logoff'];
+
+  for (const phase of phases) {
+    const secName = sectionNameForPhase(phase);
+    const existingSec = parsed.sectionOrder.find((s) => s.toLowerCase() === phase);
+    const targetSec = existingSec || secName;
+    const phaseEntries = allEntries
+      .filter((e) => e.scope === scope && e.phase === phase && e.engine === engine)
+      .sort((a, b) => a.order - b.order);
+
+    const newLines: Array<{ rawLine: string; key?: string; value?: string }> = [];
+    phaseEntries.forEach((e, idx) => {
+      newLines.push({
+        rawLine: `${idx}CmdLine=${e.command}`,
+        key: `${idx}CmdLine`,
+        value: e.command,
+      });
+      newLines.push({
+        rawLine: `${idx}Parameters=${e.parameters || ''}`,
+        key: `${idx}Parameters`,
+        value: e.parameters || '',
+      });
+    });
+
+    if (newLines.length > 0) {
+      if (!parsed.sections.has(targetSec)) {
+        parsed.sectionOrder.push(targetSec);
+      }
+      parsed.sections.set(targetSec, newLines);
+    } else if (existingSec) {
+      parsed.sections.delete(existingSec);
+      const idx = parsed.sectionOrder.indexOf(existingSec);
+      if (idx >= 0) parsed.sectionOrder.splice(idx, 1);
+    }
+  }
+
+  // Update [ScriptsConfig] on psscripts.ini when psFirst is explicitly specified
+  if (engine === 'powershell' && psFirst !== undefined) {
+    const existingCfg = parsed.sectionOrder.find((s) => s.toLowerCase() === 'scriptsconfig');
+    const cfgName = existingCfg || 'ScriptsConfig';
+    const cfgLines = parsed.sections.get(cfgName) || [];
+    const setCfgKey = (key: string, val: string | null) => {
+      const idx = cfgLines.findIndex((l) => l.key?.toLowerCase() === key.toLowerCase());
+      if (val === null) {
+        if (idx >= 0) cfgLines.splice(idx, 1);
+        return;
+      }
+      const line = { rawLine: `${key}=${val}`, key, value: val };
+      if (idx >= 0) cfgLines[idx] = line;
+      else cfgLines.push(line);
+    };
+    const strVal = psFirst === null ? null : psFirst ? 'true' : 'false';
+    setCfgKey('StartExecutePSFirst', strVal);
+    if (cfgLines.length > 0) {
+      if (!parsed.sections.has(cfgName)) parsed.sectionOrder.push(cfgName);
+      parsed.sections.set(cfgName, cfgLines);
+    } else if (existingCfg) {
+      parsed.sections.delete(existingCfg);
+      const idx = parsed.sectionOrder.indexOf(existingCfg);
+      if (idx >= 0) parsed.sectionOrder.splice(idx, 1);
+    }
+  }
+
+  const outLines: string[] = [];
+  for (const secName of parsed.sectionOrder) {
+    const lines = parsed.sections.get(secName) || [];
+    if (lines.length === 0) continue;
+    outLines.push(`[${secName}]`);
+    for (const ln of lines) {
+      outLines.push(ln.key !== undefined ? `${ln.key}=${ln.value ?? ''}` : ln.rawLine);
+    }
+  }
+
+  const content = outLines.length > 0 ? `${outLines.join('\r\n')}\r\n` : '';
+  return Buffer.concat([Buffer.from([0xff, 0xfe]), Buffer.from(content, 'utf16le')]);
+}
+
+export function validateGpoScripts(raw: unknown): GpoScriptsSettings {
+  if (!raw || typeof raw !== 'object') {
+    return { entries: [] };
+  }
+  const rec = raw as Record<string, unknown>;
+  const rawEntries = Array.isArray(rec.entries) ? rec.entries : [];
+  if (rawEntries.length > 100) {
+    throw new Error('A GPO cannot contain more than 100 script definitions.');
+  }
+
+  const validPhases = new Set<GpoScriptPhase>(['startup', 'shutdown', 'logon', 'logoff']);
+  const out: GpoScriptEntry[] = [];
+  const phaseCounts = new Map<string, number>();
+
+  for (const item of rawEntries) {
+    if (!item || typeof item !== 'object') continue;
+    const e = item as Record<string, unknown>;
+    const scope: GpoPolicyScope = e.scope === 'user' ? 'user' : 'computer';
+    const rawPhase = String(e.phase ?? '').toLowerCase() as GpoScriptPhase;
+    const phase: GpoScriptPhase = validPhases.has(rawPhase)
+      ? rawPhase
+      : scope === 'computer'
+        ? 'startup'
+        : 'logon';
+    if (scope === 'computer' && phase !== 'startup' && phase !== 'shutdown') {
+      throw new Error(`Invalid computer script phase "${phase}".`);
+    }
+    if (scope === 'user' && phase !== 'logon' && phase !== 'logoff') {
+      throw new Error(`Invalid user script phase "${phase}".`);
+    }
+    const engine: GpoScriptEngine = e.engine === 'classic' ? 'classic' : 'powershell';
+    const command = String(e.command ?? '').trim();
+    const parameters = String(e.parameters ?? '');
+    if (!command || command.length > 1024 || /[\0\r\n]/.test(command)) {
+      throw new Error('Script command is required and cannot contain newlines or exceed 1024 characters.');
+    }
+    if (parameters.length > 2048 || /[\0\r\n]/.test(parameters)) {
+      throw new Error('Script parameters cannot contain newlines or exceed 2048 characters.');
+    }
+
+    const bucketKey = `${scope}:${phase}:${engine}`;
+    const order = phaseCounts.get(bucketKey) || 0;
+    phaseCounts.set(bucketKey, order + 1);
+
+    out.push({
+      id: makeScriptEntryId(scope, phase, engine, order, command),
+      scope,
+      phase,
+      engine,
+      command,
+      parameters,
+      order,
+    });
+  }
+
+  const parseOptBool = (val: unknown): boolean | null | undefined => {
+    if (val === undefined) return undefined;
+    if (val === null || val === '') return null;
+    return Boolean(val);
+  };
+
+  return {
+    entries: out,
+    computerPsFirst: parseOptBool(rec.computerPsFirst),
+    userPsFirst: parseOptBool(rec.userPsFirst),
+  };
+}
+

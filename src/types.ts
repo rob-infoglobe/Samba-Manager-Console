@@ -528,6 +528,26 @@ export interface GpoSecurityPolicySettings {
   ticketValidateClient?: boolean | null;
 }
 
+export type GpoScriptEngine = 'powershell' | 'classic';
+export type GpoScriptPhase = 'startup' | 'shutdown' | 'logon' | 'logoff';
+
+export interface GpoScriptEntry {
+  id: string;
+  scope: GpoPolicyScope;
+  phase: GpoScriptPhase;
+  engine: GpoScriptEngine;
+  command: string;
+  parameters: string;
+  order: number;
+  fileExists?: boolean;
+}
+
+export interface GpoScriptsSettings {
+  entries: GpoScriptEntry[];
+  computerPsFirst?: boolean | null;
+  userPsFirst?: boolean | null;
+}
+
 export interface GpoSettingsDocument {
   gpoId: string;
   displayName: string;
@@ -537,12 +557,17 @@ export interface GpoSettingsDocument {
   userPolicies: GpoRegistryEntry[];
   securityPolicy: GpoSecurityPolicySettings;
   extraInfSections: string[]; // preserved non-managed section names in GptTmpl.inf
+  scripts?: GpoScriptsSettings;
   source: 'sysvol' | 'simulator';
   sysvolFiles: {
     gptIni: boolean;
     machineRegistryPol: boolean;
     userRegistryPol: boolean;
     gptTmplInf: boolean;
+    machineScriptsIni?: boolean;
+    machinePsScriptsIni?: boolean;
+    userScriptsIni?: boolean;
+    userPsScriptsIni?: boolean;
   };
 }
 
