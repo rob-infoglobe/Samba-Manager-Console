@@ -318,7 +318,12 @@ export default function App() {
         ) : activeView === 'ous' && isDomainActive ? (
           <OuTreeView user={user} onNotify={showToast} />
         ) : activeView === 'gpo' && status.role === 'ad_dc' ? (
-          <GroupPolicyView status={status} user={user} onNotify={showToast} />
+          <GroupPolicyView
+            status={status}
+            user={user}
+            onNotify={showToast}
+            onOpenPolicyDefs={() => setActiveView('policy')}
+          />
         ) : activeView === 'policy' && status.role === 'ad_dc' ? (
           <PolicySysvolView status={status} user={user} onNotify={showToast} />
         ) : activeView === 'access' && isDomainActive && (user.role === 'root' || user.capabilities.manageAccessControl) ? (

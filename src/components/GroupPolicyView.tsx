@@ -5,6 +5,7 @@ import {
   ArrowUp,
   FolderTree,
   Link2,
+  Maximize2,
   Plus,
   RefreshCw,
   Shield,
@@ -23,6 +24,7 @@ import type {
 } from '../types.ts';
 import { apiFetch, formatDateTime, formatRelativeTime } from '../api.ts';
 import { GpoSettingsEditor } from './GpoSettingsEditor.tsx';
+import { GroupPolicyEditorView } from './GroupPolicyEditorView.tsx';
 import {
   Button,
   CommandPreview,
@@ -77,10 +79,12 @@ export function GroupPolicyView({
   status,
   user,
   onNotify,
+  onOpenPolicyDefs,
 }: {
   status: SystemStatus;
   user: AuthUser;
   onNotify: (msg: string) => void;
+  onOpenPolicyDefs?: () => void;
 }) {
   const canManage =
     user.role === 'root' ||
@@ -106,6 +110,9 @@ export function GroupPolicyView({
   const [newLinkContainer, setNewLinkContainer] = useState('');
   const [newLinkEnforced, setNewLinkEnforced] = useState(false);
   const [newLinkEnabled, setNewLinkEnabled] = useState(true);
+
+  // Full-page dual-pane ADMX editor
+  const [editingFullGpoId, setEditingFullGpoId] = useState<string | null>(null);
 
   // Edit drawer
   const [selectedGpoId, setSelectedGpoId] = useState<string | null>(null);
@@ -165,6 +172,11 @@ export function GroupPolicyView({
   const selectedGpo = useMemo(
     () => data?.gpos.find((g) => g.id === selectedGpoId) || null,
     [data, selectedGpoId]
+  );
+
+  const editingFullGpo = useMemo(
+    () => data?.gpos.find((g) => g.id === editingFullGpoId) || null,
+    [data, editingFullGpoId]
   );
 
   useEffect(() => {
@@ -544,6 +556,19 @@ export function GroupPolicyView({
     );
   }
 
+  if (editingFullGpo) {
+    return (
+      <GroupPolicyEditorView
+        gpo={editingFullGpo}
+        canManage={canManage}
+        onBack={() => setEditingFullGpoId(null)}
+        onSaved={loadGpos}
+        onNotify={onNotify}
+        onOpenPolicyDefs={onOpenPolicyDefs}
+      />
+    );
+  }
+
   return (
     <div className="space-y-6">
       <div className="flex flex-wrap items-start justify-between gap-4">
@@ -688,7 +713,11 @@ export function GroupPolicyView({
                           </td>
                           <td className="px-5 py-3 text-right whitespace-nowrap">
                             <div className="inline-flex items-center gap-1.5">
-                              <Button variant="secondary" size="sm" onClick={() => openGpoDrawer(gpo, 'settings')}>
+                              <Button
+                                variant="secondary"
+                                size="sm"
+                                onClick={() => setEditingFullGpoId(gpo.id)}
+                              >
                                 Edit Settings
                               </Button>
                               <Button variant="ghost" size="sm" onClick={() => openGpoDrawer(gpo, 'general')}>
@@ -1161,23 +1190,42 @@ export function GroupPolicyView({
                 />
               </form>
             ) : drawerTab === 'settings' ? (
-              <GpoSettingsEditor
-                gpoId={selectedGpo.id}
-                settings={gpoSettings}
-                loading={settingsLoading}
-                canManage={canManage}
-                dirty={settingsDirty}
-                onChange={(next, scopeChanged) => {
-                  setGpoSettings(next);
-                  setSettingsDirty(true);
-                  if (scopeChanged === 'computer' || scopeChanged === 'both') {
-                    setSettingsComputerChanged(true);
-                  }
-                  if (scopeChanged === 'user' || scopeChanged === 'both') {
-                    setSettingsUserChanged(true);
-                  }
-                }}
-              />
+              <div className="space-y-4">
+                <div className="flex items-center justify-between gap-3 rounded-md border border-[#E2E8F0] bg-[#F9FAFB] px-3.5 py-2.5">
+                  <p className="text-xs text-[#475569]">
+                    Browse ADMX templates in a full-page tree with 3-state editing and help text.
+                  </p>
+                  <Button
+                    variant="secondary"
+                    size="sm"
+                    onClick={() => {
+                      const id = selectedGpo.id;
+                      setSelectedGpoId(null);
+                      setEditingFullGpoId(id);
+                    }}
+                  >
+                    <Maximize2 className="h-3.5 w-3.5" />
+                    Open Policy Editor
+                  </Button>
+                </div>
+                <GpoSettingsEditor
+                  gpoId={selectedGpo.id}
+                  settings={gpoSettings}
+                  loading={settingsLoading}
+                  canManage={canManage}
+                  dirty={settingsDirty}
+                  onChange={(next, scopeChanged) => {
+                    setGpoSettings(next);
+                    setSettingsDirty(true);
+                    if (scopeChanged === 'computer' || scopeChanged === 'both') {
+                      setSettingsComputerChanged(true);
+                    }
+                    if (scopeChanged === 'user' || scopeChanged === 'both') {
+                      setSettingsUserChanged(true);
+                    }
+                  }}
+                />
+              </div>
             ) : drawerTab === 'links' ? (
               <div className="space-y-5">
                 {canManage ? (

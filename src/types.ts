@@ -546,4 +546,147 @@ export interface GpoSettingsDocument {
   };
 }
 
+export type AdmxRegistryValue =
+  | { type: 'decimal'; value: string }
+  | { type: 'string'; value: string }
+  | { type: 'delete' }
+  | { type: 'none' };
 
+export interface AdmxListItem {
+  key: string;
+  valueName: string;
+  value: AdmxRegistryValue;
+}
+
+export interface AdmxEnumItem {
+  displayName: string;
+  value: AdmxRegistryValue;
+  valueList?: AdmxListItem[];
+}
+
+export type AdmxElement =
+  | {
+      kind: 'boolean';
+      id: string;
+      valueName: string;
+      key?: string;
+      label: string;
+      required?: boolean;
+      defaultChecked?: boolean;
+      trueValue?: AdmxRegistryValue;
+      falseValue?: AdmxRegistryValue;
+      trueList?: AdmxListItem[];
+      falseList?: AdmxListItem[];
+    }
+  | {
+      kind: 'decimal';
+      id: string;
+      valueName: string;
+      key?: string;
+      label: string;
+      required?: boolean;
+      minValue?: number;
+      maxValue?: number;
+      defaultValue?: number;
+      spinStep?: number;
+      soft?: boolean;
+      storeAsText?: boolean;
+    }
+  | {
+      kind: 'longDecimal';
+      id: string;
+      valueName: string;
+      key?: string;
+      label: string;
+      required?: boolean;
+      minValue?: number;
+      maxValue?: number;
+      defaultValue?: number;
+      spinStep?: number;
+      soft?: boolean;
+      storeAsText?: boolean;
+    }
+  | {
+      kind: 'text';
+      id: string;
+      valueName: string;
+      key?: string;
+      label: string;
+      required?: boolean;
+      maxLength?: number;
+      defaultValue?: string;
+      expandable?: boolean;
+      soft?: boolean;
+    }
+  | {
+      kind: 'multiText';
+      id: string;
+      valueName: string;
+      key?: string;
+      label: string;
+      required?: boolean;
+      maxLength?: number;
+      defaultValue?: string[];
+      soft?: boolean;
+    }
+  | {
+      kind: 'enum';
+      id: string;
+      valueName: string;
+      key?: string;
+      label: string;
+      required?: boolean;
+      defaultIndex?: number;
+      items: AdmxEnumItem[];
+    }
+  | {
+      kind: 'list';
+      id: string;
+      key: string;
+      label: string;
+      required?: boolean;
+      valuePrefix?: string;
+      explicitValue?: boolean;
+      additive?: boolean;
+      expandable?: boolean;
+    };
+
+export interface AdmxCategory {
+  id: string;
+  name: string;
+  parentId: string | null;
+  displayName: string;
+  explainText: string;
+  sourceFile: string;
+}
+
+export interface AdmxPolicyDefinition {
+  id: string;
+  name: string;
+  namespace: string;
+  policyClass: 'Machine' | 'User' | 'Both';
+  categoryId: string;
+  displayName: string;
+  explainText: string;
+  supportedOn: string;
+  sourceFile: string;
+  key: string;
+  valueName?: string;
+  enabledValue?: AdmxRegistryValue;
+  disabledValue?: AdmxRegistryValue;
+  enabledList?: AdmxListItem[];
+  disabledList?: AdmxListItem[];
+  elements: AdmxElement[];
+}
+
+export interface AdmxTemplateCatalog {
+  source: 'sysvol' | 'simulator';
+  targetDir: string;
+  availableLanguages: string[];
+  selectedLanguage: string;
+  categories: AdmxCategory[];
+  policies: AdmxPolicyDefinition[];
+  warnings: string[];
+  fileCount: number;
+  loadedAt: string;
+}

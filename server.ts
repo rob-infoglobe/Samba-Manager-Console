@@ -55,6 +55,11 @@ import {
   validateSecurityPolicySettings,
 } from './server/gpoSettings.ts';
 import {
+  buildSimulatorAdmxCatalog,
+  clearAdmxCatalogCache,
+  loadLiveAdmxCatalog,
+} from './server/admxCatalog.ts';
+import {
   addLiveGpoSecurityAce,
   applyLdifModify,
   authenticateLiveAdUser,
@@ -4181,6 +4186,31 @@ app.post('/api/ad/gpos/:gpoId/backup', requireAuth, requireGpoManage, async (req
   }
 });
 
+// Load parsed ADMX/ADML templates for the full-page Group Policy Management Editor
+app.get('/api/ad/gpos/templates', requireAuth, async (req, res) => {
+  try {
+    const system = await inspectSystemStatus();
+    assertValid(system.role === 'ad_dc', 'Group Policy templates require an Active Directory Domain Controller.');
+    const rawLang = typeof req.query.language === 'string' ? cleanText(req.query.language, 32) : '';
+    const requestedLanguage = rawLang && /^[a-z]{2,3}(-[A-Za-z0-9]{2,8})*$/i.test(rawLang) ? rawLang : undefined;
+
+    if (system.mode === 'live') {
+      const targetDir = resolveLiveAdmxTargetDir(system.realm);
+      const catalog = loadLiveAdmxCatalog(targetDir, requestedLanguage);
+      res.json(catalog);
+      return;
+    }
+
+    store.ensureSimulatorPolicySeed();
+    const realmLower = (system.realm || 'corp.example.com').toLowerCase();
+    const targetDir = `/var/lib/samba/sysvol/${realmLower}/Policies/PolicyDefinitions`;
+    const catalog = buildSimulatorAdmxCatalog(targetDir, requestedLanguage, true);
+    res.json(catalog);
+  } catch (err) {
+    sendError(res, err);
+  }
+});
+
 // Read actual GPO policy settings (Registry.pol Computer/User + GptTmpl.inf Security/Kerberos)
 app.get('/api/ad/gpos/:gpoId/settings', requireAuth, async (req, res) => {
   try {
@@ -4933,6 +4963,7 @@ app.post('/api/policy/admx/import', requireAuth, requirePolicyAccess, async (req
         stdout: `Target: ${staged.result.targetDir}\nLanguage: ${selectedLanguage}\nBackup saved: ${backupDir}`,
       })
     );
+    clearAdmxCatalogCache();
     res.json({ record, audit });
   } catch (err) {
     sendError(res, err);
@@ -4996,6 +5027,7 @@ app.post('/api/policy/admx/restore/:backupId', requireAuth, requirePolicyAccess,
         stdout: `Rolled back ${record.files.length} file changes.`,
       })
     );
+    clearAdmxCatalogCache();
     res.json({ record, audit });
   } catch (err) {
     sendError(res, err);
