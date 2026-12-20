@@ -373,6 +373,97 @@ export function GroupPolicyEditorView({
     }
   }, [listedPolicies, selectedNode.kind, search]); // eslint-disable-line react-hooks/exhaustive-deps
 
+  const configuredMode = stateFilter === 'configured';
+
+  const buildConfiguredExpandedSet = useCallback((): Set<string> => {
+    const next = new Set<string>();
+    const visitTree = (scope: GpoPolicyScope, nodes: AdmxCategoryTreeNode[]) => {
+      for (const n of nodes) {
+        if (n.configuredCount > 0) {
+          next.add(`cat:${scope}:${n.id}`);
+          visitTree(scope, n.children);
+        }
+      }
+    };
+
+    visitTree('computer', computerTree.roots);
+    visitTree('user', userTree.roots);
+
+    if (computerTree.totalConfigured > 0) next.add('admx:computer');
+    if (userTree.totalConfigured > 0) next.add('admx:user');
+
+    const compTotal = computerTree.totalConfigured + unmappedComputer.length + activeSecurityCount;
+    const userTotal = userTree.totalConfigured + unmappedUser.length;
+    if (compTotal > 0) next.add('scope:computer');
+    if (userTotal > 0) next.add('scope:user');
+
+    return next;
+  }, [
+    computerTree,
+    userTree,
+    unmappedComputer.length,
+    unmappedUser.length,
+    activeSecurityCount,
+  ]);
+
+  const handleFilterChange = useCallback(
+    (next: StateFilter) => {
+      setStateFilter(next);
+      if (next !== 'configured') return;
+
+      setExpandedNodes(buildConfiguredExpandedSet());
+
+      // Jump straight to a node with configured settings if the current node has none
+      const nodeHasConfigured = (): boolean => {
+        if (selectedNode.kind === 'security') return activeSecurityCount > 0;
+        if (selectedNode.kind === 'custom_registry') {
+          return (selectedNode.scope === 'computer' ? unmappedComputer.length : unmappedUser.length) > 0;
+        }
+        if (selectedNode.kind === 'admx_root') {
+          return (selectedNode.scope === 'computer' ? computerTree.totalConfigured : userTree.totalConfigured) > 0;
+        }
+        const tree = selectedNode.scope === 'computer' ? computerTree : userTree;
+        return (tree.nodeMap.get(selectedNode.categoryId)?.configuredCount || 0) > 0;
+      };
+
+      if (!nodeHasConfigured()) {
+        if (computerTree.totalConfigured > 0) {
+          setSelectedNode({ kind: 'admx_root', scope: 'computer' });
+        } else if (userTree.totalConfigured > 0) {
+          setSelectedNode({ kind: 'admx_root', scope: 'user' });
+        } else if (activeSecurityCount > 0) {
+          setSelectedNode({ kind: 'security' });
+        } else if (unmappedComputer.length > 0) {
+          setSelectedNode({ kind: 'custom_registry', scope: 'computer' });
+        } else if (unmappedUser.length > 0) {
+          setSelectedNode({ kind: 'custom_registry', scope: 'user' });
+        }
+      }
+    },
+    [
+      buildConfiguredExpandedSet,
+      selectedNode,
+      activeSecurityCount,
+      unmappedComputer.length,
+      unmappedUser.length,
+      computerTree,
+      userTree,
+    ]
+  );
+
+  const lastConfiguredLoadKey = useRef<string>('');
+  useEffect(() => {
+    if (!configuredMode) {
+      lastConfiguredLoadKey.current = '';
+      return;
+    }
+    if (loadingCatalog || loadingSettings) return;
+    const syncKey = `${catalog?.loadedAt || ''}:${settings?.gpoId || ''}`;
+    if (lastConfiguredLoadKey.current === syncKey) return;
+    lastConfiguredLoadKey.current = syncKey;
+    setExpandedNodes(buildConfiguredExpandedSet());
+  }, [configuredMode, loadingCatalog, loadingSettings, catalog?.loadedAt, settings?.gpoId, buildConfiguredExpandedSet]);
+
   const toggleExpand = (id: string) => {
     setExpandedNodes((prev) => {
       const next = new Set(prev);
@@ -613,8 +704,9 @@ export function GroupPolicyEditorView({
     else setComputerChanged(true);
   };
 
-  const renderCategoryNodes = (scope: GpoPolicyScope, nodes: AdmxCategoryTreeNode[], depth = 0) =>
-    nodes.map((node) => {
+  const renderCategoryNodes = (scope: GpoPolicyScope, nodes: AdmxCategoryTreeNode[], depth = 0) => {
+    const stateMap = scope === 'computer' ? computerTree.stateMap : userTree.stateMap;
+    return nodes.map((node) => {
       const expandId = `cat:${scope}:${node.id}`;
       const isExpanded = expandedNodes.has(expandId);
       const isSelected =
@@ -622,13 +714,35 @@ export function GroupPolicyEditorView({
         selectedNode.scope === scope &&
         selectedNode.categoryId === node.id;
       const hasChildren = node.children.length > 0;
+      const hasConfigured = node.configuredCount > 0;
+      const hasDirectConfigured = node.directPolicies.some((p) => {
+        const s = stateMap.get(p.id)?.state;
+        return s && s !== 'not_configured';
+      });
+
+      const rowCls = isSelected
+        ? 'bg-[#EBF4FF] text-[#0052A3] font-semibold'
+        : configuredMode
+          ? hasDirectConfigured
+            ? 'bg-[#F0F7FF] text-[#0F172A] font-semibold hover:bg-[#EBF4FF]'
+            : hasConfigured
+              ? 'text-[#1E293B] font-medium hover:bg-[#F1F5F9]'
+              : 'text-[#94A3B8] hover:bg-[#F1F5F9]'
+          : hasDirectConfigured
+            ? 'text-[#0F172A] font-medium hover:bg-[#F1F5F9]'
+            : 'text-[#334155] hover:bg-[#F1F5F9]';
+
+      const iconCls =
+        hasConfigured || isSelected || isExpanded
+          ? 'h-3.5 w-3.5 shrink-0 text-[#0066CC]'
+          : configuredMode
+            ? 'h-3.5 w-3.5 shrink-0 text-[#CBD5E1]'
+            : 'h-3.5 w-3.5 shrink-0 text-[#64748B]';
 
       return (
         <div key={expandId}>
           <div
-            className={`group flex items-center gap-1 pr-2 rounded-md text-xs transition-colors ${
-              isSelected ? 'bg-[#EBF4FF] text-[#0052A3] font-medium' : 'text-[#334155] hover:bg-[#F1F5F9]'
-            }`}
+            className={`group flex items-center gap-1 pr-2 rounded-md text-xs transition-colors ${rowCls}`}
             style={{ paddingLeft: `${depth * 12 + 20}px` }}
           >
             {hasChildren ? (
@@ -638,7 +752,9 @@ export function GroupPolicyEditorView({
                   e.stopPropagation();
                   toggleExpand(expandId);
                 }}
-                className="p-1 text-[#64748B] hover:text-[#0F172A] cursor-pointer shrink-0"
+                className={`p-1 hover:text-[#0F172A] cursor-pointer shrink-0 ${
+                  configuredMode && !hasConfigured ? 'text-[#CBD5E1]' : 'text-[#64748B]'
+                }`}
                 aria-label={isExpanded ? `Collapse ${node.displayName}` : `Expand ${node.displayName}`}
               >
                 {isExpanded ? <ChevronDown className="h-3.5 w-3.5" /> : <ChevronRight className="h-3.5 w-3.5" />}
@@ -656,13 +772,13 @@ export function GroupPolicyEditorView({
               className="flex flex-1 items-center gap-1.5 py-1.5 min-w-0 text-left cursor-pointer"
             >
               {isSelected || isExpanded ? (
-                <FolderOpen className="h-3.5 w-3.5 shrink-0 text-[#0066CC]" />
+                <FolderOpen className={iconCls} />
               ) : (
-                <Folder className="h-3.5 w-3.5 shrink-0 text-[#64748B]" />
+                <Folder className={iconCls} />
               )}
               <span className="truncate flex-1">{node.displayName}</span>
-              {node.configuredCount > 0 ? (
-                <span className="font-mono text-[11px] tabular-nums text-[#0052A3] shrink-0">
+              {hasConfigured ? (
+                <span className="font-mono text-[11px] tabular-nums font-semibold text-[#0052A3] shrink-0">
                   {node.configuredCount}
                 </span>
               ) : null}
@@ -672,6 +788,7 @@ export function GroupPolicyEditorView({
         </div>
       );
     });
+  };
 
   const renderElementControl = (el: AdmxElement, disabled: boolean) => {
     const val = draftElementValues[el.id];
@@ -925,7 +1042,7 @@ export function GroupPolicyEditorView({
               <button
                 key={f.id}
                 type="button"
-                onClick={() => setStateFilter(f.id)}
+                onClick={() => handleFilterChange(f.id)}
                 className={`px-2.5 py-1 rounded font-medium cursor-pointer whitespace-nowrap ${
                   stateFilter === f.id
                     ? 'bg-[#0066CC] text-white'
@@ -965,7 +1082,7 @@ export function GroupPolicyEditorView({
                   size="sm"
                   onClick={() => {
                     setSearch('');
-                    setStateFilter('all');
+                    handleFilterChange('all');
                   }}
                 >
                   Clear Filters
@@ -1698,31 +1815,71 @@ export function GroupPolicyEditorView({
       {/* Dual-Pane Editor Frame */}
       <div className="grid grid-cols-1 lg:grid-cols-[276px_minmax(0,1fr)] rounded-lg border border-[#E2E8F0] bg-white overflow-hidden min-h-[620px]">
         {/* Left Pane: Unified Tree */}
-        <aside className="border-b lg:border-b-0 lg:border-r border-[#E2E8F0] bg-[#F9FAFB] p-2.5 overflow-y-auto max-h-[340px] lg:max-h-[calc(100vh-200px)] space-y-1">
+        <aside className="border-b lg:border-b-0 lg:border-r border-[#E2E8F0] bg-[#F9FAFB] flex flex-col max-h-[340px] lg:max-h-[calc(100vh-200px)]">
+          <div className="flex items-center justify-between gap-2 px-3 py-2 border-b border-[#E2E8F0]">
+            <span className="text-[11px] font-semibold uppercase tracking-wider text-[#64748B]">
+              Policy Tree
+            </span>
+            <div className="inline-flex items-center rounded border border-[#E2E8F0] bg-white p-0.5 text-[11px]">
+              <button
+                type="button"
+                onClick={() => handleFilterChange('all')}
+                className={`px-2 py-0.5 rounded font-medium cursor-pointer whitespace-nowrap ${
+                  !configuredMode ? 'bg-[#0066CC] text-white' : 'text-[#475569] hover:text-[#0F172A]'
+                }`}
+              >
+                All
+              </button>
+              <button
+                type="button"
+                onClick={() => handleFilterChange('configured')}
+                className={`px-2 py-0.5 rounded font-medium cursor-pointer whitespace-nowrap ${
+                  configuredMode ? 'bg-[#0066CC] text-white' : 'text-[#475569] hover:text-[#0F172A]'
+                }`}
+              >
+                Configured
+              </button>
+            </div>
+          </div>
+
+          <div className="p-2.5 overflow-y-auto flex-1 space-y-1">
           {(['computer', 'user'] as const).map((scope) => {
             const isExpanded = expandedNodes.has(`scope:${scope}`);
             const admxExpanded = expandedNodes.has(`admx:${scope}`);
             const tree = scope === 'computer' ? computerTree : userTree;
             const unmapped = scope === 'computer' ? unmappedComputer : unmappedUser;
+            const scopeConfiguredTotal =
+              tree.totalConfigured + unmapped.length + (scope === 'computer' ? activeSecurityCount : 0);
 
             return (
               <div key={scope} className="space-y-0.5">
                 <button
                   type="button"
                   onClick={() => toggleExpand(`scope:${scope}`)}
-                  className="w-full flex items-center gap-1.5 px-2 py-1.5 rounded-md text-xs font-semibold text-[#0F172A] hover:bg-[#F1F5F9] cursor-pointer text-left"
+                  className={`w-full flex items-center gap-1.5 px-2 py-1.5 rounded-md text-xs font-semibold hover:bg-[#F1F5F9] cursor-pointer text-left transition-colors ${
+                    configuredMode && scopeConfiguredTotal === 0
+                      ? 'text-[#94A3B8]'
+                      : 'text-[#0F172A]'
+                  }`}
                 >
                   {isExpanded ? (
-                    <ChevronDown className="h-3.5 w-3.5 text-[#64748B] shrink-0" />
+                    <ChevronDown className={`h-3.5 w-3.5 shrink-0 ${configuredMode && scopeConfiguredTotal === 0 ? 'text-[#CBD5E1]' : 'text-[#64748B]'}`} />
                   ) : (
-                    <ChevronRight className="h-3.5 w-3.5 text-[#64748B] shrink-0" />
+                    <ChevronRight className={`h-3.5 w-3.5 shrink-0 ${configuredMode && scopeConfiguredTotal === 0 ? 'text-[#CBD5E1]' : 'text-[#64748B]'}`} />
                   )}
                   {scope === 'computer' ? (
-                    <Monitor className="h-3.5 w-3.5 text-[#0066CC] shrink-0" />
+                    <Monitor className={`h-3.5 w-3.5 shrink-0 ${configuredMode && scopeConfiguredTotal === 0 ? 'text-[#CBD5E1]' : 'text-[#0066CC]'}`} />
                   ) : (
-                    <User className="h-3.5 w-3.5 text-[#0066CC] shrink-0" />
+                    <User className={`h-3.5 w-3.5 shrink-0 ${configuredMode && scopeConfiguredTotal === 0 ? 'text-[#CBD5E1]' : 'text-[#0066CC]'}`} />
                   )}
-                  <span>{scope === 'computer' ? 'Computer Configuration' : 'User Configuration'}</span>
+                  <span className="flex-1 truncate">
+                    {scope === 'computer' ? 'Computer Configuration' : 'User Configuration'}
+                  </span>
+                  {scopeConfiguredTotal > 0 ? (
+                    <span className="font-mono text-[11px] tabular-nums font-semibold text-[#0052A3] shrink-0">
+                      {scopeConfiguredTotal}
+                    </span>
+                  ) : null}
                 </button>
 
                 {isExpanded ? (
@@ -1736,14 +1893,26 @@ export function GroupPolicyEditorView({
                         }}
                         className={`w-full flex items-center gap-2 pl-7 pr-2.5 py-1.5 rounded-md text-xs cursor-pointer text-left transition-colors ${
                           selectedNode.kind === 'security'
-                            ? 'bg-[#EBF4FF] text-[#0052A3] font-medium'
-                            : 'text-[#334155] hover:bg-[#F1F5F9]'
+                            ? 'bg-[#EBF4FF] text-[#0052A3] font-semibold'
+                            : configuredMode
+                              ? activeSecurityCount > 0
+                                ? 'bg-[#F0F7FF] text-[#0F172A] font-semibold hover:bg-[#EBF4FF]'
+                                : 'text-[#94A3B8] hover:bg-[#F1F5F9]'
+                              : 'text-[#334155] hover:bg-[#F1F5F9]'
                         }`}
                       >
-                        <ShieldCheck className="h-3.5 w-3.5 shrink-0 text-[#475569]" />
+                        <ShieldCheck
+                          className={`h-3.5 w-3.5 shrink-0 ${
+                            activeSecurityCount > 0 || selectedNode.kind === 'security'
+                              ? 'text-[#0066CC]'
+                              : configuredMode
+                                ? 'text-[#CBD5E1]'
+                                : 'text-[#475569]'
+                          }`}
+                        />
                         <span className="flex-1 truncate">Security Settings</span>
                         {activeSecurityCount > 0 ? (
-                          <span className="font-mono text-[11px] tabular-nums text-[#0052A3]">
+                          <span className="font-mono text-[11px] tabular-nums font-semibold text-[#0052A3]">
                             {activeSecurityCount}
                           </span>
                         ) : null}
@@ -1755,15 +1924,21 @@ export function GroupPolicyEditorView({
                       <div
                         className={`flex items-center gap-1 pr-2 rounded-md text-xs transition-colors ${
                           selectedNode.kind === 'admx_root' && selectedNode.scope === scope
-                            ? 'bg-[#EBF4FF] text-[#0052A3] font-medium'
-                            : 'text-[#334155] hover:bg-[#F1F5F9]'
+                            ? 'bg-[#EBF4FF] text-[#0052A3] font-semibold'
+                            : configuredMode
+                              ? tree.totalConfigured > 0
+                                ? 'text-[#1E293B] font-medium hover:bg-[#F1F5F9]'
+                                : 'text-[#94A3B8] hover:bg-[#F1F5F9]'
+                              : 'text-[#334155] hover:bg-[#F1F5F9]'
                         }`}
                         style={{ paddingLeft: '14px' }}
                       >
                         <button
                           type="button"
                           onClick={() => toggleExpand(`admx:${scope}`)}
-                          className="p-1 text-[#64748B] hover:text-[#0F172A] cursor-pointer shrink-0"
+                          className={`p-1 hover:text-[#0F172A] cursor-pointer shrink-0 ${
+                            configuredMode && tree.totalConfigured === 0 ? 'text-[#CBD5E1]' : 'text-[#64748B]'
+                          }`}
                         >
                           {admxExpanded ? (
                             <ChevronDown className="h-3.5 w-3.5" />
@@ -1779,10 +1954,18 @@ export function GroupPolicyEditorView({
                           }}
                           className="flex flex-1 items-center gap-1.5 py-1.5 min-w-0 text-left cursor-pointer"
                         >
-                          <FolderOpen className="h-3.5 w-3.5 shrink-0 text-[#0066CC]" />
+                          <FolderOpen
+                            className={`h-3.5 w-3.5 shrink-0 ${
+                              tree.totalConfigured > 0 || (selectedNode.kind === 'admx_root' && selectedNode.scope === scope)
+                                ? 'text-[#0066CC]'
+                                : configuredMode
+                                  ? 'text-[#CBD5E1]'
+                                  : 'text-[#0066CC]'
+                            }`}
+                          />
                           <span className="flex-1 truncate">Administrative Templates</span>
                           {tree.totalConfigured > 0 ? (
-                            <span className="font-mono text-[11px] tabular-nums text-[#0052A3]">
+                            <span className="font-mono text-[11px] tabular-nums font-semibold text-[#0052A3]">
                               {tree.totalConfigured}
                             </span>
                           ) : null}
@@ -1804,14 +1987,26 @@ export function GroupPolicyEditorView({
                       }}
                       className={`w-full flex items-center gap-2 pl-7 pr-2.5 py-1.5 rounded-md text-xs cursor-pointer text-left transition-colors ${
                         selectedNode.kind === 'custom_registry' && selectedNode.scope === scope
-                          ? 'bg-[#EBF4FF] text-[#0052A3] font-medium'
-                          : 'text-[#334155] hover:bg-[#F1F5F9]'
+                          ? 'bg-[#EBF4FF] text-[#0052A3] font-semibold'
+                          : configuredMode
+                            ? unmapped.length > 0
+                              ? 'bg-[#F0F7FF] text-[#0F172A] font-semibold hover:bg-[#EBF4FF]'
+                              : 'text-[#94A3B8] hover:bg-[#F1F5F9]'
+                            : 'text-[#334155] hover:bg-[#F1F5F9]'
                       }`}
                     >
-                      <Database className="h-3.5 w-3.5 shrink-0 text-[#475569]" />
+                      <Database
+                        className={`h-3.5 w-3.5 shrink-0 ${
+                          unmapped.length > 0 || (selectedNode.kind === 'custom_registry' && selectedNode.scope === scope)
+                            ? 'text-[#0066CC]'
+                            : configuredMode
+                              ? 'text-[#CBD5E1]'
+                              : 'text-[#475569]'
+                        }`}
+                      />
                       <span className="flex-1 truncate">Custom Registry</span>
                       {unmapped.length > 0 ? (
-                        <span className="font-mono text-[11px] tabular-nums text-[#0052A3]">
+                        <span className="font-mono text-[11px] tabular-nums font-semibold text-[#0052A3]">
                           {unmapped.length}
                         </span>
                       ) : null}
@@ -1821,6 +2016,7 @@ export function GroupPolicyEditorView({
               </div>
             );
           })}
+          </div>
         </aside>
 
         {/* Right Pane: Dynamic Workspace */}
