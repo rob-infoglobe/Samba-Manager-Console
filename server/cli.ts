@@ -974,7 +974,15 @@ export function collectAdmxFiles(baseDir: string): Array<{ relativePath: string;
           const relFromRoot = path.relative(baseDir, full).replace(/\\/g, '/');
           // Trim leading MSI wrapper path up to PolicyDefinitions/ if present
           const idx = relFromRoot.toLowerCase().indexOf('policydefinitions/');
-          const normalized = idx >= 0 ? relFromRoot.slice(idx + 'policydefinitions/'.length) : path.basename(full);
+          let normalized: string;
+          if (idx >= 0) {
+            normalized = relFromRoot.slice(idx + 'policydefinitions/'.length);
+          } else if (lower.endsWith('.adml')) {
+            const parts = relFromRoot.split('/').filter((s) => s && s !== '.' && s !== '..');
+            normalized = parts.length >= 2 ? parts.slice(-2).join('/') : path.basename(full);
+          } else {
+            normalized = path.basename(full);
+          }
           const safeParts = normalized.split('/').filter((s) => s && s !== '.' && s !== '..');
           const relativePath = safeParts.join('/');
           const stat = fs.statSync(full);

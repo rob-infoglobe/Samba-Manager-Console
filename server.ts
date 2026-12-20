@@ -2938,6 +2938,42 @@ app.get('/api/policy/admx/history', requireAuth, async (_req, res) => {
   }
 });
 
+const ADMX_LANG_RE = /^[a-z]{2,3}(?:-[A-Za-z0-9]{2,8}){0,2}$/i;
+
+function normalizeAdmxLanguage(raw: unknown): string {
+  const cleaned = cleanText(raw, 32) || 'en-US';
+  assertValid(
+    ADMX_LANG_RE.test(cleaned),
+    `Invalid language tag "${cleaned}". Use a locale code such as en-US, fr-FR, or de-DE.`
+  );
+  return cleaned;
+}
+
+function getAdmlLanguage(relativePath: string, fileType: 'admx' | 'adml'): string | null {
+  if (fileType !== 'adml') return null;
+  const parts = relativePath.split('/').filter(Boolean);
+  if (parts.length < 2) return null;
+  return parts[0];
+}
+
+function matchesAdmxLanguage(item: Pick<AdmxPreviewItem, 'fileType' | 'language' | 'relativePath'>, selectedLanguage: string): boolean {
+  if (item.fileType === 'admx') return true;
+  const lang = item.language ?? getAdmlLanguage(item.relativePath, item.fileType);
+  if (!lang) return false;
+  return lang.toLowerCase() === selectedLanguage.toLowerCase();
+}
+
+function computeAdmxCounts(items: AdmxPreviewItem[]): AdmxPreviewResult['counts'] {
+  const counts = { added: 0, overwrite: 0, identical: 0, skipped: 0 };
+  for (const item of items) {
+    if (item.status === 'new') counts.added++;
+    else if (item.status === 'overwrite_older') counts.overwrite++;
+    else if (item.status === 'identical') counts.identical++;
+    else counts.skipped++;
+  }
+  return counts;
+}
+
 app.post('/api/policy/admx/preview', requireAuth, requirePolicyAccess, async (req: AuthedRequest, res) => {
   cleanupExpiredAdmxPreviews();
   try {
@@ -2948,6 +2984,7 @@ app.post('/api/policy/admx/preview', requireAuth, requirePolicyAccess, async (re
     }
     const sourceUrl = cleanText(req.body?.sourceUrl, 1024);
     assertValid(sourceUrl.length > 0, 'Provide a Microsoft HTTPS URL to an ADMX .msi installer.');
+    const requestedLanguage = normalizeAdmxLanguage(req.body?.language);
 
     const targetDir = resolveLiveAdmxTargetDir(system.realm);
     const previewId = `admx-${crypto.randomUUID().slice(0, 10)}`;
@@ -2982,12 +3019,17 @@ app.post('/api/policy/admx/preview', requireAuth, requirePolicyAccess, async (re
 
         const items: AdmxPreviewItem[] = [];
         const filesMap = new Map<string, { fullPath?: string; sourceSize: number; sourceVersion: string; fileType: 'admx' | 'adml' }>();
-        const counts = { added: 0, overwrite: 0, identical: 0, skipped: 0 };
+        const langMap = new Map<string, string>();
 
         for (const f of admxFiles) {
           const destPath = safeJoinUnderRoot(targetDir, f.relativePath);
           if (!destPath) continue;
           const srcStat = fs.statSync(f.fullPath);
+          const itemLang = getAdmlLanguage(f.relativePath, f.fileType);
+          if (itemLang && !langMap.has(itemLang.toLowerCase())) {
+            langMap.set(itemLang.toLowerCase(), itemLang);
+          }
+
           let status: AdmxDiffStatus = 'new';
           let localSize: number | null = null;
           let localModified: string | null = null;
@@ -3007,14 +3049,10 @@ app.post('/api/policy/admx/preview', requireAuth, requirePolicyAccess, async (re
             }
           }
 
-          if (status === 'new') counts.added++;
-          else if (status === 'overwrite_older') counts.overwrite++;
-          else if (status === 'identical') counts.identical++;
-          else counts.skipped++;
-
           const item: AdmxPreviewItem = {
             relativePath: f.relativePath,
             fileType: f.fileType,
+            language: itemLang,
             sourceSize: f.size,
             sourceVersion: srcStat.mtime.toISOString().slice(0, 10),
             localSize,
@@ -3030,14 +3068,22 @@ app.post('/api/policy/admx/preview', requireAuth, requirePolicyAccess, async (re
           });
         }
 
+        const availableLanguages = Array.from(langMap.values()).sort((a, b) =>
+          a.localeCompare(b, undefined, { sensitivity: 'base' })
+        );
+        const canonicalSelected = langMap.get(requestedLanguage.toLowerCase()) || requestedLanguage;
+        const filteredItems = items.filter((item) => matchesAdmxLanguage(item, canonicalSelected));
+
         const result: AdmxPreviewResult = {
           previewId,
           sourceUrl,
           packageName,
           targetDir,
           fetchedAt: new Date().toISOString(),
-          totalFiles: items.length,
-          counts,
+          selectedLanguage: canonicalSelected,
+          availableLanguages,
+          totalFiles: filteredItems.length,
+          counts: computeAdmxCounts(filteredItems),
           items,
         };
         admxPreviews.set(previewId, {
@@ -3077,39 +3123,54 @@ app.post('/api/policy/admx/preview', requireAuth, requirePolicyAccess, async (re
 
     const simulatedBundle: Array<{ relativePath: string; fileType: 'admx' | 'adml'; sourceSize: number; sourceVersion: string; forceStatus?: AdmxDiffStatus }> = [
       { relativePath: 'WindowsExplorer.admx', fileType: 'admx', sourceSize: 98420, sourceVersion: '10.0.26100.2454', forceStatus: 'overwrite_older' },
-      { relativePath: 'en-US/WindowsExplorer.adml', fileType: 'adml', sourceSize: 149120, sourceVersion: '10.0.26100.2454', forceStatus: 'overwrite_older' },
       { relativePath: 'WindowsDefender.admx', fileType: 'admx', sourceSize: 174880, sourceVersion: '10.0.26100.2454', forceStatus: 'overwrite_older' },
-      { relativePath: 'en-US/WindowsDefender.adml', fileType: 'adml', sourceSize: 241260, sourceVersion: '10.0.26100.2454', forceStatus: 'overwrite_older' },
       { relativePath: 'ControlPanel.admx', fileType: 'admx', sourceSize: 32140, sourceVersion: '10.0.26100.2', forceStatus: 'identical' },
-      { relativePath: 'en-US/ControlPanel.adml', fileType: 'adml', sourceSize: 48620, sourceVersion: '10.0.26100.2', forceStatus: 'identical' },
       { relativePath: 'CustomCorp.admx', fileType: 'admx', sourceSize: 10900, sourceVersion: '1.2.0.0', forceStatus: 'skip_newer_local' },
       { relativePath: 'WindowsAI.admx', fileType: 'admx', sourceSize: 28410, sourceVersion: '10.0.26100.2454', forceStatus: 'new' },
-      { relativePath: 'en-US/WindowsAI.adml', fileType: 'adml', sourceSize: 41890, sourceVersion: '10.0.26100.2454', forceStatus: 'new' },
       { relativePath: 'EdgeUpdate.admx', fileType: 'admx', sourceSize: 64120, sourceVersion: '131.0.2903.51', forceStatus: 'new' },
+      { relativePath: 'en-US/WindowsExplorer.adml', fileType: 'adml', sourceSize: 149120, sourceVersion: '10.0.26100.2454', forceStatus: 'overwrite_older' },
+      { relativePath: 'en-US/WindowsDefender.adml', fileType: 'adml', sourceSize: 241260, sourceVersion: '10.0.26100.2454', forceStatus: 'overwrite_older' },
+      { relativePath: 'en-US/ControlPanel.adml', fileType: 'adml', sourceSize: 48620, sourceVersion: '10.0.26100.2', forceStatus: 'identical' },
+      { relativePath: 'en-US/WindowsAI.adml', fileType: 'adml', sourceSize: 41890, sourceVersion: '10.0.26100.2454', forceStatus: 'new' },
       { relativePath: 'en-US/EdgeUpdate.adml', fileType: 'adml', sourceSize: 93440, sourceVersion: '131.0.2903.51', forceStatus: 'new' },
+      { relativePath: 'fr-FR/WindowsExplorer.adml', fileType: 'adml', sourceSize: 162440, sourceVersion: '10.0.26100.2454', forceStatus: 'new' },
+      { relativePath: 'fr-FR/WindowsDefender.adml', fileType: 'adml', sourceSize: 259810, sourceVersion: '10.0.26100.2454', forceStatus: 'new' },
+      { relativePath: 'fr-FR/ControlPanel.adml', fileType: 'adml', sourceSize: 52310, sourceVersion: '10.0.26100.2', forceStatus: 'new' },
+      { relativePath: 'fr-FR/WindowsAI.adml', fileType: 'adml', sourceSize: 45120, sourceVersion: '10.0.26100.2454', forceStatus: 'new' },
+      { relativePath: 'fr-FR/EdgeUpdate.adml', fileType: 'adml', sourceSize: 101230, sourceVersion: '131.0.2903.51', forceStatus: 'new' },
+      { relativePath: 'de-DE/WindowsExplorer.adml', fileType: 'adml', sourceSize: 158910, sourceVersion: '10.0.26100.2454', forceStatus: 'new' },
+      { relativePath: 'de-DE/WindowsDefender.adml', fileType: 'adml', sourceSize: 254320, sourceVersion: '10.0.26100.2454', forceStatus: 'new' },
+      { relativePath: 'de-DE/ControlPanel.adml', fileType: 'adml', sourceSize: 51190, sourceVersion: '10.0.26100.2', forceStatus: 'new' },
+      { relativePath: 'de-DE/WindowsAI.adml', fileType: 'adml', sourceSize: 44600, sourceVersion: '10.0.26100.2454', forceStatus: 'new' },
+      { relativePath: 'de-DE/EdgeUpdate.adml', fileType: 'adml', sourceSize: 98940, sourceVersion: '131.0.2903.51', forceStatus: 'new' },
+      { relativePath: 'es-ES/WindowsExplorer.adml', fileType: 'adml', sourceSize: 156420, sourceVersion: '10.0.26100.2454', forceStatus: 'new' },
+      { relativePath: 'es-ES/WindowsDefender.adml', fileType: 'adml', sourceSize: 249880, sourceVersion: '10.0.26100.2454', forceStatus: 'new' },
+      { relativePath: 'es-ES/ControlPanel.adml', fileType: 'adml', sourceSize: 50410, sourceVersion: '10.0.26100.2', forceStatus: 'new' },
+      { relativePath: 'es-ES/WindowsAI.adml', fileType: 'adml', sourceSize: 43810, sourceVersion: '10.0.26100.2454', forceStatus: 'new' },
+      { relativePath: 'es-ES/EdgeUpdate.adml', fileType: 'adml', sourceSize: 96840, sourceVersion: '131.0.2903.51', forceStatus: 'new' },
     ];
 
     const items: AdmxPreviewItem[] = [];
     const filesMap = new Map<string, { fullPath?: string; sourceSize: number; sourceVersion: string; fileType: 'admx' | 'adml' }>();
-    const counts = { added: 0, overwrite: 0, identical: 0, skipped: 0 };
+    const langMap = new Map<string, string>();
 
     for (const f of simulatedBundle) {
       const key = `PolicyDefinitions/${f.relativePath}`;
       const loc = existing[key];
+      const itemLang = getAdmlLanguage(f.relativePath, f.fileType);
+      if (itemLang && !langMap.has(itemLang.toLowerCase())) {
+        langMap.set(itemLang.toLowerCase(), itemLang);
+      }
       let status: AdmxDiffStatus = f.forceStatus || 'new';
       if (!loc) status = 'new';
       else if (loc.version === f.sourceVersion && loc.size === f.sourceSize) status = 'identical';
       else if (f.forceStatus === 'skip_newer_local') status = 'skip_newer_local';
       else status = 'overwrite_older';
 
-      if (status === 'new') counts.added++;
-      else if (status === 'overwrite_older') counts.overwrite++;
-      else if (status === 'identical') counts.identical++;
-      else counts.skipped++;
-
       items.push({
         relativePath: f.relativePath,
         fileType: f.fileType,
+        language: itemLang,
         sourceSize: f.sourceSize,
         sourceVersion: f.sourceVersion,
         localSize: loc ? loc.size : null,
@@ -3119,14 +3180,22 @@ app.post('/api/policy/admx/preview', requireAuth, requirePolicyAccess, async (re
       filesMap.set(f.relativePath, { sourceSize: f.sourceSize, sourceVersion: f.sourceVersion, fileType: f.fileType });
     }
 
+    const availableLanguages = Array.from(langMap.values()).sort((a, b) =>
+      a.localeCompare(b, undefined, { sensitivity: 'base' })
+    );
+    const canonicalSelected = langMap.get(requestedLanguage.toLowerCase()) || requestedLanguage;
+    const filteredItems = items.filter((item) => matchesAdmxLanguage(item, canonicalSelected));
+
     const result: AdmxPreviewResult = {
       previewId,
       sourceUrl,
       packageName,
       targetDir,
       fetchedAt: new Date().toISOString(),
-      totalFiles: items.length,
-      counts,
+      selectedLanguage: canonicalSelected,
+      availableLanguages,
+      totalFiles: filteredItems.length,
+      counts: computeAdmxCounts(filteredItems),
       items,
     };
     admxPreviews.set(previewId, {
@@ -3150,6 +3219,15 @@ app.post('/api/policy/admx/import', requireAuth, requirePolicyAccess, async (req
     assertValid(Boolean(staged), 'Staged ADMX preview expired or not found. Fetch the URL again.');
     if (!staged) return;
 
+    const requestedLang = req.body?.language !== undefined
+      ? normalizeAdmxLanguage(req.body.language)
+      : staged.result.selectedLanguage || 'en-US';
+    const matchedLang = staged.result.availableLanguages.find(
+      (lang) => lang.toLowerCase() === requestedLang.toLowerCase()
+    );
+    const selectedLanguage = matchedLang || requestedLang;
+    const selectedItems = staged.result.items.filter((item) => matchesAdmxLanguage(item, selectedLanguage));
+
     const system = await inspectSystemStatus();
     const state = store.get();
     const backupId = `bkp-${Date.now()}`;
@@ -3163,7 +3241,7 @@ app.post('/api/policy/admx/import', requireAuth, requirePolicyAccess, async (req
 
     if (system.mode === 'live') {
       fs.mkdirSync(staged.result.targetDir, { recursive: true });
-      for (const item of staged.result.items) {
+      for (const item of selectedItems) {
         if (item.status === 'identical') {
           identicalCount++;
           continue;
@@ -3219,7 +3297,7 @@ app.post('/api/policy/admx/import', requireAuth, requirePolicyAccess, async (req
       store.ensureSimulatorPolicySeed();
       if (!state.simPolicyDefs) state.simPolicyDefs = {};
       const nowIso = new Date().toISOString();
-      for (const item of staged.result.items) {
+      for (const item of selectedItems) {
         if (item.status === 'identical') {
           identicalCount++;
           continue;
@@ -3254,6 +3332,7 @@ app.post('/api/policy/admx/import', requireAuth, requirePolicyAccess, async (req
       id: backupId,
       sourceUrl: staged.result.sourceUrl,
       packageName: staged.result.packageName,
+      language: selectedLanguage,
       importedAt: new Date().toISOString(),
       actor: req.auth!.username,
       backupPath: backupDir,
@@ -3274,12 +3353,12 @@ app.post('/api/policy/admx/import', requireAuth, requirePolicyAccess, async (req
         actor: req.auth!.username,
         actorType: req.auth!.accountType,
         category: 'policy',
-        summary: `Imported ADMX package ${record.packageName} (${addedCount} new, ${overwrittenCount} overwritten with backup, ${skippedCount} skipped)`,
-        command: `samba-admx import ${record.packageName}${aclResetRan ? ' && samba-tool ntacl sysvolreset' : ''}`,
+        summary: `Imported ADMX package ${record.packageName} [${selectedLanguage}] (${addedCount} new, ${overwrittenCount} overwritten with backup, ${skippedCount} skipped)`,
+        command: `samba-admx import ${record.packageName} --lang ${selectedLanguage}${aclResetRan ? ' && samba-tool ntacl sysvolreset' : ''}`,
         mode: system.mode,
         exitCode: 0,
         durationMs: 420,
-        stdout: `Target: ${staged.result.targetDir}\nBackup saved: ${backupDir}`,
+        stdout: `Target: ${staged.result.targetDir}\nLanguage: ${selectedLanguage}\nBackup saved: ${backupDir}`,
       })
     );
     res.json({ record, audit });

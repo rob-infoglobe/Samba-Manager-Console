@@ -297,6 +297,7 @@ export type AdmxDiffStatus = 'new' | 'overwrite_older' | 'identical' | 'skip_new
 export interface AdmxPreviewItem {
   relativePath: string;
   fileType: 'admx' | 'adml';
+  language?: string | null;
   sourceSize: number;
   sourceVersion: string;
   localSize: number | null;
@@ -310,6 +311,8 @@ export interface AdmxPreviewResult {
   packageName: string;
   targetDir: string;
   fetchedAt: string;
+  selectedLanguage: string;
+  availableLanguages: string[];
   totalFiles: number;
   counts: {
     added: number;
@@ -324,6 +327,7 @@ export interface AdmxBackupRecord {
   id: string;
   sourceUrl: string;
   packageName: string;
+  language?: string;
   importedAt: string;
   actor: string;
   backupPath: string;

@@ -70,6 +70,41 @@ const ADMX_STATUS_LABEL: Record<AdmxDiffStatus, { label: string; className: stri
   skip_newer_local: { label: 'Skip (local newer)', className: 'text-[#B45309]' },
 };
 
+const COMMON_ADMX_LANGUAGES: Array<{ code: string; label: string }> = [
+  { code: 'en-US', label: 'en-US (English - United States)' },
+  { code: 'cs-CZ', label: 'cs-CZ (Czech)' },
+  { code: 'de-DE', label: 'de-DE (German)' },
+  { code: 'en-GB', label: 'en-GB (English - United Kingdom)' },
+  { code: 'es-ES', label: 'es-ES (Spanish)' },
+  { code: 'fr-FR', label: 'fr-FR (French)' },
+  { code: 'hu-HU', label: 'hu-HU (Hungarian)' },
+  { code: 'it-IT', label: 'it-IT (Italian)' },
+  { code: 'ja-JP', label: 'ja-JP (Japanese)' },
+  { code: 'ko-KR', label: 'ko-KR (Korean)' },
+  { code: 'nl-NL', label: 'nl-NL (Dutch)' },
+  { code: 'pl-PL', label: 'pl-PL (Polish)' },
+  { code: 'pt-BR', label: 'pt-BR (Portuguese - Brazil)' },
+  { code: 'pt-PT', label: 'pt-PT (Portuguese - Portugal)' },
+  { code: 'ru-RU', label: 'ru-RU (Russian)' },
+  { code: 'sv-SE', label: 'sv-SE (Swedish)' },
+  { code: 'tr-TR', label: 'tr-TR (Turkish)' },
+  { code: 'zh-CN', label: 'zh-CN (Chinese - Simplified)' },
+  { code: 'zh-TW', label: 'zh-TW (Chinese - Traditional)' },
+];
+
+function getItemLanguage(item: AdmxPreviewItem): string | null {
+  if (item.fileType !== 'adml') return null;
+  if (item.language) return item.language;
+  const parts = item.relativePath.split('/').filter(Boolean);
+  return parts.length >= 2 ? parts[0] : null;
+}
+
+function itemMatchesLanguage(item: AdmxPreviewItem, lang: string): boolean {
+  if (item.fileType === 'admx') return true;
+  const itemLang = getItemLanguage(item);
+  return Boolean(itemLang && itemLang.toLowerCase() === lang.trim().toLowerCase());
+}
+
 const SYSVOL_STATUS_LABEL: Record<SysvolDiffStatus, { label: string; className: string }> = {
   local_only: { label: 'Local only', className: 'text-[#0052A3]' },
   peer_only: { label: 'Peer only', className: 'text-[#7C3AED]' },
@@ -94,12 +129,17 @@ export function PolicySysvolView({
   // ADMX state
   const [history, setHistory] = useState<AdmxHistoryResponse | null>(null);
   const [sourceUrl, setSourceUrl] = useState('');
+  const [selectedLangChoice, setSelectedLangChoice] = useState('en-US');
+  const [customLang, setCustomLang] = useState('');
+  const [previewLanguage, setPreviewLanguage] = useState('en-US');
   const [fetchingPreview, setFetchingPreview] = useState(false);
   const [importing, setImporting] = useState(false);
   const [restoringId, setRestoringId] = useState<string | null>(null);
   const [runAdmxReset, setRunAdmxReset] = useState(true);
   const [preview, setPreview] = useState<AdmxPreviewResult | null>(null);
   const [admxError, setAdmxError] = useState<string | null>(null);
+
+  const effectiveRequestLang = (selectedLangChoice === '__custom__' ? customLang : selectedLangChoice).trim() || 'en-US';
 
   // SYSVOL state
   const [sysvolInfo, setSysvolInfo] = useState<SysvolPeersResponse | null>(null);
@@ -146,17 +186,44 @@ export function PolicySysvolView({
     loadSysvolPeers();
   }, [loadAdmxHistory, loadSysvolPeers]);
 
+  const previewLanguageItems = useMemo(() => {
+    const list = preview?.items || [];
+    if (!preview) return [];
+    return list.filter((item) => itemMatchesLanguage(item, previewLanguage));
+  }, [preview, previewLanguage]);
+
+  const previewCounts = useMemo(() => {
+    const counts = { added: 0, overwrite: 0, identical: 0, skipped: 0 };
+    for (const item of previewLanguageItems) {
+      if (item.status === 'new') counts.added++;
+      else if (item.status === 'overwrite_older') counts.overwrite++;
+      else if (item.status === 'identical') counts.identical++;
+      else counts.skipped++;
+    }
+    return counts;
+  }, [previewLanguageItems]);
+
+  const previewHasSelectedLang = useMemo(() => {
+    if (!preview) return true;
+    if (preview.availableLanguages.length === 0) return false;
+    return preview.availableLanguages.some((l) => l.toLowerCase() === previewLanguage.toLowerCase());
+  }, [preview, previewLanguage]);
+
+  const excludedAdmlCount = useMemo(() => {
+    if (!preview) return 0;
+    return Math.max(0, preview.items.length - previewLanguageItems.length);
+  }, [preview, previewLanguageItems.length]);
+
   const filteredPreview = useMemo(() => {
     const q = previewSearch.trim().toLowerCase();
-    const list = preview?.items || [];
-    if (!q) return list;
-    return list.filter((r) => `${r.relativePath} ${r.fileType} ${r.status} ${r.sourceVersion}`.toLowerCase().includes(q));
-  }, [preview, previewSearch]);
+    if (!q) return previewLanguageItems;
+    return previewLanguageItems.filter((r) => `${r.relativePath} ${r.fileType} ${r.status} ${r.sourceVersion}`.toLowerCase().includes(q));
+  }, [previewLanguageItems, previewSearch]);
 
   const previewTable = useClientTable<AdmxPreviewItem>(filteredPreview, {
     defaultSortKey: 'status',
     defaultSortDir: 'asc',
-    resetKey: `${preview?.previewId || ''}|${previewSearch}`,
+    resetKey: `${preview?.previewId || ''}|${previewLanguage}|${previewSearch}`,
     getValue: (r, key) => {
       switch (key) {
         case 'relativePath': return r.relativePath;
@@ -174,7 +241,7 @@ export function PolicySysvolView({
     const q = backupSearch.trim().toLowerCase();
     const list = history?.backups || [];
     if (!q) return list;
-    return list.filter((r) => `${r.id} ${r.packageName} ${r.actor} ${r.sourceUrl}`.toLowerCase().includes(q));
+    return list.filter((r) => `${r.id} ${r.packageName} ${r.language || ''} ${r.actor} ${r.sourceUrl}`.toLowerCase().includes(q));
   }, [history, backupSearch]);
 
   const backupTable = useClientTable<AdmxBackupRecord>(filteredBackups, {
@@ -185,6 +252,7 @@ export function PolicySysvolView({
       switch (key) {
         case 'importedAt': return new Date(r.importedAt).getTime();
         case 'packageName': return r.packageName;
+        case 'language': return r.language || 'all';
         case 'actor': return r.actor;
         case 'addedCount': return r.addedCount;
         case 'overwrittenCount': return r.overwrittenCount;
@@ -246,13 +314,18 @@ export function PolicySysvolView({
   const handleFetchAdmx = async (e: React.FormEvent) => {
     e.preventDefault();
     setAdmxError(null);
+    if (selectedLangChoice === '__custom__' && !customLang.trim()) {
+      setAdmxError('Enter a language locale code (for example en-US, fr-FR, or de-DE).');
+      return;
+    }
     setFetchingPreview(true);
     try {
       const data = await apiFetch<AdmxPreviewResult>('/api/policy/admx/preview', {
         method: 'POST',
-        body: JSON.stringify({ sourceUrl }),
+        body: JSON.stringify({ sourceUrl, language: effectiveRequestLang }),
       });
       setPreview(data);
+      setPreviewLanguage(data.selectedLanguage || effectiveRequestLang);
     } catch (err) {
       setAdmxError(err instanceof Error ? err.message : 'Failed to fetch ADMX package.');
     } finally {
@@ -267,10 +340,14 @@ export function PolicySysvolView({
     try {
       const res = await apiFetch<{ record: AdmxBackupRecord }>('/api/policy/admx/import', {
         method: 'POST',
-        body: JSON.stringify({ previewId: preview.previewId, runSysvolReset: runAdmxReset }),
+        body: JSON.stringify({
+          previewId: preview.previewId,
+          language: previewLanguage,
+          runSysvolReset: runAdmxReset,
+        }),
       });
       onNotify(
-        `Imported ${res.record.packageName}: ${res.record.addedCount} added, ${res.record.overwrittenCount} overwritten (backup saved), ${res.record.skippedCount} skipped.`
+        `Imported ${res.record.packageName} [${res.record.language || previewLanguage}]: ${res.record.addedCount} added, ${res.record.overwrittenCount} overwritten (backup saved), ${res.record.skippedCount} skipped.`
       );
       setPreview(null);
       await loadAdmxHistory();
@@ -455,7 +532,7 @@ export function PolicySysvolView({
               </p>
             </div>
             <form onSubmit={handleFetchAdmx} className="p-5 space-y-4">
-              <div className="flex flex-col sm:flex-row gap-3 items-stretch sm:items-end">
+              <div className="flex flex-col lg:flex-row gap-3 items-stretch lg:items-end">
                 <div className="flex-1 min-w-0">
                   <Field label="Microsoft Administrative Templates (.msi) HTTPS URL" required>
                     <input
@@ -469,6 +546,38 @@ export function PolicySysvolView({
                     />
                   </Field>
                 </div>
+                <div className="w-full lg:w-64 shrink-0">
+                  <Field label="Language (ADML)" required>
+                    <select
+                      value={selectedLangChoice}
+                      onChange={(e) => setSelectedLangChoice(e.target.value)}
+                      disabled={!canManagePolicy || fetchingPreview}
+                      className={inputCls}
+                    >
+                      {COMMON_ADMX_LANGUAGES.map((opt) => (
+                        <option key={opt.code} value={opt.code}>
+                          {opt.label}
+                        </option>
+                      ))}
+                      <option value="__custom__">Other locale code...</option>
+                    </select>
+                  </Field>
+                </div>
+                {selectedLangChoice === '__custom__' ? (
+                  <div className="w-full lg:w-36 shrink-0">
+                    <Field label="Locale Code" required>
+                      <input
+                        type="text"
+                        placeholder="en-GB"
+                        value={customLang}
+                        onChange={(e) => setCustomLang(e.target.value)}
+                        disabled={!canManagePolicy || fetchingPreview}
+                        className={`${inputCls} font-mono`}
+                        required
+                      />
+                    </Field>
+                  </div>
+                ) : null}
                 <Button type="submit" variant="primary" disabled={!canManagePolicy || fetchingPreview}>
                   <Download className="h-4 w-4" />
                   {fetchingPreview ? 'Fetching...' : 'Fetch & Inspect'}
@@ -481,7 +590,7 @@ export function PolicySysvolView({
                     {(history?.allowedHosts || ['download.microsoft.com', 'www.microsoft.com', 'aka.ms']).join(', ')}
                   </span>
                 </span>
-                <span>Older files are backed up automatically before being overwritten.</span>
+                <span>Imports root .admx templates and .adml files for the selected language only. Older files are backed up first.</span>
               </div>
             </form>
           </section>
@@ -492,7 +601,8 @@ export function PolicySysvolView({
                 <div>
                   <h2 className="text-sm font-semibold text-[#0F172A]">Preview: {preview.packageName}</h2>
                   <p className="mt-0.5 text-xs text-[#64748B]">
-                    {preview.totalFiles} file(s) inspected · {preview.counts.added} new · {preview.counts.overwrite} overwrite older · {preview.counts.identical} identical · {preview.counts.skipped} skipped
+                    {previewLanguageItems.length} file(s) for <span className="font-mono font-medium text-[#0F172A]">{previewLanguage}</span> · {previewCounts.added} new · {previewCounts.overwrite} overwrite older · {previewCounts.identical} identical · {previewCounts.skipped} skipped
+                    {excludedAdmlCount > 0 ? ` · ${excludedAdmlCount} other-language file(s) excluded` : ''}
                   </p>
                 </div>
                 <div className="flex flex-wrap items-center gap-3">
@@ -512,15 +622,45 @@ export function PolicySysvolView({
                     variant="primary"
                     size="sm"
                     onClick={handleImportAdmx}
-                    disabled={importing || (preview.counts.added + preview.counts.overwrite === 0)}
+                    disabled={importing || (previewCounts.added + previewCounts.overwrite === 0)}
                   >
                     <ShieldCheck className="h-3.5 w-3.5" />
-                    {importing ? 'Importing...' : `Import ${preview.counts.added + preview.counts.overwrite} File(s)`}
+                    {importing ? 'Importing...' : `Import ${previewCounts.added + previewCounts.overwrite} File(s)`}
                   </Button>
                 </div>
               </div>
+              {!previewHasSelectedLang ? (
+                <div className="px-5 pt-4">
+                  <NoticeBanner tone="warning" title={`No ${previewLanguage} language files found in package`}>
+                    {preview.availableLanguages.length > 0
+                      ? `Select one of the languages detected inside this package: ${preview.availableLanguages.join(', ')}. Only root .admx files are currently included.`
+                      : 'This package contains no localized .adml subfolders; only root .admx templates were found.'}
+                  </NoticeBanner>
+                </div>
+              ) : null}
               <div className="px-5 py-3 border-b border-[#E2E8F0] flex flex-wrap items-center justify-between gap-3">
-                <TableSearchInput value={previewSearch} onChange={setPreviewSearch} placeholder="Filter ADMX/ADML files..." />
+                <div className="flex flex-wrap items-center gap-3">
+                  <TableSearchInput value={previewSearch} onChange={setPreviewSearch} placeholder="Filter ADMX/ADML files..." />
+                  {preview.availableLanguages.length > 0 ? (
+                    <label className="inline-flex items-center gap-2 text-xs text-[#475569]">
+                      <span>Language:</span>
+                      <select
+                        value={previewLanguage}
+                        onChange={(e) => setPreviewLanguage(e.target.value)}
+                        className="rounded-md border border-[#CBD5E1] bg-white px-2.5 py-1.5 text-xs font-mono text-[#0F172A] focus:outline-none focus:ring-2 focus:ring-[#0066CC]/20 focus:border-[#0066CC]"
+                      >
+                        {!previewHasSelectedLang ? (
+                          <option value={previewLanguage}>{previewLanguage} (not found)</option>
+                        ) : null}
+                        {preview.availableLanguages.map((lang) => (
+                          <option key={lang} value={lang}>
+                            {lang}
+                          </option>
+                        ))}
+                      </select>
+                    </label>
+                  ) : null}
+                </div>
                 <span className="text-xs text-[#64748B] tabular-nums">{previewTable.total} matching file(s)</span>
               </div>
               <div className="overflow-x-auto">
@@ -586,6 +726,7 @@ export function PolicySysvolView({
                       <tr>
                         <SortableHeader label="Imported" sortKey="importedAt" activeKey={backupTable.sortKey} sortDir={backupTable.sortDir} onSort={backupTable.toggleSort} />
                         <SortableHeader label="Package" sortKey="packageName" activeKey={backupTable.sortKey} sortDir={backupTable.sortDir} onSort={backupTable.toggleSort} />
+                        <SortableHeader label="Language" sortKey="language" activeKey={backupTable.sortKey} sortDir={backupTable.sortDir} onSort={backupTable.toggleSort} />
                         <SortableHeader label="Actor" sortKey="actor" activeKey={backupTable.sortKey} sortDir={backupTable.sortDir} onSort={backupTable.toggleSort} />
                         <SortableHeader label="Added" sortKey="addedCount" activeKey={backupTable.sortKey} sortDir={backupTable.sortDir} onSort={backupTable.toggleSort} />
                         <SortableHeader label="Overwritten" sortKey="overwrittenCount" activeKey={backupTable.sortKey} sortDir={backupTable.sortDir} onSort={backupTable.toggleSort} />
@@ -598,6 +739,7 @@ export function PolicySysvolView({
                         <tr key={b.id} className="hover:bg-[#F9FAFB]">
                           <td className="px-5 py-2.5 text-xs text-[#334155] tabular-nums whitespace-nowrap">{formatDateTime(b.importedAt)}</td>
                           <td className="px-5 py-2.5 font-mono text-xs text-[#0F172A]">{b.packageName}</td>
+                          <td className="px-5 py-2.5 font-mono text-xs text-[#475569]">{b.language || 'all'}</td>
                           <td className="px-5 py-2.5 font-mono text-xs text-[#475569]">{b.actor}</td>
                           <td className="px-5 py-2.5 text-xs text-[#15803D] tabular-nums">{b.addedCount}</td>
                           <td className="px-5 py-2.5 text-xs text-[#0052A3] tabular-nums">{b.overwrittenCount}</td>
