@@ -60,6 +60,8 @@ REQUIRED_PACKAGES=(
   build-essential
   msitools
   dnsutils
+  iptables
+  iptables-persistent
 )
 
 compute_tree_hash() {
@@ -101,6 +103,7 @@ DEPS_UPDATED=false
 APP_REBUILT=false
 UNIT_UPDATED=false
 ENV_UPDATED=false
+IPTABLES_UPDATED=false
 NEED_RESTART=false
 SKIPPED_STEPS=()
 
@@ -157,6 +160,12 @@ done
 if [[ ${#MISSING_PKGS[@]} -gt 0 ]]; then
   echo "==> Installing missing system packages: ${MISSING_PKGS[*]}"
   export DEBIAN_FRONTEND=noninteractive
+  for pkg in "${MISSING_PKGS[@]}"; do
+    if [[ "${pkg}" == "iptables-persistent" ]] && command -v debconf-set-selections >/dev/null 2>&1; then
+      printf 'iptables-persistent iptables-persistent/autosave_v4 boolean false\n' | debconf-set-selections
+      printf 'iptables-persistent iptables-persistent/autosave_v6 boolean false\n' | debconf-set-selections
+    fi
+  done
   apt-get update
   apt-get install -y "${MISSING_PKGS[@]}"
 else
@@ -357,6 +366,209 @@ else
   SKIPPED_STEPS+=("service restart (already running and up to date)")
 fi
 
+# 8. Optional iptables DROP rules to hide the console port from non-allowed hosts
+EFFECTIVE_PORT="$(get_env_value "${ENV_FILE}" "PORT" | tr -d '\r[:space:]')"
+EFFECTIVE_PORT="${EFFECTIVE_PORT:-3000}"
+EFFECTIVE_BIND="$(get_env_value "${ENV_FILE}" "BIND_ADDRS" | tr -d '\r')"
+FW_CHAIN="SAMBA_CONSOLE"
+FW_HASH_FILE="/etc/iptables/.samba-console-firewall.sha256"
+
+strip_quotes() {
+  local val="$1"
+  val="${val#"${val%%[![:space:]]*}"}"
+  val="${val%"${val##*[![:space:]]}"}"
+  if [[ ( "${val}" == \"*\" && "${val}" == *\" ) || ( "${val}" == \'*\' && "${val}" == *\' ) ]]; then
+    val="${val:1:${#val}-2}"
+  fi
+  printf '%s' "${val}"
+}
+
+is_valid_ipv4_cidr() {
+  local val="$1"
+  [[ "${val}" =~ ^([0-9]{1,3})\.([0-9]{1,3})\.([0-9]{1,3})\.([0-9]{1,3})(/([0-9]{1,2}))?$ ]] || return 1
+  local o
+  for o in "${BASH_REMATCH[1]}" "${BASH_REMATCH[2]}" "${BASH_REMATCH[3]}" "${BASH_REMATCH[4]}"; do
+    (( 10#${o} >= 0 && 10#${o} <= 255 )) || return 1
+  done
+  if [[ -n "${BASH_REMATCH[6]:-}" ]]; then
+    (( 10#${BASH_REMATCH[6]} >= 0 && 10#${BASH_REMATCH[6]} <= 32 )) || return 1
+  fi
+  return 0
+}
+
+is_valid_ipv6_cidr() {
+  local val="$1"
+  [[ "${val}" == *:* && "${val}" =~ ^[0-9a-fA-F:]+(/([0-9]{1,3}))?$ ]] || return 1
+  if [[ -n "${BASH_REMATCH[2]:-}" ]]; then
+    (( 10#${BASH_REMATCH[2]} >= 0 && 10#${BASH_REMATCH[2]} <= 128 )) || return 1
+  fi
+  return 0
+}
+
+collect_cidrs_from_list() {
+  local label="$1"
+  local raw="$2"
+  raw="$(strip_quotes "${raw}")"
+  [[ -z "${raw}" ]] && return
+  local IFS=','
+  local entry
+  for entry in ${raw}; do
+    entry="$(strip_quotes "${entry}")"
+    [[ -z "${entry}" ]] && continue
+    if is_valid_ipv4_cidr "${entry}"; then
+      FW_IPV4_RAW+=("${entry}")
+    elif is_valid_ipv6_cidr "${entry}"; then
+      FW_IPV6_RAW+=("${entry}")
+    else
+      FW_INVALID_ENTRIES+=("${label}: ${entry}")
+    fi
+  done
+}
+
+apply_chain_rules() {
+  local tool="$1"
+  local port="$2"
+  shift 2
+  local cidrs=("$@")
+
+  # Create or flush dedicated chain
+  if "${tool}" -nL "${FW_CHAIN}" >/dev/null 2>&1; then
+    "${tool}" -F "${FW_CHAIN}"
+  else
+    "${tool}" -N "${FW_CHAIN}"
+  fi
+
+  # Always allow loopback so local reverse proxies and health checks keep working
+  "${tool}" -A "${FW_CHAIN}" -i lo -j ACCEPT
+
+  local cidr
+  for cidr in "${cidrs[@]+"${cidrs[@]}"}"; do
+    [[ -n "${cidr}" ]] && "${tool}" -A "${FW_CHAIN}" -s "${cidr}" -j ACCEPT
+  done
+
+  # Silent DROP so non-allowed hosts receive no TCP replies (SYN-ACK / RST)
+  "${tool}" -A "${FW_CHAIN}" -j DROP
+
+  # Remove any previous jumps to our chain (e.g. if PORT changed), then insert at top of INPUT
+  while "${tool}" -S INPUT 2>/dev/null | grep -qE -- "-j ${FW_CHAIN}([[:space:]]|$)"; do
+    local rule_spec
+    rule_spec="$("${tool}" -S INPUT | grep -E -- "-j ${FW_CHAIN}([[:space:]]|$)" | head -n 1 | sed 's/^-A /-D /')"
+    # shellcheck disable=SC2086
+    "${tool}" ${rule_spec}
+  done
+  "${tool}" -I INPUT 1 -p tcp --dport "${port}" -j "${FW_CHAIN}"
+}
+
+has_top_input_jump() {
+  local tool="$1"
+  local port="$2"
+  local first_rule
+  first_rule="$("${tool}" -S INPUT 2>/dev/null | grep -E '^-A INPUT ' | head -n 1 || true)"
+  [[ "${first_rule}" == *"-p tcp"* && "${first_rule}" == *"--dport ${port}"* && "${first_rule}" == *"-j ${FW_CHAIN}"* ]]
+}
+
+if [[ "${EFFECTIVE_PORT}" =~ ^[0-9]+$ && "${EFFECTIVE_PORT}" -ge 1 && "${EFFECTIVE_PORT}" -le 65535 ]]; then
+  RAW_ALLOWED_HOSTS="$(get_env_value "${ENV_FILE}" "ALLOWED_HOSTS" | tr -d '\r')"
+  RAW_ALLOWED_API_HOSTS="$(get_env_value "${ENV_FILE}" "ALLOWED_API_HOSTS" | tr -d '\r')"
+  RAW_TRUSTED_PROXYS="$(get_env_value "${ENV_FILE}" "TRUSTED_PROXYS" | tr -d '\r')"
+
+  FW_IPV4_RAW=()
+  FW_IPV6_RAW=()
+  FW_INVALID_ENTRIES=()
+
+  collect_cidrs_from_list "ALLOWED_HOSTS" "${RAW_ALLOWED_HOSTS}"
+  collect_cidrs_from_list "ALLOWED_API_HOSTS" "${RAW_ALLOWED_API_HOSTS}"
+  collect_cidrs_from_list "TRUSTED_PROXYS" "${RAW_TRUSTED_PROXYS}"
+
+  FW_IPV4_CIDRS=()
+  FW_IPV6_CIDRS=()
+  if [[ ${#FW_IPV4_RAW[@]} -gt 0 ]]; then
+    mapfile -t FW_IPV4_CIDRS < <(printf '%s\n' "${FW_IPV4_RAW[@]}" | sort -u)
+  fi
+  if [[ ${#FW_IPV6_RAW[@]} -gt 0 ]]; then
+    mapfile -t FW_IPV6_CIDRS < <(printf '%s\n' "${FW_IPV6_RAW[@]}" | sort -u)
+  fi
+
+  if [[ "${NON_INTERACTIVE}" == false && -t 0 ]]; then
+    echo ""
+    echo "==> Firewall protection (iptables DROP rules for port ${EFFECTIVE_PORT})"
+    echo "    This prevents TCP replies (SYN-ACK/RST) to non-allowed hosts during port scans."
+    if [[ ${#FW_INVALID_ENTRIES[@]} -gt 0 ]]; then
+      echo "    Warning: ignoring invalid CIDR entries:"
+      for bad in "${FW_INVALID_ENTRIES[@]}"; do
+        echo "      - ${bad}"
+      done
+    fi
+    if [[ -z "$(strip_quotes "${RAW_ALLOWED_HOSTS}")" && -z "$(strip_quotes "${RAW_ALLOWED_API_HOSTS}")" ]]; then
+      echo "    Warning: ALLOWED_HOSTS and ALLOWED_API_HOSTS are both blank."
+      echo "    Applying rules now will block all remote access to port ${EFFECTIVE_PORT} (only loopback and TRUSTED_PROXYS allowed)."
+    elif [[ -z "$(strip_quotes "${RAW_ALLOWED_HOSTS}")" || -z "$(strip_quotes "${RAW_ALLOWED_API_HOSTS}")" ]]; then
+      echo "    Note: only one of ALLOWED_HOSTS / ALLOWED_API_HOSTS is set; iptables will restrict port ${EFFECTIVE_PORT} solely to the listed CIDRs below."
+    fi
+    echo "    Allowed sources: loopback (127.0.0.1 / ::1)"
+    if [[ ${#FW_IPV4_CIDRS[@]} -gt 0 ]]; then
+      echo "    Allowed IPv4 CIDRs: ${FW_IPV4_CIDRS[*]}"
+    fi
+    if [[ ${#FW_IPV6_CIDRS[@]} -gt 0 ]]; then
+      echo "    Allowed IPv6 CIDRs: ${FW_IPV6_CIDRS[*]}"
+    fi
+
+    read -r -p "  Add/update persistent iptables DROP rules to restrict port ${EFFECTIVE_PORT} to allowed hosts only? [y/N]: " FW_REPLY
+    if [[ "${FW_REPLY}" =~ ^[Yy]([Ee][Ss])?$ ]]; then
+      IP6_AVAILABLE=false
+      if command -v ip6tables >/dev/null 2>&1 && ip6tables -nL >/dev/null 2>&1; then
+        IP6_AVAILABLE=true
+      fi
+
+      FW_SPEC="$(printf 'port=%s\nv4=%s\nv6=%s\nip6=%s\n' "${EFFECTIVE_PORT}" "${FW_IPV4_CIDRS[*]:-}" "${FW_IPV6_CIDRS[*]:-}" "${IP6_AVAILABLE}")"
+      NEW_FW_HASH="$(printf '%s' "${FW_SPEC}" | sha256sum | awk '{print $1}')"
+      OLD_FW_HASH=""
+      [[ -f "${FW_HASH_FILE}" ]] && OLD_FW_HASH="$(cat "${FW_HASH_FILE}")"
+
+      FW_DRIFT=false
+      if [[ "${FORCE}" == true || "${NEW_FW_HASH}" != "${OLD_FW_HASH}" ]]; then
+        FW_DRIFT=true
+      elif ! iptables -nL "${FW_CHAIN}" >/dev/null 2>&1 || ! has_top_input_jump iptables "${EFFECTIVE_PORT}"; then
+        FW_DRIFT=true
+      elif [[ "${IP6_AVAILABLE}" == true ]] && { ! ip6tables -nL "${FW_CHAIN}" >/dev/null 2>&1 || ! has_top_input_jump ip6tables "${EFFECTIVE_PORT}"; }; then
+        FW_DRIFT=true
+      elif [[ ! -f /etc/iptables/rules.v4 ]]; then
+        FW_DRIFT=true
+      fi
+
+      if [[ "${FW_DRIFT}" == true ]]; then
+        echo "==> Applying iptables DROP rules on port ${EFFECTIVE_PORT} (chain ${FW_CHAIN})..."
+        apply_chain_rules iptables "${EFFECTIVE_PORT}" "${FW_IPV4_CIDRS[@]+"${FW_IPV4_CIDRS[@]}"}"
+        if [[ "${IP6_AVAILABLE}" == true ]]; then
+          apply_chain_rules ip6tables "${EFFECTIVE_PORT}" "${FW_IPV6_CIDRS[@]+"${FW_IPV6_CIDRS[@]}"}"
+        else
+          echo "    Note: ip6tables unavailable on this host; IPv6 rules skipped."
+        fi
+
+        if ! systemctl is-enabled --quiet netfilter-persistent 2>/dev/null; then
+          systemctl enable netfilter-persistent
+        fi
+        mkdir -p /etc/iptables
+        netfilter-persistent save
+        printf '%s\n' "${NEW_FW_HASH}" > "${FW_HASH_FILE}"
+        IPTABLES_UPDATED=true
+
+        if command -v ufw >/dev/null 2>&1 && ufw status 2>/dev/null | grep -qi "Status: active"; then
+          echo "    Note: ufw is active. ${FW_CHAIN} is inserted at the top of INPUT so port ${EFFECTIVE_PORT} still silently drops non-allowed hosts."
+        fi
+      else
+        SKIPPED_STEPS+=("iptables rules on port ${EFFECTIVE_PORT} (already up to date)")
+      fi
+    else
+      SKIPPED_STEPS+=("iptables rules on port ${EFFECTIVE_PORT} (declined by user)")
+    fi
+  else
+    SKIPPED_STEPS+=("iptables rules prompt (non-interactive mode)")
+  fi
+else
+  echo "Warning: invalid PORT '${EFFECTIVE_PORT}' in ${ENV_FILE}; skipping iptables setup."
+fi
+
 echo ""
 echo "==> Done."
 if [[ ${#SKIPPED_STEPS[@]} -gt 0 ]]; then
@@ -372,7 +584,6 @@ echo "  - npm deps updated:   ${DEPS_UPDATED}"
 echo "  - app rebuilt:        ${APP_REBUILT}"
 echo "  - systemd updated:    ${UNIT_UPDATED}"
 echo "  - service restart:    ${NEED_RESTART}"
+echo "  - iptables updated:   ${IPTABLES_UPDATED}"
 echo ""
-EFFECTIVE_PORT="$(get_env_value "${ENV_FILE}" "PORT")"
-EFFECTIVE_BIND="$(get_env_value "${ENV_FILE}" "BIND_ADDRS")"
-echo "Status: port ${EFFECTIVE_PORT:-3000} on ${EFFECTIVE_BIND:-0.0.0.0} (put Nginx/Caddy with TLS in front — see deploy/nginx-samba-console.conf)"
+echo "Status: port ${EFFECTIVE_PORT} on ${EFFECTIVE_BIND:-0.0.0.0} (put Nginx/Caddy with TLS in front — see deploy/nginx-samba-console.conf)"
