@@ -65,10 +65,13 @@ import {
   isValidContainerName,
   isValidNextcloudServerId,
   isValidSmbDomain,
+  isValidSmbRoot,
   isValidSshHost,
   isValidSshUser,
   makeOverrideKey,
+  makeShareKey,
   normalizeNextcloudMountOptions,
+  normalizeSmbRoot,
   reconcileSharesWithNextcloud,
 } from './server/nextcloud.ts';
 import {
@@ -8260,6 +8263,14 @@ app.put(
       const mountPoint = body.mountPoint !== undefined ? String(body.mountPoint).trim() : '';
       const smbHost = body.smbHost !== undefined ? String(body.smbHost).trim() : '';
       const smbDomain = body.smbDomain !== undefined ? String(body.smbDomain).trim() : undefined;
+      const rootRaw = body.root !== undefined ? String(body.root) : '';
+      const previousRootRaw =
+        body.previousRoot !== undefined ? String(body.previousRoot) : undefined;
+      const rawMountId = body.mountId;
+      const mountId =
+        typeof rawMountId === 'number' && Number.isInteger(rawMountId) && rawMountId > 0
+          ? rawMountId
+          : undefined;
       const useCustomGroups = Boolean(body.useCustomGroups);
       const rawGroups = Array.isArray(body.groups) ? body.groups : [];
       const groups: string[] = [];
@@ -8286,25 +8297,56 @@ app.put(
         res.status(400).json({ error: 'Invalid SMB domain override.' });
         return;
       }
+      if (!isValidSmbRoot(rootRaw)) {
+        res.status(400).json({ error: 'Invalid SMB remote sub-path.' });
+        return;
+      }
+      if (previousRootRaw !== undefined && !isValidSmbRoot(previousRootRaw)) {
+        res.status(400).json({ error: 'Invalid previous SMB remote sub-path.' });
+        return;
+      }
 
-      const key = makeOverrideKey(id, sambaServerId, shareName);
+      const root = normalizeSmbRoot(rootRaw);
+      const previousRoot =
+        previousRootRaw !== undefined ? normalizeSmbRoot(previousRootRaw) : undefined;
+      const key = makeOverrideKey(id, sambaServerId, shareName, root);
+      const prevKey =
+        previousRoot !== undefined
+          ? makeOverrideKey(id, sambaServerId, shareName, previousRoot)
+          : null;
       const state = store.get();
-      const existingIdx = state.nextcloudShareOverrides.findIndex((o) => o.key === key);
 
       if (body.reset === true) {
-        if (existingIdx >= 0) {
-          state.nextcloudShareOverrides.splice(existingIdx, 1);
+        const keysToRemove = new Set<string>([key]);
+        if (prevKey) keysToRemove.add(prevKey);
+        const beforeLen = state.nextcloudShareOverrides.length;
+        state.nextcloudShareOverrides = state.nextcloudShareOverrides.filter(
+          (o) => !keysToRemove.has(o.key)
+        );
+        if (state.nextcloudShareOverrides.length !== beforeLen) {
           store.save();
         }
         res.json({ ok: true, reset: true });
         return;
       }
 
+      // If the sub-path changed, remove the previous override key so no stale entry remains
+      if (prevKey && prevKey !== key) {
+        state.nextcloudShareOverrides = state.nextcloudShareOverrides.filter(
+          (o) => o.key !== prevKey
+        );
+      }
+
+      const existingIdx = state.nextcloudShareOverrides.findIndex((o) => o.key === key);
+      const existing = existingIdx >= 0 ? state.nextcloudShareOverrides[existingIdx] : undefined;
+
       const override: NextcloudShareOverride = {
         key,
         nextcloudServerId: id,
         sambaServerId,
         shareName,
+        root: root || undefined,
+        mountId: mountId ?? existing?.mountId,
         mountPoint: mountPoint || undefined,
         smbHost: smbHost || undefined,
         smbDomain: smbDomain !== undefined ? smbDomain : undefined,
@@ -8326,7 +8368,11 @@ app.put(
         state.nextcloudShareOverrides.push(override);
       }
       store.save();
-      res.json({ ok: true, override });
+      res.json({
+        ok: true,
+        override,
+        shareKey: makeShareKey(sambaServerId, shareName, root),
+      });
     } catch (err) {
       sendError(res, err, 500);
     }
@@ -8389,6 +8435,8 @@ app.post(
           results.push({
             shareKey: item.shareKey,
             shareName: item.shareName,
+            targetMountPoint: item.targetMountPoint,
+            targetRoot: item.targetRoot,
             sambaServerName: item.sambaServerName,
             ok: true,
             action: 'unchanged',
@@ -8405,6 +8453,8 @@ app.post(
           item.liveMount &&
             (item.liveMount.host.trim().toLowerCase() !== item.targetSmbHost.trim().toLowerCase() ||
               item.liveMount.share.trim().toLowerCase() !== item.shareName.trim().toLowerCase() ||
+              normalizeSmbRoot(item.liveMount.root).toLowerCase() !==
+                normalizeSmbRoot(item.targetRoot).toLowerCase() ||
               (item.targetSmbDomain &&
                 item.liveMount.domain.trim().toLowerCase() !==
                   item.targetSmbDomain.trim().toLowerCase()))
@@ -8419,6 +8469,7 @@ app.post(
             host: item.targetSmbHost,
             share: item.shareName,
             domain: item.targetSmbDomain,
+            root: item.targetRoot,
             updateConfig: configChanged,
             options: item.desiredOptions,
             addGroups,
@@ -8437,6 +8488,8 @@ app.post(
         results.push({
           shareKey: item.shareKey,
           shareName: item.shareName,
+          targetMountPoint: item.targetMountPoint,
+          targetRoot: item.targetRoot,
           sambaServerName: item.sambaServerName,
           ok: execRes.ok,
           action: actionLabel,
@@ -8449,13 +8502,17 @@ app.post(
           operations: execRes.operations || [],
         });
 
+        const shareRef = item.targetRoot
+          ? `${item.sambaServerName}/${item.shareName}/${item.targetRoot}`
+          : `${item.sambaServerName}/${item.shareName}`;
+
         store.appendAudit({
           actor: req.auth!.username,
           actorType: req.auth!.accountType,
           category: 'nextcloud',
           summary: execRes.ok
-            ? `${actionLabel === 'created' ? 'Created' : 'Updated'} Nextcloud SMB mount "${item.targetMountPoint}" on ${server.name} (${item.sambaServerName}/${item.shareName})`
-            : `Failed to sync "${item.shareName}" to Nextcloud ${server.name}`,
+            ? `${actionLabel === 'created' ? 'Created' : 'Updated'} Nextcloud SMB mount "${item.targetMountPoint}" on ${server.name} (${shareRef})`
+            : `Failed to sync "${item.shareName}${item.targetRoot ? `/${item.targetRoot}` : ''}" to Nextcloud ${server.name}`,
           command: execRes.commandPreview,
           mode,
           exitCode: execRes.ok ? 0 : 1,
@@ -8525,6 +8582,19 @@ app.delete(
       if (!execRes.ok) {
         res.status(502).json({ error: execRes.error || `Failed to delete mount ID ${mountId}.` });
         return;
+      }
+
+      // Clear any stale mountId link on stored overrides pointing to this deleted mount
+      const state = store.get();
+      let overrideChanged = false;
+      for (const ov of state.nextcloudShareOverrides) {
+        if (ov.nextcloudServerId === id && ov.mountId === mountId) {
+          ov.mountId = undefined;
+          overrideChanged = true;
+        }
+      }
+      if (overrideChanged) {
+        store.save();
       }
 
       const refreshedOverview = await buildNextcloudOverviewForServer(server, req.authToken!);

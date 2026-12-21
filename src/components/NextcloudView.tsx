@@ -81,8 +81,10 @@ export function NextcloudView({
   } | null>(null);
   const [deletingMount, setDeletingMount] = useState(false);
 
-  // Configure share drawer
+  // Configure share drawer (edit existing row OR add a new sub-path mount for a discovered share)
   const [configShare, setConfigShare] = useState<NextcloudReconciledShare | null>(null);
+  const [addingSubpath, setAddingSubpath] = useState(false);
+  const [cfgRoot, setCfgRoot] = useState('');
   const [cfgMountPoint, setCfgMountPoint] = useState('');
   const [cfgSmbHost, setCfgSmbHost] = useState('');
   const [cfgSmbDomain, setCfgSmbDomain] = useState('');
@@ -90,6 +92,7 @@ export function NextcloudView({
   const [cfgGroups, setCfgGroups] = useState<string[]>([]);
   const [cfgCustomGroupInput, setCfgCustomGroupInput] = useState('');
   const [cfgGroupFilter, setCfgGroupFilter] = useState('');
+  const [cfgFormError, setCfgFormError] = useState<string | null>(null);
   const [cfgOptions, setCfgOptions] = useState<NextcloudMountOptions>({
     enableSharing: false,
     filesystemCheckChanges: 1,
@@ -154,6 +157,20 @@ export function NextcloudView({
     }
   }, [selectedServerId, loadOverview]);
 
+  const uniqueBaseShares = useMemo(() => {
+    if (!overview) return [];
+    const seen = new Set<string>();
+    const list: NextcloudReconciledShare[] = [];
+    for (const s of overview.shares) {
+      if (!showSystemShares && s.hiddenSystemShare) continue;
+      const baseId = `${s.sambaServerId}::${s.shareName.toLowerCase()}`;
+      if (seen.has(baseId)) continue;
+      seen.add(baseId);
+      list.push(s);
+    }
+    return list;
+  }, [overview, showSystemShares]);
+
   const visibleShares = useMemo(() => {
     if (!overview) return [];
     const q = search.trim().toLowerCase();
@@ -162,7 +179,7 @@ export function NextcloudView({
       if (statusFilter !== 'all' && s.status !== statusFilter) return false;
       if (sambaServerFilter !== 'all' && s.sambaServerId !== sambaServerFilter) return false;
       if (!q) return true;
-      return `${s.shareName} ${s.targetMountPoint} ${s.sambaServerName} ${s.targetSmbHost} ${s.desiredGroups.join(' ')} ${s.shareComment}`
+      return `${s.shareName} ${s.targetRoot} ${s.targetMountPoint} ${s.sambaServerName} ${s.targetSmbHost} ${s.desiredGroups.join(' ')} ${s.shareComment}`
         .toLowerCase()
         .includes(q);
     });
@@ -267,15 +284,50 @@ export function NextcloudView({
   };
 
   const openConfigDrawer = (share: NextcloudReconciledShare) => {
+    setAddingSubpath(false);
     setConfigShare(share);
+    setCfgRoot(share.targetRoot || '');
     setCfgMountPoint(share.targetMountPoint);
     setCfgSmbHost(share.targetSmbHost);
     setCfgSmbDomain(share.targetSmbDomain);
-    setCfgUseCustomGroups(share.usingCustomGroups);
+    // Preserve existing Nextcloud groups on auto-discovered sub-path mounts unless user switches to Auto-detect
+    const preserveMountGroups = share.groupsSource === 'mount' && share.desiredGroups.length > 0;
+    setCfgUseCustomGroups(share.usingCustomGroups || preserveMountGroups);
     setCfgGroups([...share.desiredGroups]);
     setCfgCustomGroupInput('');
     setCfgGroupFilter('');
+    setCfgFormError(null);
     setCfgOptions({ ...share.desiredOptions });
+  };
+
+  const openAddSubpathDrawer = (initialBase?: NextcloudReconciledShare) => {
+    const base = initialBase || uniqueBaseShares[0];
+    if (!base) return;
+    setAddingSubpath(true);
+    setConfigShare(base);
+    setCfgRoot('');
+    setCfgMountPoint('');
+    setCfgSmbHost(base.targetSmbHost);
+    setCfgSmbDomain(base.targetSmbDomain);
+    setCfgUseCustomGroups(false);
+    setCfgGroups([...base.detectedGroups]);
+    setCfgCustomGroupInput('');
+    setCfgGroupFilter('');
+    setCfgFormError(null);
+    setCfgOptions({ ...(overview?.server.defaultOptions || base.desiredOptions) });
+  };
+
+  const handleSelectBaseShareForSubpath = (baseId: string) => {
+    const next = uniqueBaseShares.find(
+      (s) => `${s.sambaServerId}::${s.shareName.toLowerCase()}` === baseId
+    );
+    if (!next) return;
+    setConfigShare(next);
+    setCfgSmbHost(next.targetSmbHost);
+    setCfgSmbDomain(next.targetSmbDomain);
+    if (!cfgUseCustomGroups) {
+      setCfgGroups([...next.detectedGroups]);
+    }
   };
 
   const groupedAdGroups = useMemo(() => {
@@ -312,28 +364,48 @@ export function NextcloudView({
 
   const handleSaveConfig = async (andSync: boolean) => {
     if (!configShare || !selectedServerId) return;
+    const normalizedRoot = cfgRoot
+      .trim()
+      .replace(/\\+/g, '/')
+      .replace(/\/+/g, '/')
+      .replace(/^\/+|\/+$/g, '');
+    if (addingSubpath && !normalizedRoot) {
+      setCfgFormError('Enter a remote sub-path (for example, Documents or $user/Photos).');
+      return;
+    }
+    setCfgFormError(null);
     setSavingConfig(true);
     setError(null);
     try {
-      await apiFetch(`/api/nextcloud/servers/${encodeURIComponent(selectedServerId)}/overrides`, {
-        method: 'PUT',
-        body: JSON.stringify({
-          sambaServerId: configShare.sambaServerId,
-          shareName: configShare.shareName,
-          mountPoint: cfgMountPoint.trim(),
-          smbHost: cfgSmbHost.trim(),
-          smbDomain: cfgSmbDomain.trim(),
-          useCustomGroups: cfgUseCustomGroups,
-          groups: cfgUseCustomGroups ? cfgGroups : undefined,
-          options: cfgOptions,
-        }),
-      });
-      const key = configShare.shareKey;
+      const res = await apiFetch<{ ok: boolean; shareKey?: string }>(
+        `/api/nextcloud/servers/${encodeURIComponent(selectedServerId)}/overrides`,
+        {
+          method: 'PUT',
+          body: JSON.stringify({
+            sambaServerId: configShare.sambaServerId,
+            shareName: configShare.shareName,
+            root: normalizedRoot,
+            previousRoot: addingSubpath ? undefined : configShare.targetRoot,
+            mountId: addingSubpath ? undefined : (configShare.mountId ?? undefined),
+            mountPoint: cfgMountPoint.trim(),
+            smbHost: cfgSmbHost.trim(),
+            smbDomain: cfgSmbDomain.trim(),
+            useCustomGroups: cfgUseCustomGroups,
+            groups: cfgUseCustomGroups ? cfgGroups : undefined,
+            options: cfgOptions,
+          }),
+        }
+      );
+      const targetKey = res.shareKey || configShare.shareKey;
+      const shareLabel = normalizedRoot
+        ? `${configShare.shareName}/${normalizedRoot}`
+        : configShare.shareName;
       setConfigShare(null);
+      setAddingSubpath(false);
       if (andSync) {
-        await handleSync('selected', [key], key);
+        await handleSync('selected', [targetKey], targetKey);
       } else {
-        onNotify(`Saved Nextcloud sync preferences for "${configShare.shareName}".`);
+        onNotify(`Saved Nextcloud sync preferences for "${shareLabel}".`);
         await loadOverview(selectedServerId);
       }
     } catch (err) {
@@ -353,12 +425,21 @@ export function NextcloudView({
         body: JSON.stringify({
           sambaServerId: configShare.sambaServerId,
           shareName: configShare.shareName,
+          root: configShare.targetRoot,
+          previousRoot: configShare.targetRoot,
           reset: true,
         }),
       });
-      const shareName = configShare.shareName;
+      const shareLabel = configShare.targetRoot
+        ? `${configShare.shareName}/${configShare.targetRoot}`
+        : configShare.shareName;
       setConfigShare(null);
-      onNotify(`Reset sync overrides for "${shareName}" back to defaults.`);
+      setAddingSubpath(false);
+      onNotify(
+        configShare.isSubpathMount && !configShare.liveMount
+          ? `Removed unsynced sub-path entry "${shareLabel}".`
+          : `Reset sync overrides for "${shareLabel}" back to defaults.`
+      );
       await loadOverview(selectedServerId);
     } catch (err) {
       setError(err instanceof Error ? err.message : 'Failed to reset share settings.');
@@ -550,7 +631,15 @@ export function NextcloudView({
             {lastSyncResults.map((r) => (
               <div key={r.shareKey} className="flex flex-wrap items-start justify-between gap-2 px-5 py-2.5">
                 <div className="min-w-0">
-                  <span className="font-medium text-[#0F172A]">{r.shareName}</span>
+                  <span className="font-medium text-[#0F172A]">
+                    {r.shareName}
+                    {r.targetRoot ? (
+                      <span className="font-mono font-normal text-[#0066CC]">/{r.targetRoot}</span>
+                    ) : null}
+                  </span>
+                  {r.targetMountPoint && r.targetMountPoint !== r.shareName ? (
+                    <span className="ml-1.5 font-mono text-[#475569]">→ /{r.targetMountPoint}</span>
+                  ) : null}
                   <span className="ml-2 text-[#64748B]">· {r.sambaServerName}</span>
                   <p className={`mt-0.5 ${r.ok ? 'text-[#475569]' : 'text-[#B91C1C]'}`}>{r.message}</p>
                   {r.operations.length > 0 ? (
@@ -627,7 +716,7 @@ export function NextcloudView({
             ) : null}
           </div>
 
-          <div className="flex items-center gap-3 text-xs text-[#64748B]">
+          <div className="flex flex-wrap items-center gap-3 text-xs text-[#64748B]">
             <label className="inline-flex items-center gap-1.5 cursor-pointer select-none">
               <input
                 type="checkbox"
@@ -637,8 +726,19 @@ export function NextcloudView({
               />
               Show system shares
             </label>
+            {canManageShares && uniqueBaseShares.length > 0 ? (
+              <Button
+                variant="secondary"
+                size="sm"
+                onClick={() => openAddSubpathDrawer()}
+                disabled={loading || syncing}
+              >
+                <Plus className="h-3.5 w-3.5" />
+                Add Sub-path Mount
+              </Button>
+            ) : null}
             {overview ? (
-              <span className="hidden md:inline tabular-nums">
+              <span className="hidden xl:inline tabular-nums">
                 Checked {formatDateTime(overview.checkedAt)}
               </span>
             ) : null}
@@ -699,13 +799,18 @@ export function NextcloudView({
                       <td className="px-4 py-3 align-top">
                         <p className="font-medium text-[#0F172A]">
                           {share.shareName}
+                          {share.targetRoot ? (
+                            <span className="font-mono text-xs font-normal text-[#0066CC]">
+                              /{share.targetRoot}
+                            </span>
+                          ) : null}
                           {share.targetMountPoint !== share.shareName ? (
                             <span className="ml-2 font-mono text-xs font-normal text-[#475569]">
                               → /{share.targetMountPoint}
                             </span>
                           ) : null}
                         </p>
-                        <p className="mt-0.5 text-xs text-[#64748B] truncate max-w-[260px]">
+                        <p className="mt-0.5 text-xs text-[#64748B] truncate max-w-[280px]">
                           {share.shareComment || share.sharePath}
                         </p>
                       </td>
@@ -726,14 +831,22 @@ export function NextcloudView({
                           <div>
                             <p className="text-[#0F172A]">{share.desiredGroups.join(', ')}</p>
                             <p className="mt-0.5 text-[11px] text-[#64748B]">
-                              {share.usingCustomGroups ? 'Custom override' : 'Auto-detected from share'}
+                              {share.groupsSource === 'custom' || share.usingCustomGroups
+                                ? 'Custom override'
+                                : share.groupsSource === 'mount'
+                                  ? 'From Nextcloud mount'
+                                  : 'Auto-detected from share'}
                             </p>
                           </div>
                         ) : (
                           <div>
                             <p className="text-[#475569]">All Nextcloud users</p>
                             <p className="mt-0.5 text-[11px] text-[#64748B]">
-                              {share.usingCustomGroups ? 'Custom (unrestricted)' : 'No share group restriction'}
+                              {share.groupsSource === 'custom' || share.usingCustomGroups
+                                ? 'Custom (unrestricted)'
+                                : share.groupsSource === 'mount'
+                                  ? 'From Nextcloud mount'
+                                  : 'No share group restriction'}
                             </p>
                           </div>
                         )}
@@ -859,6 +972,7 @@ export function NextcloudView({
                       <td className="px-5 py-2.5 font-medium text-[#0F172A]">/{m.mountPoint}</td>
                       <td className="px-5 py-2.5 font-mono text-[#475569]">
                         //{m.host}/{m.share}
+                        {m.root ? `/${m.root.replace(/^\/+/, '')}` : ''}
                         {m.domain ? ` (${m.domain})` : ''}
                       </td>
                       <td className="px-5 py-2.5 text-[#475569]">
@@ -893,25 +1007,39 @@ export function NextcloudView({
       {/* Per-Share Sync Configuration Drawer */}
       <Drawer
         open={Boolean(configShare)}
-        onClose={() => setConfigShare(null)}
-        title={configShare ? `Configure Sync — ${configShare.shareName}` : 'Configure Share Sync'}
+        onClose={() => {
+          setConfigShare(null);
+          setAddingSubpath(false);
+          setCfgFormError(null);
+        }}
+        title={
+          addingSubpath
+            ? 'Add Sub-path Mount'
+            : configShare
+              ? `Configure Sync — ${configShare.shareName}${configShare.targetRoot ? `/${configShare.targetRoot}` : ''}`
+              : 'Configure Share Sync'
+        }
         subtitle={
           configShare
-            ? `${configShare.sambaServerName} · Customize mount point, allowed Nextcloud groups, and occ options.`
+            ? addingSubpath
+              ? 'Mount an additional subfolder of a discovered Samba share into Nextcloud.'
+              : `${configShare.sambaServerName} · Customize mount point, remote sub-path, allowed Nextcloud groups, and occ options.`
             : undefined
         }
         widthClass="max-w-2xl"
         footer={
           configShare ? (
             <div className="flex flex-wrap items-center justify-between gap-2">
-              {configShare.hasOverride ? (
+              {!addingSubpath && configShare.hasOverride ? (
                 <Button
                   variant="ghost"
                   size="sm"
                   disabled={savingConfig}
                   onClick={() => void handleResetConfig()}
                 >
-                  Reset to Defaults
+                  {configShare.isSubpathMount && !configShare.liveMount
+                    ? 'Remove Entry'
+                    : 'Reset to Defaults'}
                 </Button>
               ) : (
                 <span />
@@ -940,13 +1068,65 @@ export function NextcloudView({
       >
         {configShare ? (
           <div className="space-y-5">
-            <div className="grid grid-cols-1 sm:grid-cols-3 gap-3">
-              <Field label="Nextcloud Mount Point" hint="Folder name shown inside Nextcloud">
+            {cfgFormError ? (
+              <NoticeBanner tone="error" onDismiss={() => setCfgFormError(null)}>
+                {cfgFormError}
+              </NoticeBanner>
+            ) : null}
+
+            {addingSubpath ? (
+              <Field
+                label="Samba Share"
+                hint="Select the discovered Samba share that hosts this sub-path"
+              >
+                <select
+                  value={`${configShare.sambaServerId}::${configShare.shareName.toLowerCase()}`}
+                  onChange={(e) => handleSelectBaseShareForSubpath(e.target.value)}
+                  className={inputCls}
+                >
+                  {uniqueBaseShares.map((s) => (
+                    <option
+                      key={`${s.sambaServerId}::${s.shareName.toLowerCase()}`}
+                      value={`${s.sambaServerId}::${s.shareName.toLowerCase()}`}
+                    >
+                      {s.shareName} · {s.sambaServerName} ({s.targetSmbHost})
+                    </option>
+                  ))}
+                </select>
+              </Field>
+            ) : null}
+
+            <div className="grid grid-cols-1 sm:grid-cols-2 gap-3">
+              <Field
+                label="Nextcloud Mount Point"
+                hint="Folder name shown inside Nextcloud"
+              >
                 <input
                   type="text"
                   value={cfgMountPoint}
                   onChange={(e) => setCfgMountPoint(e.target.value)}
+                  placeholder={
+                    cfgRoot.trim()
+                      ? cfgRoot.trim().replace(/\\+/g, '/').split('/').filter(Boolean).pop() ||
+                        configShare.shareName
+                      : configShare.shareName
+                  }
                   className={inputCls}
+                />
+              </Field>
+              <Field
+                label="Remote Sub-path"
+                hint="Optional subfolder inside the share (-c root=...)"
+              >
+                <input
+                  type="text"
+                  value={cfgRoot}
+                  onChange={(e) => {
+                    setCfgRoot(e.target.value);
+                    if (cfgFormError) setCfgFormError(null);
+                  }}
+                  placeholder="e.g. Documents or $user/Photos"
+                  className={monoInputCls}
                 />
               </Field>
               <Field label="SMB Host" hint="-c host=...">

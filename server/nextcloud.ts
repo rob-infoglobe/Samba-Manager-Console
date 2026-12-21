@@ -35,12 +35,40 @@ export function isHiddenSystemShare(shareName: string): boolean {
   return SYSTEM_SHARE_NAMES.has(lower) || lower.endsWith('$');
 }
 
-export function makeShareKey(sambaServerId: string, shareName: string): string {
-  return `${sambaServerId}::${shareName.trim().toLowerCase()}`;
+export function normalizeSmbRoot(raw: string | undefined | null): string {
+  if (typeof raw !== 'string') return '';
+  return raw
+    .trim()
+    .replace(/\\+/g, '/')
+    .replace(/\/+/g, '/')
+    .replace(/^\/+|\/+$/g, '');
 }
 
-export function makeOverrideKey(nextcloudServerId: string, sambaServerId: string, shareName: string): string {
-  return `${nextcloudServerId}::${sambaServerId}::${shareName.trim().toLowerCase()}`;
+export function isValidSmbRoot(raw: string): boolean {
+  if (typeof raw !== 'string') return false;
+  if (raw.length > 240) return false;
+  if (/[\0\r\n\t\x1f]/.test(raw)) return false;
+  const normalized = normalizeSmbRoot(raw);
+  if (!normalized) return true;
+  const segments = normalized.split('/');
+  return !segments.some((seg) => seg === '..' || seg === '.');
+}
+
+export function makeShareKey(sambaServerId: string, shareName: string, root = ''): string {
+  const base = `${sambaServerId}::${shareName.trim().toLowerCase()}`;
+  const normRoot = normalizeSmbRoot(root);
+  return normRoot ? `${base}::${normRoot.toLowerCase()}` : base;
+}
+
+export function makeOverrideKey(
+  nextcloudServerId: string,
+  sambaServerId: string,
+  shareName: string,
+  root = ''
+): string {
+  const base = `${nextcloudServerId}::${sambaServerId}::${shareName.trim().toLowerCase()}`;
+  const normRoot = normalizeSmbRoot(root);
+  return normRoot ? `${base}::${normRoot.toLowerCase()}` : base;
 }
 
 export function isValidNextcloudServerId(id: string): boolean {
@@ -362,6 +390,7 @@ def main():
             host = clean_text(req.get("host"), 253)
             share = clean_text(req.get("share"), 128)
             domain = clean_text(req.get("domain", ""), 64)
+            root_raw = clean_text(req.get("root", ""), 240)
             options = req.get("options") or {}
             add_groups = req.get("addGroups") or []
             remove_groups = req.get("removeGroups") or []
@@ -371,6 +400,12 @@ def main():
                 fail("Invalid mountPoint, host, or share.")
             if domain is None or not DOMAIN_RE.match(domain):
                 fail("Invalid SMB domain.")
+            if root_raw is None:
+                fail("Invalid SMB root sub-path.")
+            root_parts = [seg for seg in root_raw.replace("\\\\", "/").split("/") if seg]
+            if any(seg in ("..", ".") for seg in root_parts):
+                fail("Invalid SMB root sub-path.")
+            root = "/".join(root_parts)
 
             ops = []
             if mount_id is None:
@@ -386,6 +421,8 @@ def main():
                 ]
                 if domain:
                     args.extend(["-c", f"domain={domain}"])
+                if root:
+                    args.extend(["-c", f"root={root}"])
                 out = run_occ(container, args)
                 m = re.search(r"(\\d+)", out)
                 if not m:
@@ -400,6 +437,7 @@ def main():
                     run_occ(container, ["files_external:config", str(mount_id), "share", share])
                     if domain:
                         run_occ(container, ["files_external:config", str(mount_id), "domain", domain])
+                    run_occ(container, ["files_external:config", str(mount_id), "root", root])
                     ops.append(f"Updated SMB target on mount ID {mount_id}")
 
             opt_enable_sharing = "true" if bool(options.get("enableSharing", False)) else "false"
@@ -697,6 +735,7 @@ export type WrapperPayload =
       host: string;
       share: string;
       domain: string;
+      root?: string;
       updateConfig?: boolean;
       options: NextcloudMountOptions;
       addGroups: string[];
@@ -750,6 +789,7 @@ export async function invokeNextcloudWrapper(
 
     if (payload.action === 'sync') {
       const ops: string[] = [];
+      const cleanRoot = normalizeSmbRoot(payload.root);
       let target = payload.mountId !== null ? list.find((m) => m.mountId === payload.mountId) : undefined;
       if (!target) {
         const nextId = list.reduce((max, m) => Math.max(max, m.mountId), 0) + 1;
@@ -761,7 +801,7 @@ export async function invokeNextcloudWrapper(
           host: payload.host,
           share: payload.share,
           domain: payload.domain,
-          root: '',
+          root: cleanRoot,
           applicableUsers: [],
           applicableGroups: [],
           options: { ...payload.options },
@@ -773,6 +813,7 @@ export async function invokeNextcloudWrapper(
           target.host = payload.host;
           target.share = payload.share;
           target.domain = payload.domain;
+          target.root = cleanRoot;
           target.mountPoint = payload.mountPoint;
           ops.push(`Updated SMB target on mount ID ${target.mountId}`);
         }
@@ -1275,142 +1316,381 @@ export function reconcileSharesWithNextcloud(params: {
     }
   }
 
-  const overrideMap = new Map<string, NextcloudShareOverride>();
+  // Group overrides by base Samba share key (one share can have multiple sub-path overrides)
+  const overridesByBaseShare = new Map<string, NextcloudShareOverride[]>();
   for (const ov of overrides) {
-    if (ov.nextcloudServerId === ncServer.id) {
-      overrideMap.set(makeShareKey(ov.sambaServerId, ov.shareName), ov);
-    }
+    if (ov.nextcloudServerId !== ncServer.id) continue;
+    const baseKey = makeShareKey(ov.sambaServerId, ov.shareName);
+    const list = overridesByBaseShare.get(baseKey);
+    if (list) list.push(ov);
+    else overridesByBaseShare.set(baseKey, [ov]);
   }
 
   const defaultDomain = ncServer.defaultDomain.trim() || workgroup.trim() || '';
 
-  const reconciled: NextcloudReconciledShare[] = fleetShares.map((share) => {
-    const shareKey = makeShareKey(share.serverId, share.name);
-    const ov = overrideMap.get(shareKey);
+  // Precompute host sets and assigned mounts per fleet share (1 Samba share -> N Nextcloud mounts)
+  interface ShareMatchContext {
+    share: FleetShareEntry;
+    baseKey: string;
+    shareLower: string;
+    defaultHost: string;
+    hostExactSet: Set<string>;
+    hostBaseSet: Set<string>;
+    mountPointLowerSet: Set<string>;
+    shareOverrides: NextcloudShareOverride[];
+    assignedMounts: NextcloudExternalMount[];
+  }
 
-    const targetMountPoint = (ov?.mountPoint || '').trim() || share.name;
-    const targetSmbHost = (ov?.smbHost || '').trim() || defaultSmbHostForShare(share, realm);
-    const targetSmbDomain =
-      ov?.smbDomain !== undefined ? ov.smbDomain.trim() : defaultDomain;
-    const desiredOptions = normalizeNextcloudMountOptions(ov?.options, ncServer.defaultOptions);
-
-    // Match live SMB mount first so we can preserve existing Nextcloud group capitalization
-    // Match order: exact (host, share) -> shortname host + share -> mountPoint + share
-    const targetShareLower = share.name.trim().toLowerCase();
-    const targetHostLower = targetSmbHost.trim().toLowerCase();
-    const targetHostBase = normalizeHostBase(targetSmbHost);
-    const targetMountLower = targetMountPoint.trim().toLowerCase();
-
-    const liveMount =
-      smbMounts.find(
-        (m) =>
-          !matchedMountIds.has(m.mountId) &&
-          m.share.trim().toLowerCase() === targetShareLower &&
-          m.host.trim().toLowerCase() === targetHostLower
-      ) ||
-      smbMounts.find(
-        (m) =>
-          !matchedMountIds.has(m.mountId) &&
-          m.share.trim().toLowerCase() === targetShareLower &&
-          normalizeHostBase(m.host) === targetHostBase &&
-          targetHostBase !== ''
-      ) ||
-      smbMounts.find(
-        (m) =>
-          !matchedMountIds.has(m.mountId) &&
-          m.share.trim().toLowerCase() === targetShareLower &&
-          m.mountPoint.trim().toLowerCase() === targetMountLower
-      ) ||
-      null;
-
-    if (liveMount) {
-      matchedMountIds.add(liveMount.mountId);
+  const contexts: ShareMatchContext[] = fleetShares.map((share) => {
+    const baseKey = makeShareKey(share.serverId, share.name);
+    const shareOverrides = overridesByBaseShare.get(baseKey) || [];
+    const defaultHost = defaultSmbHostForShare(share, realm);
+    const hostExactSet = new Set<string>();
+    const hostBaseSet = new Set<string>();
+    const addHostCandidate = (h: string | undefined) => {
+      const clean = (h || '').trim().toLowerCase();
+      if (!clean) return;
+      hostExactSet.add(clean);
+      const base = normalizeHostBase(clean);
+      if (base) hostBaseSet.add(base);
+    };
+    addHostCandidate(defaultHost);
+    addHostCandidate(share.serverHost);
+    addHostCandidate(share.serverName);
+    for (const ov of shareOverrides) {
+      addHostCandidate(ov.smbHost);
     }
 
-    // Share-specific canonical group map prioritizes exact casing from the matched Nextcloud mount and AD
-    const shareCanonicalGroups = new Map<string, string>(globalCanonicalGroups);
-    if (liveMount) {
-      for (const grp of liveMount.applicableGroups) {
-        registerCanonicalGroup(shareCanonicalGroups, grp, true);
-      }
-    }
-
-    const detectedGroups = extractDetectedGroupsFromShare(share, adGroups, {
-      canonicalGroupMap: shareCanonicalGroups,
-      workgroup,
-      realm,
-    });
-    const usingCustomGroups = Boolean(ov?.useCustomGroups);
-    const desiredGroups = usingCustomGroups
-      ? (ov?.groups || []).map((g) => {
-          const cleaned = cleanGroupDisplayName(g);
-          const canonical = shareCanonicalGroups.get(cleaned.toLowerCase());
-          return canonical && !hasUppercaseLetters(cleaned) && hasUppercaseLetters(canonical)
-            ? canonical
-            : cleaned;
-        }).filter(Boolean)
-      : [...detectedGroups];
-
-    const driftReasons: string[] = [];
-    let status: 'active' | 'out_of_sync' | 'not_synced' = 'not_synced';
-
-    if (liveMount) {
-      if (liveMount.host.trim().toLowerCase() !== targetHostLower && targetHostLower) {
-        driftReasons.push(`SMB host (${liveMount.host || 'unset'} → ${targetSmbHost})`);
-      }
-      if (
-        targetSmbDomain &&
-        liveMount.domain.trim().toLowerCase() !== targetSmbDomain.trim().toLowerCase()
-      ) {
-        driftReasons.push(`Domain (${liveMount.domain || 'unset'} → ${targetSmbDomain})`);
-      }
-      if (liveMount.options.enableSharing !== desiredOptions.enableSharing) {
-        driftReasons.push(`enable_sharing=${desiredOptions.enableSharing}`);
-      }
-      if (liveMount.options.filesystemCheckChanges !== desiredOptions.filesystemCheckChanges) {
-        driftReasons.push(`check_changes=${desiredOptions.filesystemCheckChanges}`);
-      }
-      if (liveMount.options.encrypt !== desiredOptions.encrypt) {
-        driftReasons.push(`encrypt=${desiredOptions.encrypt}`);
-      }
-      if (liveMount.options.previews !== desiredOptions.previews) {
-        driftReasons.push(`previews=${desiredOptions.previews}`);
-      }
-      const groupDiff = sameStringSetCaseInsensitive(desiredGroups, liveMount.applicableGroups);
-      if (groupDiff.missingInB.length > 0) {
-        driftReasons.push(`Add group: ${groupDiff.missingInB.join(', ')}`);
-      }
-      if (groupDiff.extraInB.length > 0) {
-        driftReasons.push(`Remove group: ${groupDiff.extraInB.join(', ')}`);
-      }
-      status = driftReasons.length === 0 ? 'active' : 'out_of_sync';
+    const mountPointLowerSet = new Set<string>([share.name.trim().toLowerCase()]);
+    for (const ov of shareOverrides) {
+      const mp = (ov.mountPoint || '').trim().toLowerCase();
+      if (mp) mountPointLowerSet.add(mp);
     }
 
     return {
-      shareKey,
-      sambaServerId: share.serverId,
-      sambaServerName: share.serverName,
-      sambaServerHost: share.serverHost,
-      sambaServerRole: share.serverRole,
-      isLocalServer: share.isLocal,
-      shareName: share.name,
-      sharePath: share.path,
-      shareComment: share.comment,
-      hiddenSystemShare: isHiddenSystemShare(share.name),
-      targetMountPoint,
-      targetSmbHost,
-      targetSmbDomain,
-      detectedGroups,
-      desiredGroups,
-      usingCustomGroups,
-      desiredOptions,
-      hasOverride: Boolean(ov),
-      status,
-      mountId: liveMount ? liveMount.mountId : null,
-      liveMount,
-      driftReasons,
+      share,
+      baseKey,
+      shareLower: share.name.trim().toLowerCase(),
+      defaultHost,
+      hostExactSet,
+      hostBaseSet,
+      mountPointLowerSet,
+      shareOverrides,
+      assignedMounts: [],
     };
   });
+
+  const assignMount = (ctx: ShareMatchContext, mount: NextcloudExternalMount) => {
+    if (matchedMountIds.has(mount.mountId)) return;
+    matchedMountIds.add(mount.mountId);
+    ctx.assignedMounts.push(mount);
+  };
+
+  // Pass 1: Match mounts explicitly linked via an override's mountId
+  for (const ctx of contexts) {
+    for (const ov of ctx.shareOverrides) {
+      if (typeof ov.mountId !== 'number') continue;
+      const mount = smbMounts.find(
+        (m) =>
+          !matchedMountIds.has(m.mountId) &&
+          m.mountId === ov.mountId &&
+          m.share.trim().toLowerCase() === ctx.shareLower
+      );
+      if (mount) {
+        assignMount(ctx, mount);
+      }
+    }
+  }
+
+  // Pass 2: Match ALL mounts with exact (host, share) match
+  for (const m of smbMounts) {
+    if (matchedMountIds.has(m.mountId)) continue;
+    const mShare = m.share.trim().toLowerCase();
+    const mHost = m.host.trim().toLowerCase();
+    if (!mShare || !mHost) continue;
+    const ctx = contexts.find((c) => c.shareLower === mShare && c.hostExactSet.has(mHost));
+    if (ctx) {
+      assignMount(ctx, m);
+    }
+  }
+
+  // Pass 3: Match ALL mounts with shortname host + share match
+  for (const m of smbMounts) {
+    if (matchedMountIds.has(m.mountId)) continue;
+    const mShare = m.share.trim().toLowerCase();
+    const mHostBase = normalizeHostBase(m.host);
+    if (!mShare || !mHostBase) continue;
+    const ctx = contexts.find((c) => c.shareLower === mShare && c.hostBaseSet.has(mHostBase));
+    if (ctx) {
+      assignMount(ctx, m);
+    }
+  }
+
+  // Pass 4: Fallback mountPoint + share match (e.g. when Nextcloud used an IP address for host)
+  // Also learn that host alias for the Samba server so sibling sub-path mounts on the same IP/host attach too
+  const learnedHostByServerId = new Map<string, Set<string>>();
+  for (const m of smbMounts) {
+    if (matchedMountIds.has(m.mountId)) continue;
+    const mShare = m.share.trim().toLowerCase();
+    const mMp = m.mountPoint.trim().toLowerCase();
+    if (!mShare || !mMp) continue;
+    const ctx = contexts.find(
+      (c) => c.shareLower === mShare && c.mountPointLowerSet.has(mMp)
+    );
+    if (ctx) {
+      assignMount(ctx, m);
+      const mHost = m.host.trim().toLowerCase();
+      if (mHost) {
+        const set = learnedHostByServerId.get(ctx.share.serverId) || new Set<string>();
+        set.add(mHost);
+        learnedHostByServerId.set(ctx.share.serverId, set);
+      }
+    }
+  }
+
+  // Pass 4b: Match remaining sibling mounts on any host alias learned in Pass 4 (or from already-matched mounts on that server)
+  for (const ctx of contexts) {
+    for (const m of ctx.assignedMounts) {
+      const mHost = m.host.trim().toLowerCase();
+      if (mHost) {
+        const set = learnedHostByServerId.get(ctx.share.serverId) || new Set<string>();
+        set.add(mHost);
+        learnedHostByServerId.set(ctx.share.serverId, set);
+      }
+    }
+  }
+  for (const m of smbMounts) {
+    if (matchedMountIds.has(m.mountId)) continue;
+    const mShare = m.share.trim().toLowerCase();
+    const mHost = m.host.trim().toLowerCase();
+    if (!mShare || !mHost) continue;
+    const ctx = contexts.find(
+      (c) => c.shareLower === mShare && learnedHostByServerId.get(c.share.serverId)?.has(mHost)
+    );
+    if (ctx) {
+      assignMount(ctx, m);
+    }
+  }
+
+  const usedShareKeys = new Set<string>();
+  const reconciled: NextcloudReconciledShare[] = [];
+
+  for (const ctx of contexts) {
+    const { share, shareOverrides, assignedMounts } = ctx;
+    const remainingOverrides = [...shareOverrides];
+    const remainingMounts = [...assignedMounts].sort((a, b) => a.mountId - b.mountId);
+    const pairs: Array<{
+      ov: NextcloudShareOverride | null;
+      liveMount: NextcloudExternalMount | null;
+    }> = [];
+
+    // 1. Pair overrides that explicitly reference a mountId
+    for (let i = remainingOverrides.length - 1; i >= 0; i -= 1) {
+      const ov = remainingOverrides[i];
+      if (typeof ov.mountId !== 'number') continue;
+      const mIdx = remainingMounts.findIndex((m) => m.mountId === ov.mountId);
+      if (mIdx >= 0) {
+        pairs.push({ ov, liveMount: remainingMounts[mIdx] });
+        remainingOverrides.splice(i, 1);
+        remainingMounts.splice(mIdx, 1);
+      }
+    }
+
+    // 2. Pair remaining overrides by normalized SMB root sub-path (preferring matching mountPoint on ties)
+    for (let i = remainingOverrides.length - 1; i >= 0; i -= 1) {
+      const ov = remainingOverrides[i];
+      const ovRoot = normalizeSmbRoot(ov.root).toLowerCase();
+      const ovMp = (ov.mountPoint || '').trim().toLowerCase();
+      let mIdx = -1;
+      if (ovMp) {
+        mIdx = remainingMounts.findIndex(
+          (m) =>
+            normalizeSmbRoot(m.root).toLowerCase() === ovRoot &&
+            m.mountPoint.trim().toLowerCase() === ovMp
+        );
+      }
+      if (mIdx < 0) {
+        mIdx = remainingMounts.findIndex(
+          (m) => normalizeSmbRoot(m.root).toLowerCase() === ovRoot
+        );
+      }
+      if (mIdx >= 0) {
+        pairs.push({ ov, liveMount: remainingMounts[mIdx] });
+        remainingOverrides.splice(i, 1);
+        remainingMounts.splice(mIdx, 1);
+      }
+    }
+
+    // 3. Emit remaining unpaired overrides (configured mounts not yet created in Nextcloud)
+    for (const ov of remainingOverrides) {
+      pairs.push({ ov, liveMount: null });
+    }
+
+    // 4. Emit remaining live mounts attached to this Samba share (e.g., multiple sub-path mounts on homes)
+    for (const liveMount of remainingMounts) {
+      pairs.push({ ov: null, liveMount });
+    }
+
+    // 5. If the share has neither overrides nor live mounts, emit the standard unsynced base share row
+    if (pairs.length === 0) {
+      pairs.push({ ov: null, liveMount: null });
+    }
+
+    // Sort pairs for stable display: base share (empty root) first, then sub-paths alphabetically, then mountId
+    pairs.sort((a, b) => {
+      const rootA = normalizeSmbRoot(a.ov?.root ?? a.liveMount?.root ?? '');
+      const rootB = normalizeSmbRoot(b.ov?.root ?? b.liveMount?.root ?? '');
+      if (rootA === '' && rootB !== '') return -1;
+      if (rootA !== '' && rootB === '') return 1;
+      const rootCmp = rootA.localeCompare(rootB, undefined, { numeric: true, sensitivity: 'base' });
+      if (rootCmp !== 0) return rootCmp;
+      const mpA = (a.ov?.mountPoint || a.liveMount?.mountPoint || share.name).trim();
+      const mpB = (b.ov?.mountPoint || b.liveMount?.mountPoint || share.name).trim();
+      const mpCmp = mpA.localeCompare(mpB, undefined, { numeric: true, sensitivity: 'base' });
+      if (mpCmp !== 0) return mpCmp;
+      return (a.liveMount?.mountId ?? 0) - (b.liveMount?.mountId ?? 0);
+    });
+
+    for (const { ov, liveMount } of pairs) {
+      const targetRoot =
+        ov?.root !== undefined
+          ? normalizeSmbRoot(ov.root)
+          : normalizeSmbRoot(liveMount?.root || '');
+      const isSubpathMount = targetRoot.length > 0;
+
+      const defaultSubpathMountName = isSubpathMount
+        ? targetRoot.split('/').filter(Boolean).pop() || share.name
+        : share.name;
+      const targetMountPoint =
+        (ov?.mountPoint || '').trim() ||
+        (liveMount?.mountPoint || '').trim() ||
+        defaultSubpathMountName;
+      const targetSmbHost = (ov?.smbHost || '').trim() || ctx.defaultHost;
+      const targetSmbDomain =
+        ov?.smbDomain !== undefined ? ov.smbDomain.trim() : defaultDomain;
+      const desiredOptions = normalizeNextcloudMountOptions(ov?.options, ncServer.defaultOptions);
+
+      let shareKey = makeShareKey(share.serverId, share.name, targetRoot);
+      if (usedShareKeys.has(shareKey)) {
+        if (liveMount) {
+          shareKey = `${shareKey}::mount-${liveMount.mountId}`;
+        }
+        let suffix = 2;
+        while (usedShareKeys.has(shareKey)) {
+          shareKey = `${makeShareKey(share.serverId, share.name, targetRoot)}::${suffix}`;
+          suffix += 1;
+        }
+      }
+      usedShareKeys.add(shareKey);
+
+      // Share-specific canonical group map prioritizes exact casing from the matched Nextcloud mount and AD
+      const shareCanonicalGroups = new Map<string, string>(globalCanonicalGroups);
+      if (liveMount) {
+        for (const grp of liveMount.applicableGroups) {
+          registerCanonicalGroup(shareCanonicalGroups, grp, true);
+        }
+      }
+
+      const detectedGroups = extractDetectedGroupsFromShare(share, adGroups, {
+        canonicalGroupMap: shareCanonicalGroups,
+        workgroup,
+        realm,
+      });
+
+      const usingCustomGroups = Boolean(ov?.useCustomGroups);
+      let groupsSource: 'share' | 'custom' | 'mount' = 'share';
+      let desiredGroups: string[];
+
+      if (usingCustomGroups) {
+        groupsSource = 'custom';
+        desiredGroups = (ov?.groups || [])
+          .map((g) => {
+            const cleaned = cleanGroupDisplayName(g);
+            const canonical = shareCanonicalGroups.get(cleaned.toLowerCase());
+            return canonical && !hasUppercaseLetters(cleaned) && hasUppercaseLetters(canonical)
+              ? canonical
+              : cleaned;
+          })
+          .filter(Boolean);
+      } else if (isSubpathMount && liveMount && !ov) {
+        // Sub-path mounts (such as per-folder mounts under \\server\homes) often carry distinct Nextcloud
+        // group restrictions that smb.conf does not know about; preserve them until explicitly overridden.
+        groupsSource = 'mount';
+        desiredGroups = [...liveMount.applicableGroups];
+      } else {
+        groupsSource = 'share';
+        desiredGroups = [...detectedGroups];
+      }
+
+      const targetHostLower = targetSmbHost.trim().toLowerCase();
+      const driftReasons: string[] = [];
+      let status: 'active' | 'out_of_sync' | 'not_synced' = 'not_synced';
+
+      if (liveMount) {
+        const liveRoot = normalizeSmbRoot(liveMount.root);
+        if (liveMount.host.trim().toLowerCase() !== targetHostLower && targetHostLower) {
+          driftReasons.push(`SMB host (${liveMount.host || 'unset'} → ${targetSmbHost})`);
+        }
+        if (
+          targetSmbDomain &&
+          liveMount.domain.trim().toLowerCase() !== targetSmbDomain.trim().toLowerCase()
+        ) {
+          driftReasons.push(`Domain (${liveMount.domain || 'unset'} → ${targetSmbDomain})`);
+        }
+        if (liveRoot.toLowerCase() !== targetRoot.toLowerCase()) {
+          driftReasons.push(`Sub-path (${liveRoot ? `/${liveRoot}` : '/'} → ${targetRoot ? `/${targetRoot}` : '/'})`);
+        }
+        if (liveMount.options.enableSharing !== desiredOptions.enableSharing) {
+          driftReasons.push(`enable_sharing=${desiredOptions.enableSharing}`);
+        }
+        if (liveMount.options.filesystemCheckChanges !== desiredOptions.filesystemCheckChanges) {
+          driftReasons.push(`check_changes=${desiredOptions.filesystemCheckChanges}`);
+        }
+        if (liveMount.options.encrypt !== desiredOptions.encrypt) {
+          driftReasons.push(`encrypt=${desiredOptions.encrypt}`);
+        }
+        if (liveMount.options.previews !== desiredOptions.previews) {
+          driftReasons.push(`previews=${desiredOptions.previews}`);
+        }
+        const groupDiff = sameStringSetCaseInsensitive(desiredGroups, liveMount.applicableGroups);
+        if (groupDiff.missingInB.length > 0) {
+          driftReasons.push(`Add group: ${groupDiff.missingInB.join(', ')}`);
+        }
+        if (groupDiff.extraInB.length > 0) {
+          driftReasons.push(`Remove group: ${groupDiff.extraInB.join(', ')}`);
+        }
+        status = driftReasons.length === 0 ? 'active' : 'out_of_sync';
+      }
+
+      reconciled.push({
+        shareKey,
+        sambaServerId: share.serverId,
+        sambaServerName: share.serverName,
+        sambaServerHost: share.serverHost,
+        sambaServerRole: share.serverRole,
+        isLocalServer: share.isLocal,
+        shareName: share.name,
+        sharePath: share.path,
+        shareComment: share.comment,
+        hiddenSystemShare: isHiddenSystemShare(share.name),
+        targetRoot,
+        isSubpathMount,
+        targetMountPoint,
+        targetSmbHost,
+        targetSmbDomain,
+        detectedGroups,
+        desiredGroups,
+        usingCustomGroups,
+        groupsSource,
+        desiredOptions,
+        hasOverride: Boolean(ov),
+        status,
+        mountId: liveMount ? liveMount.mountId : null,
+        liveMount,
+        driftReasons,
+      });
+    }
+  }
 
   const unmanagedMounts = smbMounts.filter((m) => !matchedMountIds.has(m.mountId));
 

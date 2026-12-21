@@ -892,6 +892,8 @@ export interface NextcloudShareOverride {
   nextcloudServerId: string;
   sambaServerId: string;
   shareName: string;
+  root?: string;
+  mountId?: number;
   mountPoint?: string;
   smbHost?: string;
   smbDomain?: string;
@@ -926,12 +928,15 @@ export interface NextcloudReconciledShare {
   sharePath: string;
   shareComment: string;
   hiddenSystemShare: boolean;
+  targetRoot: string;
+  isSubpathMount: boolean;
   targetMountPoint: string;
   targetSmbHost: string;
   targetSmbDomain: string;
   detectedGroups: string[];
   desiredGroups: string[];
   usingCustomGroups: boolean;
+  groupsSource?: 'share' | 'custom' | 'mount';
   desiredOptions: NextcloudMountOptions;
   hasOverride: boolean;
   status: 'active' | 'out_of_sync' | 'not_synced';
@@ -943,6 +948,8 @@ export interface NextcloudReconciledShare {
 export interface NextcloudShareSyncItemResult {
   shareKey: string;
   shareName: string;
+  targetMountPoint?: string;
+  targetRoot?: string;
   sambaServerName: string;
   ok: boolean;
   action: 'created' | 'updated' | 'unchanged' | 'deleted' | 'failed';
