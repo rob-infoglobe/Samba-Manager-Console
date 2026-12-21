@@ -70,6 +70,7 @@ function shouldStayLocal(url: string): boolean {
     url.startsWith('/api/auth/') ||
     url.startsWith('/api/peers') ||
     url.startsWith('/api/fleet/') ||
+    url.startsWith('/api/nextcloud') ||
     url.startsWith('/api/system/updates/') ||
     url.startsWith('/api/settings/network') ||
     (url.startsWith('/api/system/status') && !activePeer)

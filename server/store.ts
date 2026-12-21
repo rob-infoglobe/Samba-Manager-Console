@@ -11,6 +11,9 @@ import type {
   DnsBackend,
   GpoObject,
   GpoSettingsDocument,
+  NextcloudExternalMount,
+  NextcloudServer,
+  NextcloudShareOverride,
   OrganizationalUnit,
   PeerServer,
   SambaRole,
@@ -70,6 +73,9 @@ export interface PersistedState {
   admxBackups: AdmxBackupRecord[];
   sysvolRuns: SysvolSyncRun[];
   peerServers: PeerServer[];
+  nextcloudServers: NextcloudServer[];
+  nextcloudShareOverrides: NextcloudShareOverride[];
+  simNextcloudMounts?: Record<string, NextcloudExternalMount[]>;
   simPolicyDefs?: Record<string, { size: number; mtime: string; version: string }>;
   simSysvolFiles?: {
     local: Record<string, { size: number; mtime: string }>;
@@ -185,6 +191,9 @@ function createInitialState(): PersistedState {
     admxBackups: [],
     sysvolRuns: [],
     peerServers: [],
+    nextcloudServers: [],
+    nextcloudShareOverrides: [],
+    simNextcloudMounts: {},
     updateSettings: {
       autoCheck: true,
       repoUrl: 'https://github.com/rob-infoglobe/Samba-Manager-Console',
@@ -209,6 +218,11 @@ export class StateStore {
           if (!Array.isArray(parsed.admxBackups)) parsed.admxBackups = [];
           if (!Array.isArray(parsed.sysvolRuns)) parsed.sysvolRuns = [];
           if (!Array.isArray(parsed.peerServers)) parsed.peerServers = [];
+          if (!Array.isArray(parsed.nextcloudServers)) parsed.nextcloudServers = [];
+          if (!Array.isArray(parsed.nextcloudShareOverrides)) parsed.nextcloudShareOverrides = [];
+          if (!parsed.simNextcloudMounts || typeof parsed.simNextcloudMounts !== 'object') {
+            parsed.simNextcloudMounts = {};
+          }
           if (!parsed.updateSettings || typeof parsed.updateSettings !== 'object') {
             parsed.updateSettings = {
               autoCheck: true,

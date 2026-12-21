@@ -1,6 +1,7 @@
 import React from 'react';
 import {
   Activity,
+  Cloud,
   FileCode2,
   FileSliders,
   FolderGit2,
@@ -36,6 +37,7 @@ const VIEW_TITLES: Record<ViewId, string> = {
   overview: 'Overview',
   domain: 'Domain & Role Setup',
   shares: 'Shares & Permissions',
+  nextcloud: 'Nextcloud Share Sync',
   users: 'AD Users',
   groups: 'AD Groups',
   ous: 'Organizational Units',
@@ -55,6 +57,7 @@ export function AppShell({
   activeView,
   peers,
   activePeer,
+  nextcloudCount,
   onSelectPeer,
   onSelectView,
   onRedetect,
@@ -69,6 +72,7 @@ export function AppShell({
   activeView: ViewId;
   peers: PeerServer[];
   activePeer: PeerServer | null;
+  nextcloudCount: number;
   onSelectPeer: (peerId: string | null) => void;
   onSelectView: (view: ViewId) => void;
   onRedetect: () => void;
@@ -90,6 +94,7 @@ export function AppShell({
     { id: 'overview', label: 'Overview', icon: LayoutDashboard, section: 'core', visible: true },
     { id: 'domain', label: 'Domain Setup', icon: Globe, section: 'core', visible: isRoot || user.capabilities.manageDomain },
     { id: 'shares', label: 'Shares', icon: HardDrive, section: 'core', visible: true },
+    { id: 'nextcloud', label: 'Nextcloud', icon: Cloud, section: 'core', visible: nextcloudCount > 0 },
     { id: 'users', label: 'AD Users', icon: Users, section: 'directory', visible: isDomainActive },
     { id: 'groups', label: 'AD Groups', icon: FolderGit2, section: 'directory', visible: isDomainActive },
     { id: 'ous', label: 'OU Tree', icon: FolderTree, section: 'directory', visible: isDomainActive },

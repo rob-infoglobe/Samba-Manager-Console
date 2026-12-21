@@ -47,7 +47,30 @@ import type {
   FsBrowseEntry,
   FsBrowseResponse,
   AppUpdateSettings,
+  NextcloudServer,
+  NextcloudShareOverride,
+  NextcloudShareSyncItemResult,
+  NextcloudSharesOverviewResponse,
 } from './src/types.ts';
+import {
+  DEFAULT_NEXTCLOUD_CONTAINER,
+  DEFAULT_NEXTCLOUD_OPTIONS,
+  DEFAULT_NEXTCLOUD_SSH_USER,
+  buildNextcloudSetupBundle,
+  computeGroupSyncDiff,
+  deleteNextcloudSshKeys,
+  ensureNextcloudSshKey,
+  invokeNextcloudWrapper,
+  isSafeSingleLineText,
+  isValidContainerName,
+  isValidNextcloudServerId,
+  isValidSmbDomain,
+  isValidSshHost,
+  isValidSshUser,
+  makeOverrideKey,
+  normalizeNextcloudMountOptions,
+  reconcileSharesWithNextcloud,
+} from './server/nextcloud.ts';
 import {
   DEFAULT_GITHUB_REF,
   DEFAULT_GITHUB_URL,
@@ -7281,7 +7304,7 @@ app.post('/api/peers/:id/logout', requireAuth, async (req: AuthedRequest, res) =
 });
 
 // Strict server-side proxy: only forwards to registered peer IDs and safe /api/* paths
-const BLOCKED_PROXY_PREFIXES = ['/api/auth/setup-root', '/api/peers'];
+const BLOCKED_PROXY_PREFIXES = ['/api/auth/setup-root', '/api/peers', '/api/nextcloud'];
 
 app.all('/api/peers/:id/proxy/*', requireAuth, async (req: AuthedRequest, res) => {
   try {
@@ -7554,49 +7577,108 @@ app.all('/api/peers/:id/proxy/*', requireAuth, async (req: AuthedRequest, res) =
   }
 });
 
-// Unified multi-server shares aggregator (auto-tests AD domain credentials on each registered peer)
-app.get('/api/fleet/shares', requireAuth, async (req: AuthedRequest, res) => {
-  try {
-    const localToken = req.authToken!;
-    const system = await inspectSystemStatus();
-    const { mode, binaries } = detectActiveMode();
-    const detected = detectConfigFromSmbConf(getActiveSmbConf());
-    const sessionData =
-      mode === 'live' && binaries.smbstatus
-        ? await readLiveSmbSessions()
-        : { sessions: store.get().sessions, locks: store.get().locks };
+async function collectFleetShares(localToken: string): Promise<{
+  system: SystemStatus;
+  shares: FleetShareEntry[];
+  servers: FleetShareServerStatus[];
+}> {
+  const system = await inspectSystemStatus();
+  const { mode, binaries } = detectActiveMode();
+  const detected = detectConfigFromSmbConf(getActiveSmbConf());
+  const sessionData =
+    mode === 'live' && binaries.smbstatus
+      ? await readLiveSmbSessions()
+      : { sessions: store.get().sessions, locks: store.get().locks };
 
-    const localShares: FleetShareEntry[] = detected.shares.map((s) => ({
-      ...s,
-      activeConnections: sessionData.sessions.filter((sess) =>
-        sess.shareNames.some((n) => n.toLowerCase() === s.name.toLowerCase())
-      ).length,
+  const localShares: FleetShareEntry[] = detected.shares.map((s) => ({
+    ...s,
+    activeConnections: sessionData.sessions.filter((sess) =>
+      sess.shareNames.some((n) => n.toLowerCase() === s.name.toLowerCase())
+    ).length,
+    serverId: 'local',
+    serverName: system.hostname,
+    serverHost: system.hostname,
+    serverRole: system.role,
+    isLocal: true,
+  }));
+
+  const servers: FleetShareServerStatus[] = [
+    {
       serverId: 'local',
-      serverName: system.hostname,
-      serverHost: system.hostname,
-      serverRole: system.role,
+      name: system.hostname,
+      host: system.hostname,
+      role: system.role,
       isLocal: true,
-    }));
+      status: 'ok',
+      error: null,
+      shareCount: localShares.length,
+    },
+  ];
+  const allShares: FleetShareEntry[] = [...localShares];
 
-    const servers: FleetShareServerStatus[] = [
-      {
-        serverId: 'local',
-        name: system.hostname,
-        host: system.hostname,
-        role: system.role,
-        isLocal: true,
-        status: 'ok',
-        error: null,
-        shareCount: localShares.length,
-      },
-    ];
-    const allShares: FleetShareEntry[] = [...localShares];
+  const peers = store.get().peerServers;
+  const peerResults = await Promise.all(
+    peers.map(async (peer) => {
+      const authRes = await ensurePeerSession(localToken, peer);
+      if (!authRes.session) {
+        return {
+          server: {
+            serverId: peer.id,
+            name: peer.name,
+            host: peer.host,
+            role: peer.roleHint || ('member' as SambaRole),
+            isLocal: false,
+            status: authRes.offline ? ('offline' as const) : ('auth_required' as const),
+            error: authRes.error || `Sign in required on ${peer.name}.`,
+            shareCount: 0,
+          },
+          shares: [] as FleetShareEntry[],
+        };
+      }
 
-    const peers = store.get().peerServers;
-    const peerResults = await Promise.all(
-      peers.map(async (peer) => {
-        const authRes = await ensurePeerSession(localToken, peer);
-        if (!authRes.session) {
+      if (mode === 'simulator') {
+        const baseShares = store.getSharesWithCounts().map((s) => ({
+          ...s,
+          serverId: peer.id,
+          serverName: peer.name,
+          serverHost: peer.host,
+          serverRole: peer.roleHint || ('member' as SambaRole),
+          isLocal: false,
+        }));
+        return {
+          server: {
+            serverId: peer.id,
+            name: peer.name,
+            host: peer.host,
+            role: peer.roleHint || ('member' as SambaRole),
+            isLocal: false,
+            status: 'ok' as const,
+            error: null,
+            shareCount: baseShares.length,
+          },
+          shares: baseShares,
+        };
+      }
+
+      try {
+        let resp = await peerHttpRequest(peer, '/api/shares', {
+          method: 'GET',
+          bearerToken: authRes.session.token,
+          timeoutMs: 8000,
+        });
+        if (resp.status === 401) {
+          peerSessions.delete(peerSessionKey(localToken, peer.id));
+          const retry = await ensurePeerSession(localToken, peer, { forceRetry: true });
+          if (retry.session) {
+            resp = await peerHttpRequest(peer, '/api/shares', {
+              method: 'GET',
+              bearerToken: retry.session.token,
+              timeoutMs: 8000,
+            });
+          }
+        }
+        if (resp.status === 401) {
+          peerSessions.delete(peerSessionKey(localToken, peer.id));
           return {
             server: {
               serverId: peer.id,
@@ -7604,110 +7686,14 @@ app.get('/api/fleet/shares', requireAuth, async (req: AuthedRequest, res) => {
               host: peer.host,
               role: peer.roleHint || ('member' as SambaRole),
               isLocal: false,
-              status: authRes.offline ? ('offline' as const) : ('auth_required' as const),
-              error: authRes.error || `Sign in required on ${peer.name}.`,
+              status: 'auth_required' as const,
+              error: `Session expired on ${peer.name}.`,
               shareCount: 0,
             },
             shares: [] as FleetShareEntry[],
           };
         }
-
-        if (mode === 'simulator') {
-          const baseShares = store.getSharesWithCounts().map((s) => ({
-            ...s,
-            serverId: peer.id,
-            serverName: peer.name,
-            serverHost: peer.host,
-            serverRole: peer.roleHint || ('member' as SambaRole),
-            isLocal: false,
-          }));
-          return {
-            server: {
-              serverId: peer.id,
-              name: peer.name,
-              host: peer.host,
-              role: peer.roleHint || ('member' as SambaRole),
-              isLocal: false,
-              status: 'ok' as const,
-              error: null,
-              shareCount: baseShares.length,
-            },
-            shares: baseShares,
-          };
-        }
-
-        try {
-          let resp = await peerHttpRequest(peer, '/api/shares', {
-            method: 'GET',
-            bearerToken: authRes.session.token,
-            timeoutMs: 8000,
-          });
-          if (resp.status === 401) {
-            peerSessions.delete(peerSessionKey(localToken, peer.id));
-            const retry = await ensurePeerSession(localToken, peer, { forceRetry: true });
-            if (retry.session) {
-              resp = await peerHttpRequest(peer, '/api/shares', {
-                method: 'GET',
-                bearerToken: retry.session.token,
-                timeoutMs: 8000,
-              });
-            }
-          }
-          if (resp.status === 401) {
-            peerSessions.delete(peerSessionKey(localToken, peer.id));
-            return {
-              server: {
-                serverId: peer.id,
-                name: peer.name,
-                host: peer.host,
-                role: peer.roleHint || ('member' as SambaRole),
-                isLocal: false,
-                status: 'auth_required' as const,
-                error: `Session expired on ${peer.name}.`,
-                shareCount: 0,
-              },
-              shares: [] as FleetShareEntry[],
-            };
-          }
-          if (resp.status < 200 || resp.status >= 300) {
-            return {
-              server: {
-                serverId: peer.id,
-                name: peer.name,
-                host: peer.host,
-                role: peer.roleHint || ('member' as SambaRole),
-                isLocal: false,
-                status: 'offline' as const,
-                error: `HTTP ${resp.status} from ${peer.name}.`,
-                shareCount: 0,
-              },
-              shares: [] as FleetShareEntry[],
-            };
-          }
-          const parsed = JSON.parse(resp.bodyText || '{}') as { shares?: SmbShare[] };
-          const list = Array.isArray(parsed.shares) ? parsed.shares : [];
-          const mapped: FleetShareEntry[] = list.map((s) => ({
-            ...s,
-            serverId: peer.id,
-            serverName: peer.name,
-            serverHost: peer.host,
-            serverRole: peer.roleHint || ('member' as SambaRole),
-            isLocal: false,
-          }));
-          return {
-            server: {
-              serverId: peer.id,
-              name: peer.name,
-              host: peer.host,
-              role: peer.roleHint || ('member' as SambaRole),
-              isLocal: false,
-              status: 'ok' as const,
-              error: null,
-              shareCount: mapped.length,
-            },
-            shares: mapped,
-          };
-        } catch (err) {
+        if (resp.status < 200 || resp.status >= 300) {
           return {
             server: {
               serverId: peer.id,
@@ -7716,26 +7702,831 @@ app.get('/api/fleet/shares', requireAuth, async (req: AuthedRequest, res) => {
               role: peer.roleHint || ('member' as SambaRole),
               isLocal: false,
               status: 'offline' as const,
-              error: err instanceof Error ? err.message : `Unable to reach ${peer.name}.`,
+              error: `HTTP ${resp.status} from ${peer.name}.`,
               shareCount: 0,
             },
             shares: [] as FleetShareEntry[],
           };
         }
-      })
-    );
+        const parsed = JSON.parse(resp.bodyText || '{}') as { shares?: SmbShare[] };
+        const list = Array.isArray(parsed.shares) ? parsed.shares : [];
+        const mapped: FleetShareEntry[] = list.map((s) => ({
+          ...s,
+          serverId: peer.id,
+          serverName: peer.name,
+          serverHost: peer.host,
+          serverRole: peer.roleHint || ('member' as SambaRole),
+          isLocal: false,
+        }));
+        return {
+          server: {
+            serverId: peer.id,
+            name: peer.name,
+            host: peer.host,
+            role: peer.roleHint || ('member' as SambaRole),
+            isLocal: false,
+            status: 'ok' as const,
+            error: null,
+            shareCount: mapped.length,
+          },
+          shares: mapped,
+        };
+      } catch (err) {
+        return {
+          server: {
+            serverId: peer.id,
+            name: peer.name,
+            host: peer.host,
+            role: peer.roleHint || ('member' as SambaRole),
+            isLocal: false,
+            status: 'offline' as const,
+            error: err instanceof Error ? err.message : `Unable to reach ${peer.name}.`,
+            shareCount: 0,
+          },
+          shares: [] as FleetShareEntry[],
+        };
+      }
+    })
+  );
 
-    for (const r of peerResults) {
-      servers.push(r.server);
-      allShares.push(...r.shares);
-    }
+  for (const r of peerResults) {
+    servers.push(r.server);
+    allShares.push(...r.shares);
+  }
 
-    const payload: FleetSharesResponse = { shares: allShares, servers };
+  return { system, shares: allShares, servers };
+}
+
+// Unified multi-server shares aggregator (auto-tests AD domain credentials on each registered peer)
+app.get('/api/fleet/shares', requireAuth, async (req: AuthedRequest, res) => {
+  try {
+    const result = await collectFleetShares(req.authToken!);
+    const payload: FleetSharesResponse = { shares: result.shares, servers: result.servers };
     res.json(payload);
   } catch (err) {
     sendError(res, err, 500);
   }
 });
+
+// ---------------------------------------------------------------------------
+// Nextcloud AIO External Storage Sync Connector
+// ---------------------------------------------------------------------------
+
+function canManageNextcloud(user: AuthUser): boolean {
+  return user.role === 'root' || user.capabilities.manageDomain || user.capabilities.editConfig;
+}
+
+async function buildNextcloudOverviewForServer(
+  ncServer: NextcloudServer,
+  localToken: string
+): Promise<NextcloudSharesOverviewResponse> {
+  const fleet = await collectFleetShares(localToken);
+  const system = fleet.system;
+  const isLiveAd = system.mode === 'live' && system.role !== 'standalone';
+  let adGroups: AdGroup[] = [];
+  try {
+    adGroups = isLiveAd
+      ? await readLiveAdGroups({
+          role: system.role,
+          realm: system.realm,
+          workgroup: system.workgroup,
+          baseDn: system.baseDn,
+        })
+      : store.get().adGroups;
+  } catch {
+    adGroups = store.get().adGroups;
+  }
+
+  const listRes = await invokeNextcloudWrapper(ncServer, { action: 'list' }, system.mode, store);
+  const liveMounts = listRes.ok && listRes.mounts ? listRes.mounts : [];
+  if (listRes.hostKeyFingerprint && listRes.hostKeyFingerprint !== ncServer.hostKeyFingerprint) {
+    ncServer.hostKeyFingerprint = listRes.hostKeyFingerprint;
+    store.save();
+  }
+
+  const reconciled = reconcileSharesWithNextcloud({
+    ncServer,
+    fleetShares: fleet.shares,
+    liveMounts,
+    overrides: store.get().nextcloudShareOverrides,
+    adGroups,
+    realm: system.realm,
+    workgroup: system.workgroup,
+  });
+
+  return {
+    server: ncServer,
+    reachable: listRes.ok,
+    connectionError: listRes.ok ? null : listRes.error || 'Unable to query Nextcloud over SSH.',
+    checkedAt: new Date().toISOString(),
+    mode: system.mode,
+    fleetServers: fleet.servers,
+    shares: reconciled.shares,
+    unmanagedMounts: reconciled.unmanagedMounts,
+    summary: reconciled.summary,
+  };
+}
+
+app.get('/api/nextcloud/servers', requireAuth, async (req: AuthedRequest, res) => {
+  try {
+    const system = await inspectSystemStatus();
+    const servers = store.get().nextcloudServers;
+    res.json({
+      servers,
+      canManage: canManageNextcloud(req.auth!),
+      defaultDomain: system.workgroup || (system.realm ? system.realm.split('.')[0].toUpperCase() : ''),
+    });
+  } catch (err) {
+    sendError(res, err, 500);
+  }
+});
+
+app.post('/api/nextcloud/servers', requireAuth, async (req: AuthedRequest, res) => {
+  try {
+    if (!canManageNextcloud(req.auth!)) {
+      res.status(403).json({ error: 'Administrator privileges are required to configure Nextcloud servers.' });
+      return;
+    }
+    const body = (req.body || {}) as Record<string, unknown>;
+    const name = String(body.name || '').trim();
+    const sshHost = String(body.sshHost || '').trim();
+    const sshPort = Number(body.sshPort ?? 22);
+    const sshUser = String(body.sshUser || DEFAULT_NEXTCLOUD_SSH_USER).trim();
+    const containerName = String(body.containerName || DEFAULT_NEXTCLOUD_CONTAINER).trim();
+    const defaultDomain = String(body.defaultDomain || '').trim();
+
+    if (!name || !isSafeSingleLineText(name, 80)) {
+      res.status(400).json({ error: 'Please provide a valid display name (up to 80 characters).' });
+      return;
+    }
+    if (!isValidSshHost(sshHost)) {
+      res.status(400).json({ error: 'Please provide a valid SSH hostname or IP address.' });
+      return;
+    }
+    if (!Number.isInteger(sshPort) || sshPort < 1 || sshPort > 65535) {
+      res.status(400).json({ error: 'SSH port must be between 1 and 65535.' });
+      return;
+    }
+    if (!isValidSshUser(sshUser)) {
+      res.status(400).json({
+        error: 'SSH username must start with a lowercase letter or underscore and contain only a-z, 0-9, _, or -.',
+      });
+      return;
+    }
+    if (!isValidContainerName(containerName)) {
+      res.status(400).json({ error: 'Invalid Docker container name.' });
+      return;
+    }
+    if (!isValidSmbDomain(defaultDomain)) {
+      res.status(400).json({ error: 'Invalid SMB domain or workgroup name.' });
+      return;
+    }
+
+    const system = await inspectSystemStatus();
+    const id = `nc-${crypto.randomBytes(6).toString('hex')}`;
+    const keyInfo = ensureNextcloudSshKey(id, `samba-console@${system.hostname}`);
+    const now = new Date().toISOString();
+    const defaultOptions = normalizeNextcloudMountOptions(
+      (body.defaultOptions || {}) as Record<string, unknown>,
+      DEFAULT_NEXTCLOUD_OPTIONS
+    );
+
+    const server: NextcloudServer = {
+      id,
+      name,
+      sshHost,
+      sshPort,
+      sshUser,
+      containerName,
+      defaultDomain: defaultDomain || system.workgroup || '',
+      defaultOptions,
+      sshPublicKey: keyInfo.publicKey,
+      sshKeyFingerprint: keyInfo.fingerprint,
+      hostKeyFingerprint: null,
+      createdAt: now,
+      updatedAt: now,
+      lastTestedAt: null,
+      lastTestOk: null,
+      lastTestMessage: null,
+      lastMountCount: null,
+    };
+
+    store.get().nextcloudServers.push(server);
+    store.save();
+
+    const setup = buildNextcloudSetupBundle(server);
+    store.appendAudit({
+      actor: req.auth!.username,
+      actorType: req.auth!.accountType,
+      category: 'nextcloud',
+      summary: `Added Nextcloud server "${server.name}" (${server.sshUser}@${server.sshHost}:${server.sshPort})`,
+      command: `ssh-keygen -t ed25519 (${server.sshKeyFingerprint})`,
+      mode: system.mode,
+      exitCode: 0,
+      durationMs: 1,
+      stdout: `Generated SSH key ${server.sshKeyFingerprint} for container ${server.containerName}`,
+      stderr: '',
+    });
+
+    res.status(201).json({ server, setup });
+  } catch (err) {
+    sendError(res, err, 500);
+  }
+});
+
+app.put('/api/nextcloud/servers/:id', requireAuth, async (req: AuthedRequest, res) => {
+  try {
+    if (!canManageNextcloud(req.auth!)) {
+      res.status(403).json({ error: 'Administrator privileges are required to update Nextcloud servers.' });
+      return;
+    }
+    const id = String(req.params.id || '').trim();
+    if (!isValidNextcloudServerId(id)) {
+      res.status(400).json({ error: 'Invalid Nextcloud server ID.' });
+      return;
+    }
+    const server = store.get().nextcloudServers.find((s) => s.id === id);
+    if (!server) {
+      res.status(404).json({ error: 'Nextcloud server not found.' });
+      return;
+    }
+
+    const body = (req.body || {}) as Record<string, unknown>;
+    const name = body.name !== undefined ? String(body.name).trim() : server.name;
+    const sshHost = body.sshHost !== undefined ? String(body.sshHost).trim() : server.sshHost;
+    const sshPort = body.sshPort !== undefined ? Number(body.sshPort) : server.sshPort;
+    const sshUser = body.sshUser !== undefined ? String(body.sshUser).trim() : server.sshUser;
+    const containerName =
+      body.containerName !== undefined ? String(body.containerName).trim() : server.containerName;
+    const defaultDomain =
+      body.defaultDomain !== undefined ? String(body.defaultDomain).trim() : server.defaultDomain;
+
+    if (!name || !isSafeSingleLineText(name, 80)) {
+      res.status(400).json({ error: 'Please provide a valid display name.' });
+      return;
+    }
+    if (!isValidSshHost(sshHost)) {
+      res.status(400).json({ error: 'Please provide a valid SSH hostname or IP address.' });
+      return;
+    }
+    if (!Number.isInteger(sshPort) || sshPort < 1 || sshPort > 65535) {
+      res.status(400).json({ error: 'SSH port must be between 1 and 65535.' });
+      return;
+    }
+    if (!isValidSshUser(sshUser)) {
+      res.status(400).json({ error: 'Invalid SSH username.' });
+      return;
+    }
+    if (!isValidContainerName(containerName)) {
+      res.status(400).json({ error: 'Invalid Docker container name.' });
+      return;
+    }
+    if (!isValidSmbDomain(defaultDomain)) {
+      res.status(400).json({ error: 'Invalid SMB domain or workgroup name.' });
+      return;
+    }
+
+    const hostChanged = sshHost !== server.sshHost || sshPort !== server.sshPort;
+    server.name = name;
+    server.sshHost = sshHost;
+    server.sshPort = sshPort;
+    server.sshUser = sshUser;
+    server.containerName = containerName;
+    server.defaultDomain = defaultDomain;
+    if (body.defaultOptions && typeof body.defaultOptions === 'object') {
+      server.defaultOptions = normalizeNextcloudMountOptions(
+        body.defaultOptions as Record<string, unknown>,
+        server.defaultOptions
+      );
+    }
+    if (hostChanged) {
+      server.hostKeyFingerprint = null;
+    }
+    server.updatedAt = new Date().toISOString();
+    store.save();
+
+    const setup = buildNextcloudSetupBundle(server);
+    const { mode } = detectActiveMode();
+    store.appendAudit({
+      actor: req.auth!.username,
+      actorType: req.auth!.accountType,
+      category: 'nextcloud',
+      summary: `Updated Nextcloud server "${server.name}" (${server.sshUser}@${server.sshHost}:${server.sshPort})`,
+      command: `nextcloud-config update ${server.id}`,
+      mode,
+      exitCode: 0,
+      durationMs: 1,
+      stdout: `Container: ${server.containerName}, Domain: ${server.defaultDomain}`,
+      stderr: '',
+    });
+
+    res.json({ server, setup });
+  } catch (err) {
+    sendError(res, err, 500);
+  }
+});
+
+app.delete('/api/nextcloud/servers/:id', requireAuth, (req: AuthedRequest, res) => {
+  try {
+    if (!canManageNextcloud(req.auth!)) {
+      res.status(403).json({ error: 'Administrator privileges are required to remove Nextcloud servers.' });
+      return;
+    }
+    const id = String(req.params.id || '').trim();
+    if (!isValidNextcloudServerId(id)) {
+      res.status(400).json({ error: 'Invalid Nextcloud server ID.' });
+      return;
+    }
+    const state = store.get();
+    const idx = state.nextcloudServers.findIndex((s) => s.id === id);
+    if (idx < 0) {
+      res.status(404).json({ error: 'Nextcloud server not found.' });
+      return;
+    }
+    const [removed] = state.nextcloudServers.splice(idx, 1);
+    state.nextcloudShareOverrides = state.nextcloudShareOverrides.filter(
+      (o) => o.nextcloudServerId !== id
+    );
+    if (state.simNextcloudMounts) {
+      delete state.simNextcloudMounts[id];
+    }
+    store.save();
+    deleteNextcloudSshKeys(id);
+
+    const { mode } = detectActiveMode();
+    store.appendAudit({
+      actor: req.auth!.username,
+      actorType: req.auth!.accountType,
+      category: 'nextcloud',
+      summary: `Removed Nextcloud server "${removed.name}"`,
+      command: `nextcloud-config delete ${id}`,
+      mode,
+      exitCode: 0,
+      durationMs: 1,
+      stdout: 'Removed server configuration and local SSH keys.',
+      stderr: '',
+    });
+
+    res.json({ deleted: true, id });
+  } catch (err) {
+    sendError(res, err, 500);
+  }
+});
+
+app.get('/api/nextcloud/servers/:id/setup', requireAuth, async (req: AuthedRequest, res) => {
+  try {
+    if (!canManageNextcloud(req.auth!)) {
+      res.status(403).json({ error: 'Administrator privileges are required to view Nextcloud host setup commands.' });
+      return;
+    }
+    const id = String(req.params.id || '').trim();
+    if (!isValidNextcloudServerId(id)) {
+      res.status(400).json({ error: 'Invalid Nextcloud server ID.' });
+      return;
+    }
+    const server = store.get().nextcloudServers.find((s) => s.id === id);
+    if (!server) {
+      res.status(404).json({ error: 'Nextcloud server not found.' });
+      return;
+    }
+    // Ensure key material exists on disk
+    const system = await inspectSystemStatus();
+    const ensured = ensureNextcloudSshKey(server.id, `samba-console@${system.hostname}`, false);
+    if (ensured.publicKey !== server.sshPublicKey) {
+      server.sshPublicKey = ensured.publicKey;
+      server.sshKeyFingerprint = ensured.fingerprint;
+      store.save();
+    }
+    res.json(buildNextcloudSetupBundle(server));
+  } catch (err) {
+    sendError(res, err, 500);
+  }
+});
+
+app.post('/api/nextcloud/servers/:id/rotate-key', requireAuth, async (req: AuthedRequest, res) => {
+  try {
+    if (!canManageNextcloud(req.auth!)) {
+      res.status(403).json({ error: 'Administrator privileges are required to rotate SSH keys.' });
+      return;
+    }
+    const id = String(req.params.id || '').trim();
+    if (!isValidNextcloudServerId(id)) {
+      res.status(400).json({ error: 'Invalid Nextcloud server ID.' });
+      return;
+    }
+    const server = store.get().nextcloudServers.find((s) => s.id === id);
+    if (!server) {
+      res.status(404).json({ error: 'Nextcloud server not found.' });
+      return;
+    }
+    const system = await inspectSystemStatus();
+    const rotated = ensureNextcloudSshKey(server.id, `samba-console@${system.hostname}`, true);
+    server.sshPublicKey = rotated.publicKey;
+    server.sshKeyFingerprint = rotated.fingerprint;
+    server.updatedAt = new Date().toISOString();
+    server.lastTestOk = null;
+    server.lastTestMessage = 'SSH key rotated. Re-run the setup commands on the Nextcloud host.';
+    store.save();
+
+    store.appendAudit({
+      actor: req.auth!.username,
+      actorType: req.auth!.accountType,
+      category: 'nextcloud',
+      summary: `Rotated SSH key for Nextcloud server "${server.name}"`,
+      command: `ssh-keygen -t ed25519 (rotate ${server.id})`,
+      mode: system.mode,
+      exitCode: 0,
+      durationMs: 1,
+      stdout: `New fingerprint: ${server.sshKeyFingerprint}`,
+      stderr: '',
+    });
+
+    res.json({ server, setup: buildNextcloudSetupBundle(server) });
+  } catch (err) {
+    sendError(res, err, 500);
+  }
+});
+
+app.post('/api/nextcloud/servers/:id/test', requireAuth, async (req: AuthedRequest, res) => {
+  try {
+    if (!canManageNextcloud(req.auth!)) {
+      res.status(403).json({ error: 'Administrator privileges are required to test Nextcloud connections.' });
+      return;
+    }
+    const id = String(req.params.id || '').trim();
+    if (!isValidNextcloudServerId(id)) {
+      res.status(400).json({ error: 'Invalid Nextcloud server ID.' });
+      return;
+    }
+    const server = store.get().nextcloudServers.find((s) => s.id === id);
+    if (!server) {
+      res.status(404).json({ error: 'Nextcloud server not found.' });
+      return;
+    }
+    const { mode } = detectActiveMode();
+    const result = await invokeNextcloudWrapper(server, { action: 'test' }, mode, store);
+    const now = new Date().toISOString();
+    server.lastTestedAt = now;
+    server.lastTestOk = result.ok;
+    if (result.hostKeyFingerprint) {
+      server.hostKeyFingerprint = result.hostKeyFingerprint;
+    }
+    if (result.ok) {
+      const mountCount = result.mounts ? result.mounts.length : 0;
+      server.lastMountCount = mountCount;
+      server.lastTestMessage = `Connected (${mountCount} external mount${mountCount === 1 ? '' : 's'} found)`;
+    } else {
+      server.lastTestMessage = result.error || 'SSH connection failed.';
+    }
+    store.save();
+
+    store.appendAudit({
+      actor: req.auth!.username,
+      actorType: req.auth!.accountType,
+      category: 'nextcloud',
+      summary: result.ok
+        ? `Verified Nextcloud SSH connection to "${server.name}"`
+        : `Nextcloud SSH test failed for "${server.name}"`,
+      command: result.commandPreview,
+      mode,
+      exitCode: result.ok ? 0 : 1,
+      durationMs: result.durationMs,
+      stdout: result.ok ? server.lastTestMessage || '' : '',
+      stderr: result.ok ? '' : result.error || '',
+    });
+
+    res.json({
+      ok: result.ok,
+      message: server.lastTestMessage,
+      mountCount: server.lastMountCount,
+      hostKeyFingerprint: server.hostKeyFingerprint,
+      server,
+    });
+  } catch (err) {
+    sendError(res, err, 500);
+  }
+});
+
+app.get('/api/nextcloud/servers/:id/shares', requireAuth, async (req: AuthedRequest, res) => {
+  try {
+    const id = String(req.params.id || '').trim();
+    if (!isValidNextcloudServerId(id)) {
+      res.status(400).json({ error: 'Invalid Nextcloud server ID.' });
+      return;
+    }
+    const server = store.get().nextcloudServers.find((s) => s.id === id);
+    if (!server) {
+      res.status(404).json({ error: 'Nextcloud server not found.' });
+      return;
+    }
+    const overview = await buildNextcloudOverviewForServer(server, req.authToken!);
+    res.json(overview);
+  } catch (err) {
+    sendError(res, err, 500);
+  }
+});
+
+app.put(
+  '/api/nextcloud/servers/:id/overrides',
+  requireAuth,
+  requireCapability('manageShares'),
+  (req: AuthedRequest, res) => {
+    try {
+      const id = String(req.params.id || '').trim();
+      if (!isValidNextcloudServerId(id)) {
+        res.status(400).json({ error: 'Invalid Nextcloud server ID.' });
+        return;
+      }
+      const server = store.get().nextcloudServers.find((s) => s.id === id);
+      if (!server) {
+        res.status(404).json({ error: 'Nextcloud server not found.' });
+        return;
+      }
+      const body = (req.body || {}) as Record<string, unknown>;
+      const sambaServerId = String(body.sambaServerId || '').trim();
+      const shareName = String(body.shareName || '').trim();
+      if (!sambaServerId || !shareName || !isSafeSingleLineText(shareName, 128)) {
+        res.status(400).json({ error: 'Valid sambaServerId and shareName are required.' });
+        return;
+      }
+
+      const mountPoint = body.mountPoint !== undefined ? String(body.mountPoint).trim() : '';
+      const smbHost = body.smbHost !== undefined ? String(body.smbHost).trim() : '';
+      const smbDomain = body.smbDomain !== undefined ? String(body.smbDomain).trim() : undefined;
+      const useCustomGroups = Boolean(body.useCustomGroups);
+      const rawGroups = Array.isArray(body.groups) ? body.groups : [];
+      const groups: string[] = [];
+      const seen = new Set<string>();
+      for (const g of rawGroups) {
+        const clean = String(g || '').trim();
+        if (!clean || !isSafeSingleLineText(clean, 128)) continue;
+        const lower = clean.toLowerCase();
+        if (!seen.has(lower)) {
+          seen.add(lower);
+          groups.push(clean);
+        }
+      }
+
+      if (mountPoint && !isSafeSingleLineText(mountPoint, 128)) {
+        res.status(400).json({ error: 'Invalid mount point name.' });
+        return;
+      }
+      if (smbHost && !isValidSshHost(smbHost)) {
+        res.status(400).json({ error: 'Invalid SMB host override.' });
+        return;
+      }
+      if (smbDomain !== undefined && !isValidSmbDomain(smbDomain)) {
+        res.status(400).json({ error: 'Invalid SMB domain override.' });
+        return;
+      }
+
+      const key = makeOverrideKey(id, sambaServerId, shareName);
+      const state = store.get();
+      const existingIdx = state.nextcloudShareOverrides.findIndex((o) => o.key === key);
+
+      if (body.reset === true) {
+        if (existingIdx >= 0) {
+          state.nextcloudShareOverrides.splice(existingIdx, 1);
+          store.save();
+        }
+        res.json({ ok: true, reset: true });
+        return;
+      }
+
+      const override: NextcloudShareOverride = {
+        key,
+        nextcloudServerId: id,
+        sambaServerId,
+        shareName,
+        mountPoint: mountPoint || undefined,
+        smbHost: smbHost || undefined,
+        smbDomain: smbDomain !== undefined ? smbDomain : undefined,
+        useCustomGroups,
+        groups: useCustomGroups ? groups : undefined,
+        options:
+          body.options && typeof body.options === 'object'
+            ? normalizeNextcloudMountOptions(
+                body.options as Record<string, unknown>,
+                server.defaultOptions
+              )
+            : undefined,
+        updatedAt: new Date().toISOString(),
+      };
+
+      if (existingIdx >= 0) {
+        state.nextcloudShareOverrides[existingIdx] = override;
+      } else {
+        state.nextcloudShareOverrides.push(override);
+      }
+      store.save();
+      res.json({ ok: true, override });
+    } catch (err) {
+      sendError(res, err, 500);
+    }
+  }
+);
+
+app.post(
+  '/api/nextcloud/servers/:id/sync',
+  requireAuth,
+  requireCapability('manageShares'),
+  async (req: AuthedRequest, res) => {
+    try {
+      const id = String(req.params.id || '').trim();
+      if (!isValidNextcloudServerId(id)) {
+        res.status(400).json({ error: 'Invalid Nextcloud server ID.' });
+        return;
+      }
+      const server = store.get().nextcloudServers.find((s) => s.id === id);
+      if (!server) {
+        res.status(404).json({ error: 'Nextcloud server not found.' });
+        return;
+      }
+
+      const body = (req.body || {}) as {
+        mode?: 'all' | 'selected';
+        shareKeys?: string[];
+        includeSystemShares?: boolean;
+      };
+      const syncMode = body.mode === 'all' ? 'all' : 'selected';
+      const requestedKeys = new Set(
+        Array.isArray(body.shareKeys) ? body.shareKeys.map((k) => String(k).trim()) : []
+      );
+
+      const initialOverview = await buildNextcloudOverviewForServer(server, req.authToken!);
+      if (!initialOverview.reachable) {
+        res.status(502).json({
+          error: initialOverview.connectionError || `Unable to reach Nextcloud server "${server.name}".`,
+        });
+        return;
+      }
+
+      const targets =
+        syncMode === 'all'
+          ? initialOverview.shares.filter(
+              (s) => Boolean(body.includeSystemShares) || !s.hiddenSystemShare
+            )
+          : initialOverview.shares.filter((s) => requestedKeys.has(s.shareKey));
+
+      if (targets.length === 0) {
+        res.status(400).json({ error: 'No matching shares selected to synchronize.' });
+        return;
+      }
+
+      const { mode } = detectActiveMode();
+      const results: NextcloudShareSyncItemResult[] = [];
+
+      for (const item of targets) {
+        const started = Date.now();
+        if (item.status === 'active' && item.liveMount && syncMode === 'all') {
+          results.push({
+            shareKey: item.shareKey,
+            shareName: item.shareName,
+            sambaServerName: item.sambaServerName,
+            ok: true,
+            action: 'unchanged',
+            mountId: item.mountId,
+            message: `Already up to date (Mount ID ${item.mountId})`,
+            operations: [],
+          });
+          continue;
+        }
+
+        const existingGroups = item.liveMount ? item.liveMount.applicableGroups : [];
+        const { addGroups, removeGroups } = computeGroupSyncDiff(item.desiredGroups, existingGroups);
+        const configChanged = Boolean(
+          item.liveMount &&
+            (item.liveMount.host.trim().toLowerCase() !== item.targetSmbHost.trim().toLowerCase() ||
+              item.liveMount.share.trim().toLowerCase() !== item.shareName.trim().toLowerCase() ||
+              (item.targetSmbDomain &&
+                item.liveMount.domain.trim().toLowerCase() !==
+                  item.targetSmbDomain.trim().toLowerCase()))
+        );
+
+        const execRes = await invokeNextcloudWrapper(
+          server,
+          {
+            action: 'sync',
+            mountId: item.mountId,
+            mountPoint: item.targetMountPoint,
+            host: item.targetSmbHost,
+            share: item.shareName,
+            domain: item.targetSmbDomain,
+            updateConfig: configChanged,
+            options: item.desiredOptions,
+            addGroups,
+            removeGroups,
+          },
+          mode,
+          store
+        );
+
+        const actionLabel = !execRes.ok
+          ? 'failed'
+          : item.mountId === null
+            ? 'created'
+            : 'updated';
+
+        results.push({
+          shareKey: item.shareKey,
+          shareName: item.shareName,
+          sambaServerName: item.sambaServerName,
+          ok: execRes.ok,
+          action: actionLabel,
+          mountId: execRes.mountId ?? item.mountId,
+          message: execRes.ok
+            ? actionLabel === 'created'
+              ? `Created in Nextcloud (Mount ID ${execRes.mountId})`
+              : `Updated Nextcloud mount (ID ${execRes.mountId ?? item.mountId})`
+            : execRes.error || 'Sync failed.',
+          operations: execRes.operations || [],
+        });
+
+        store.appendAudit({
+          actor: req.auth!.username,
+          actorType: req.auth!.accountType,
+          category: 'nextcloud',
+          summary: execRes.ok
+            ? `${actionLabel === 'created' ? 'Created' : 'Updated'} Nextcloud SMB mount "${item.targetMountPoint}" on ${server.name} (${item.sambaServerName}/${item.shareName})`
+            : `Failed to sync "${item.shareName}" to Nextcloud ${server.name}`,
+          command: execRes.commandPreview,
+          mode,
+          exitCode: execRes.ok ? 0 : 1,
+          durationMs: Date.now() - started,
+          stdout: (execRes.operations || []).join('; '),
+          stderr: execRes.ok ? '' : execRes.error || '',
+        });
+      }
+
+      const refreshedOverview = await buildNextcloudOverviewForServer(server, req.authToken!);
+      res.json({
+        ok: results.every((r) => r.ok),
+        results,
+        overview: refreshedOverview,
+      });
+    } catch (err) {
+      sendError(res, err, 500);
+    }
+  }
+);
+
+app.delete(
+  '/api/nextcloud/servers/:id/mounts/:mountId',
+  requireAuth,
+  requireCapability('manageShares'),
+  async (req: AuthedRequest, res) => {
+    try {
+      const id = String(req.params.id || '').trim();
+      const mountId = Number(req.params.mountId);
+      if (!isValidNextcloudServerId(id)) {
+        res.status(400).json({ error: 'Invalid Nextcloud server ID.' });
+        return;
+      }
+      if (!Number.isInteger(mountId) || mountId <= 0) {
+        res.status(400).json({ error: 'Invalid Nextcloud mount ID.' });
+        return;
+      }
+      const server = store.get().nextcloudServers.find((s) => s.id === id);
+      if (!server) {
+        res.status(404).json({ error: 'Nextcloud server not found.' });
+        return;
+      }
+
+      const { mode } = detectActiveMode();
+      const execRes = await invokeNextcloudWrapper(
+        server,
+        { action: 'delete', mountId },
+        mode,
+        store
+      );
+
+      store.appendAudit({
+        actor: req.auth!.username,
+        actorType: req.auth!.accountType,
+        category: 'nextcloud',
+        summary: execRes.ok
+          ? `Deleted Nextcloud external mount ID ${mountId} on "${server.name}"`
+          : `Failed to delete Nextcloud external mount ID ${mountId} on "${server.name}"`,
+        command: execRes.commandPreview,
+        mode,
+        exitCode: execRes.ok ? 0 : 1,
+        durationMs: execRes.durationMs,
+        stdout: (execRes.operations || []).join('; '),
+        stderr: execRes.ok ? '' : execRes.error || '',
+      });
+
+      if (!execRes.ok) {
+        res.status(502).json({ error: execRes.error || `Failed to delete mount ID ${mountId}.` });
+        return;
+      }
+
+      const refreshedOverview = await buildNextcloudOverviewForServer(server, req.authToken!);
+      res.json({ ok: true, deletedMountId: mountId, overview: refreshedOverview });
+    } catch (err) {
+      sendError(res, err, 500);
+    }
+  }
+);
 
 function resolveUpdateSettings(): AppUpdateSettings {
   const saved = store.get().updateSettings;

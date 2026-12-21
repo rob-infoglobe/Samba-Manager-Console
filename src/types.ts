@@ -221,6 +221,7 @@ export type AuditCategory =
   | 'gpo'
   | 'sysvol'
   | 'peer'
+  | 'nextcloud'
   | 'system';
 
 export interface AuditEntry {
@@ -277,6 +278,7 @@ export type ViewId =
   | 'overview'
   | 'domain'
   | 'shares'
+  | 'nextcloud'
   | 'users'
   | 'groups'
   | 'ous'
@@ -833,3 +835,136 @@ export interface AdmxTemplateCatalog {
   fileCount: number;
   loadedAt: string;
 }
+
+export interface NextcloudMountOptions {
+  enableSharing: boolean;
+  filesystemCheckChanges: 0 | 1 | 2;
+  encrypt: boolean;
+  previews: boolean;
+}
+
+export interface NextcloudServer {
+  id: string;
+  name: string;
+  sshHost: string;
+  sshPort: number;
+  sshUser: string;
+  containerName: string;
+  defaultDomain: string;
+  defaultOptions: NextcloudMountOptions;
+  sshPublicKey: string;
+  sshKeyFingerprint: string;
+  hostKeyFingerprint: string | null;
+  createdAt: string;
+  updatedAt: string;
+  lastTestedAt: string | null;
+  lastTestOk: boolean | null;
+  lastTestMessage: string | null;
+  lastMountCount: number | null;
+}
+
+export interface NextcloudSetupStep {
+  id: string;
+  title: string;
+  description: string;
+  command: string;
+}
+
+export interface NextcloudSetupBundle {
+  serverId: string;
+  serverName: string;
+  sshUser: string;
+  sshHost: string;
+  sshPort: number;
+  containerName: string;
+  sshPublicKey: string;
+  sshKeyFingerprint: string;
+  wrapperPath: string;
+  sudoersPath: string | null;
+  authorizedKeysLine: string;
+  allInOneScript: string;
+  scriptFilename: string;
+  steps: NextcloudSetupStep[];
+}
+
+export interface NextcloudShareOverride {
+  key: string;
+  nextcloudServerId: string;
+  sambaServerId: string;
+  shareName: string;
+  mountPoint?: string;
+  smbHost?: string;
+  smbDomain?: string;
+  groups?: string[];
+  useCustomGroups?: boolean;
+  options?: NextcloudMountOptions;
+  updatedAt: string;
+}
+
+export interface NextcloudExternalMount {
+  mountId: number;
+  mountPoint: string;
+  storage: string;
+  authenticationType: string;
+  host: string;
+  share: string;
+  domain: string;
+  root: string;
+  applicableUsers: string[];
+  applicableGroups: string[];
+  options: NextcloudMountOptions;
+}
+
+export interface NextcloudReconciledShare {
+  shareKey: string;
+  sambaServerId: string;
+  sambaServerName: string;
+  sambaServerHost: string;
+  sambaServerRole: SambaRole;
+  isLocalServer: boolean;
+  shareName: string;
+  sharePath: string;
+  shareComment: string;
+  hiddenSystemShare: boolean;
+  targetMountPoint: string;
+  targetSmbHost: string;
+  targetSmbDomain: string;
+  detectedGroups: string[];
+  desiredGroups: string[];
+  usingCustomGroups: boolean;
+  desiredOptions: NextcloudMountOptions;
+  hasOverride: boolean;
+  status: 'active' | 'out_of_sync' | 'not_synced';
+  mountId: number | null;
+  liveMount: NextcloudExternalMount | null;
+  driftReasons: string[];
+}
+
+export interface NextcloudShareSyncItemResult {
+  shareKey: string;
+  shareName: string;
+  sambaServerName: string;
+  ok: boolean;
+  action: 'created' | 'updated' | 'unchanged' | 'deleted' | 'failed';
+  mountId: number | null;
+  message: string;
+  operations: string[];
+}
+
+export interface NextcloudSharesOverviewResponse {
+  server: NextcloudServer;
+  reachable: boolean;
+  connectionError: string | null;
+  checkedAt: string;
+  mode: ServerMode;
+  fleetServers: FleetShareServerStatus[];
+  shares: NextcloudReconciledShare[];
+  unmanagedMounts: NextcloudExternalMount[];
+  summary: {
+    total: number;
+    active: number;
+    outOfSync: number;
+    notSynced: number;
+  };
+}
+

@@ -1,0 +1,1258 @@
+import crypto from 'node:crypto';
+import { execFileSync, spawn } from 'node:child_process';
+import fs from 'node:fs';
+import path from 'node:path';
+import type {
+  AdGroup,
+  FleetShareEntry,
+  NextcloudExternalMount,
+  NextcloudMountOptions,
+  NextcloudReconciledShare,
+  NextcloudServer,
+  NextcloudSetupBundle,
+  NextcloudSetupStep,
+  NextcloudShareOverride,
+  ServerMode,
+} from '../src/types.ts';
+import type { StateStore } from './store.ts';
+
+export const DEFAULT_NEXTCLOUD_CONTAINER = 'nextcloud-aio-nextcloud';
+export const DEFAULT_NEXTCLOUD_SSH_USER = 'samba-nc-sync';
+export const WRAPPER_PATH = '/usr/local/bin/samba-nc-occ-wrapper';
+
+export const DEFAULT_NEXTCLOUD_OPTIONS: NextcloudMountOptions = {
+  enableSharing: false,
+  filesystemCheckChanges: 1,
+  encrypt: false,
+  previews: true,
+};
+
+const KEYS_DIR = path.resolve(process.cwd(), 'data', 'nextcloud-keys');
+const SYSTEM_SHARE_NAMES = new Set(['sysvol', 'netlogon', 'ipc$', 'print$', 'printers']);
+
+export function isHiddenSystemShare(shareName: string): boolean {
+  const lower = shareName.trim().toLowerCase();
+  return SYSTEM_SHARE_NAMES.has(lower) || lower.endsWith('$');
+}
+
+export function makeShareKey(sambaServerId: string, shareName: string): string {
+  return `${sambaServerId}::${shareName.trim().toLowerCase()}`;
+}
+
+export function makeOverrideKey(nextcloudServerId: string, sambaServerId: string, shareName: string): string {
+  return `${nextcloudServerId}::${sambaServerId}::${shareName.trim().toLowerCase()}`;
+}
+
+export function isValidNextcloudServerId(id: string): boolean {
+  return /^nc-[a-f0-9]{8,32}$/i.test(id);
+}
+
+export function isValidSshHost(host: string): boolean {
+  const trimmed = host.trim();
+  if (!trimmed || trimmed.length > 253 || trimmed.startsWith('-')) return false;
+  if (/[\s\r\n\0'"`$;|&<>\\]/.test(trimmed)) return false;
+  return /^[A-Za-z0-9][A-Za-z0-9.:-]{0,252}$/.test(trimmed);
+}
+
+export function isValidSshUser(user: string): boolean {
+  return /^[a-z_][a-z0-9_-]{0,31}$/.test(user.trim());
+}
+
+export function isValidContainerName(name: string): boolean {
+  return /^[A-Za-z0-9][A-Za-z0-9_.-]{0,127}$/.test(name.trim());
+}
+
+export function isValidSmbDomain(domain: string): boolean {
+  const trimmed = domain.trim();
+  if (!trimmed) return true;
+  return /^[A-Za-z0-9._-]{1,64}$/.test(trimmed);
+}
+
+export function isSafeSingleLineText(value: string, maxLen = 160): boolean {
+  if (typeof value !== 'string') return false;
+  if (value.length > maxLen) return false;
+  return !/[\0\r\n\t\x1f]/.test(value);
+}
+
+export function normalizeNextcloudMountOptions(
+  raw: Partial<NextcloudMountOptions> | null | undefined,
+  fallback: NextcloudMountOptions = DEFAULT_NEXTCLOUD_OPTIONS
+): NextcloudMountOptions {
+  const checkRaw = raw?.filesystemCheckChanges;
+  const filesystemCheckChanges: 0 | 1 | 2 =
+    checkRaw === 0 || checkRaw === 1 || checkRaw === 2
+      ? checkRaw
+      : fallback.filesystemCheckChanges;
+  return {
+    enableSharing:
+      typeof raw?.enableSharing === 'boolean' ? raw.enableSharing : fallback.enableSharing,
+    filesystemCheckChanges,
+    encrypt: typeof raw?.encrypt === 'boolean' ? raw.encrypt : fallback.encrypt,
+    previews: typeof raw?.previews === 'boolean' ? raw.previews : fallback.previews,
+  };
+}
+
+function resolveBinaryPath(candidates: string[]): string | null {
+  for (const p of candidates) {
+    if (fs.existsSync(p)) return p;
+  }
+  return null;
+}
+
+function resolveServerKeyPaths(serverId: string): {
+  privateKeyPath: string;
+  publicKeyPath: string;
+  knownHostsPath: string;
+} {
+  if (!isValidNextcloudServerId(serverId)) {
+    throw new Error('Invalid Nextcloud server ID.');
+  }
+  fs.mkdirSync(KEYS_DIR, { recursive: true, mode: 0o700 });
+  const privateKeyPath = path.resolve(KEYS_DIR, `${serverId}_ed25519`);
+  const publicKeyPath = path.resolve(KEYS_DIR, `${serverId}_ed25519.pub`);
+  const knownHostsPath = path.resolve(KEYS_DIR, `${serverId}_known_hosts`);
+  const prefix = `${KEYS_DIR}${path.sep}`;
+  if (
+    !privateKeyPath.startsWith(prefix) ||
+    !publicKeyPath.startsWith(prefix) ||
+    !knownHostsPath.startsWith(prefix)
+  ) {
+    throw new Error('Invalid SSH key path.');
+  }
+  return { privateKeyPath, publicKeyPath, knownHostsPath };
+}
+
+function sshString(buf: Buffer | string): Buffer {
+  const data = typeof buf === 'string' ? Buffer.from(buf, 'utf8') : buf;
+  const len = Buffer.alloc(4);
+  len.writeUInt32BE(data.length, 0);
+  return Buffer.concat([len, data]);
+}
+
+function computeSshPublicKeyFingerprint(publicKeyLine: string): string {
+  const parts = publicKeyLine.trim().split(/\s+/);
+  if (parts.length < 2) return 'SHA256:unknown';
+  try {
+    const keyBlob = Buffer.from(parts[1], 'base64');
+    const hash = crypto.createHash('sha256').update(keyBlob).digest('base64').replace(/=+$/, '');
+    return `SHA256:${hash}`;
+  } catch {
+    return 'SHA256:unknown';
+  }
+}
+
+/**
+ * Pure-Node fallback OpenSSH Ed25519 key generator when `ssh-keygen` is unavailable.
+ */
+function generateOpenSshEd25519InNode(comment: string): { privateKey: string; publicKey: string } {
+  const { publicKey, privateKey } = crypto.generateKeyPairSync('ed25519');
+  const pubDer = publicKey.export({ format: 'der', type: 'spki' });
+  const privDer = privateKey.export({ format: 'der', type: 'pkcs8' });
+  const rawPub = pubDer.subarray(pubDer.length - 32);
+  const rawSeed = privDer.subarray(privDer.length - 32);
+  const rawPriv64 = Buffer.concat([rawSeed, rawPub]);
+
+  const pubBlob = Buffer.concat([sshString('ssh-ed25519'), sshString(rawPub)]);
+  const checkInt = crypto.randomBytes(4);
+  let privBlock = Buffer.concat([
+    checkInt,
+    checkInt,
+    sshString('ssh-ed25519'),
+    sshString(rawPub),
+    sshString(rawPriv64),
+    sshString(comment),
+  ]);
+  const padLen = (8 - (privBlock.length % 8)) % 8;
+  if (padLen > 0) {
+    const pad = Buffer.alloc(padLen);
+    for (let i = 0; i < padLen; i += 1) pad[i] = i + 1;
+    privBlock = Buffer.concat([privBlock, pad]);
+  }
+
+  const numKeys = Buffer.alloc(4);
+  numKeys.writeUInt32BE(1, 0);
+  const fullPriv = Buffer.concat([
+    Buffer.from('openssh-key-v1\0', 'ascii'),
+    sshString('none'),
+    sshString('none'),
+    sshString(Buffer.alloc(0)),
+    numKeys,
+    sshString(pubBlob),
+    sshString(privBlock),
+  ]);
+
+  const b64 = fullPriv.toString('base64');
+  const wrapped = b64.match(/.{1,70}/g)?.join('\n') || b64;
+  const openSshPrivate = `-----BEGIN OPENSSH PRIVATE KEY-----\n${wrapped}\n-----END OPENSSH PRIVATE KEY-----\n`;
+  const openSshPublic = `ssh-ed25519 ${pubBlob.toString('base64')} ${comment}`;
+  return { privateKey: openSshPrivate, publicKey: openSshPublic };
+}
+
+export function ensureNextcloudSshKey(
+  serverId: string,
+  comment: string,
+  rotate = false
+): { publicKey: string; fingerprint: string } {
+  const { privateKeyPath, publicKeyPath } = resolveServerKeyPaths(serverId);
+  if (!rotate && fs.existsSync(privateKeyPath) && fs.existsSync(publicKeyPath)) {
+    const existingPub = fs.readFileSync(publicKeyPath, 'utf8').trim();
+    if (existingPub.startsWith('ssh-ed25519 ')) {
+      return {
+        publicKey: existingPub,
+        fingerprint: computeSshPublicKeyFingerprint(existingPub),
+      };
+    }
+  }
+
+  for (const p of [privateKeyPath, publicKeyPath]) {
+    if (fs.existsSync(p)) {
+      try {
+        fs.unlinkSync(p);
+      } catch {
+        // ignore
+      }
+    }
+  }
+
+  const safeComment = comment.replace(/[^A-Za-z0-9@._:-]/g, '-').slice(0, 64) || `samba-console-${serverId}`;
+  const sshKeygen = resolveBinaryPath(['/usr/bin/ssh-keygen', '/usr/local/bin/ssh-keygen']);
+  if (sshKeygen) {
+    try {
+      execFileSync(sshKeygen, ['-t', 'ed25519', '-N', '', '-C', safeComment, '-f', privateKeyPath], {
+        stdio: 'pipe',
+        timeout: 10000,
+      });
+      fs.chmodSync(privateKeyPath, 0o600);
+      fs.chmodSync(publicKeyPath, 0o644);
+      const pub = fs.readFileSync(publicKeyPath, 'utf8').trim();
+      return {
+        publicKey: pub,
+        fingerprint: computeSshPublicKeyFingerprint(pub),
+      };
+    } catch {
+      // Fall through to pure-Node generator
+    }
+  }
+
+  const generated = generateOpenSshEd25519InNode(safeComment);
+  fs.writeFileSync(privateKeyPath, generated.privateKey, { mode: 0o600 });
+  fs.writeFileSync(publicKeyPath, `${generated.publicKey}\n`, { mode: 0o644 });
+  fs.chmodSync(privateKeyPath, 0o600);
+  fs.chmodSync(publicKeyPath, 0o644);
+  return {
+    publicKey: generated.publicKey,
+    fingerprint: computeSshPublicKeyFingerprint(generated.publicKey),
+  };
+}
+
+export function deleteNextcloudSshKeys(serverId: string): void {
+  try {
+    const { privateKeyPath, publicKeyPath, knownHostsPath } = resolveServerKeyPaths(serverId);
+    for (const p of [privateKeyPath, publicKeyPath, knownHostsPath]) {
+      if (fs.existsSync(p)) {
+        fs.unlinkSync(p);
+      }
+    }
+  } catch {
+    // ignore invalid ID or missing files
+  }
+}
+
+function readHostKeyFingerprint(knownHostsPath: string): string | null {
+  try {
+    if (!fs.existsSync(knownHostsPath)) return null;
+    const lines = fs
+      .readFileSync(knownHostsPath, 'utf8')
+      .split(/\r?\n/)
+      .map((l) => l.trim())
+      .filter((l) => l && !l.startsWith('#'));
+    if (lines.length === 0) return null;
+    const parts = lines[0].split(/\s+/);
+    if (parts.length < 3) return null;
+    const blob = Buffer.from(parts[2], 'base64');
+    const hash = crypto.createHash('sha256').update(blob).digest('base64').replace(/=+$/, '');
+    return `SHA256:${hash}`;
+  } catch {
+    return null;
+  }
+}
+
+export function buildRemoteWrapperScriptSource(): string {
+  return `#!/usr/bin/env python3
+"""
+Restricted Nextcloud AIO files_external occ wrapper for Samba & AD Console.
+Invoked strictly via SSH authorized_keys forced-command; accepts JSON on stdin.
+"""
+import json
+import re
+import subprocess
+import sys
+
+CONTAINER_RE = re.compile(r"^[A-Za-z0-9][A-Za-z0-9_.-]{0,127}$")
+DOMAIN_RE = re.compile(r"^[A-Za-z0-9._-]{0,64}$")
+HOST_RE = re.compile(r"^[A-Za-z0-9][A-Za-z0-9.:-]{0,252}$")
+
+
+def fail(msg, code=1):
+    sys.stdout.write(json.dumps({"ok": False, "error": msg}) + "\\n")
+    sys.exit(code)
+
+
+def clean_text(val, max_len=160):
+    if not isinstance(val, str):
+        return None
+    s = val.strip()
+    if len(s) > max_len or any(ord(c) < 32 for c in s):
+        return None
+    return s
+
+
+def run_occ(container, occ_args):
+    cmd = ["docker", "exec", "-u", "www-data", container, "php", "occ"] + occ_args
+    proc = subprocess.run(
+        cmd,
+        stdin=subprocess.DEVNULL,
+        capture_output=True,
+        text=True,
+        timeout=60,
+    )
+    if proc.returncode != 0:
+        detail = (proc.stderr or proc.stdout or f"occ exited with code {proc.returncode}").strip()
+        raise RuntimeError(detail)
+    return proc.stdout.strip()
+
+
+def list_mounts(container):
+    out = run_occ(container, ["files_external:list", "--output=json"])
+    if not out:
+        return []
+    parsed = json.loads(out)
+    if isinstance(parsed, list):
+        return parsed
+    if isinstance(parsed, dict):
+        return list(parsed.values())
+    return []
+
+
+def main():
+    if len(sys.argv) < 2 or not CONTAINER_RE.match(sys.argv[1]):
+        fail("Invalid or missing Docker container argument.")
+    container = sys.argv[1]
+
+    raw = sys.stdin.read(65536)
+    try:
+        req = json.loads(raw or "{}")
+    except Exception as exc:
+        fail(f"Invalid JSON payload: {exc}")
+
+    if not isinstance(req, dict):
+        fail("Payload must be a JSON object.")
+
+    action = req.get("action")
+
+    try:
+        if action in ("test", "list"):
+            mounts = list_mounts(container)
+            sys.stdout.write(json.dumps({"ok": True, "mounts": mounts}) + "\\n")
+            return
+
+        if action == "sync":
+            mount_id = req.get("mountId")
+            mount_point = clean_text(req.get("mountPoint"), 128)
+            host = clean_text(req.get("host"), 253)
+            share = clean_text(req.get("share"), 128)
+            domain = clean_text(req.get("domain", ""), 64)
+            options = req.get("options") or {}
+            add_groups = req.get("addGroups") or []
+            remove_groups = req.get("removeGroups") or []
+            update_config = bool(req.get("updateConfig", False))
+
+            if not mount_point or not share or not host or not HOST_RE.match(host):
+                fail("Invalid mountPoint, host, or share.")
+            if domain is None or not DOMAIN_RE.match(domain):
+                fail("Invalid SMB domain.")
+
+            ops = []
+            if mount_id is None:
+                args = [
+                    "files_external:create",
+                    mount_point,
+                    "smb",
+                    "password::logincredentials",
+                    "-c",
+                    f"host={host}",
+                    "-c",
+                    f"share={share}",
+                ]
+                if domain:
+                    args.extend(["-c", f"domain={domain}"])
+                out = run_occ(container, args)
+                m = re.search(r"(\\d+)", out)
+                if not m:
+                    fail(f"Unable to parse mount ID from Nextcloud output: {out}")
+                mount_id = int(m.group(1))
+                ops.append(f"Created SMB mount '{mount_point}' (ID {mount_id})")
+            else:
+                if not isinstance(mount_id, int) or isinstance(mount_id, bool) or mount_id <= 0:
+                    fail("Invalid mountId.")
+                if update_config:
+                    run_occ(container, ["files_external:config", str(mount_id), "host", host])
+                    run_occ(container, ["files_external:config", str(mount_id), "share", share])
+                    if domain:
+                        run_occ(container, ["files_external:config", str(mount_id), "domain", domain])
+                    ops.append(f"Updated SMB target on mount ID {mount_id}")
+
+            opt_enable_sharing = "true" if bool(options.get("enableSharing", False)) else "false"
+            opt_check = options.get("filesystemCheckChanges", 1)
+            if opt_check not in (0, 1, 2):
+                opt_check = 1
+            opt_encrypt = "true" if bool(options.get("encrypt", False)) else "false"
+            opt_previews = "true" if bool(options.get("previews", True)) else "false"
+
+            run_occ(container, ["files_external:option", str(mount_id), "enable_sharing", opt_enable_sharing])
+            run_occ(container, ["files_external:option", str(mount_id), "filesystem_check_changes", str(opt_check)])
+            run_occ(container, ["files_external:option", str(mount_id), "encrypt", opt_encrypt])
+            run_occ(container, ["files_external:option", str(mount_id), "previews", opt_previews])
+            ops.append(
+                f"Applied options (sharing={opt_enable_sharing}, check={opt_check}, encrypt={opt_encrypt}, previews={opt_previews})"
+            )
+
+            for grp in add_groups:
+                g = clean_text(grp, 128)
+                if g:
+                    run_occ(container, ["files_external:applicable", "--add-group", g, str(mount_id)])
+                    ops.append(f"Added group '{g}'")
+
+            for grp in remove_groups:
+                g = clean_text(grp, 128)
+                if g:
+                    run_occ(container, ["files_external:applicable", "--remove-group", g, str(mount_id)])
+                    ops.append(f"Removed group '{g}'")
+
+            sys.stdout.write(json.dumps({"ok": True, "mountId": mount_id, "operations": ops}) + "\\n")
+            return
+
+        if action == "delete":
+            mount_id = req.get("mountId")
+            if not isinstance(mount_id, int) or isinstance(mount_id, bool) or mount_id <= 0:
+                fail("Invalid mountId.")
+            run_occ(container, ["files_external:delete", "--yes", str(mount_id)])
+            sys.stdout.write(
+                json.dumps(
+                    {
+                        "ok": True,
+                        "mountId": mount_id,
+                        "operations": [f"Deleted external mount ID {mount_id}"],
+                    }
+                )
+                + "\\n"
+            )
+            return
+
+        fail(f"Unsupported action: {action}")
+    except Exception as exc:
+        fail(str(exc))
+
+
+if __name__ == "__main__":
+    main()
+`;
+}
+
+export function buildNextcloudSetupBundle(server: NextcloudServer): NextcloudSetupBundle {
+  const sshUser = server.sshUser;
+  const container = server.containerName;
+  const isRootUser = sshUser === 'root';
+  const sudoersFileName = `samba-nc-sync-${sshUser.replace(/[^a-z0-9_-]/gi, '-')}`;
+  const sudoersPath = isRootUser ? null : `/etc/sudoers.d/${sudoersFileName}`;
+  const forcedCmd = isRootUser
+    ? `${WRAPPER_PATH} ${container}`
+    : `sudo -n ${WRAPPER_PATH} ${container}`;
+  const marker = `# samba-console:${server.id}`;
+  const authorizedKeysLine = `restrict,command="${forcedCmd}" ${server.sshPublicKey.trim()} ${marker}`;
+  const wrapperSource = buildRemoteWrapperScriptSource();
+
+  const steps: NextcloudSetupStep[] = [];
+
+  if (!isRootUser) {
+    steps.push({
+      id: 'create-user',
+      title: `1. Create dedicated SSH user (${sshUser})`,
+      description:
+        'Creates a dedicated low-privilege account on the Nextcloud host and locks its password so only SSH key authentication is allowed.',
+      command: [
+        `if ! id -u ${sshUser} >/dev/null 2>&1; then`,
+        `  sudo useradd --create-home --shell /bin/bash ${sshUser}`,
+        `fi`,
+        `sudo passwd -l ${sshUser} >/dev/null 2>&1 || true`,
+      ].join('\n'),
+    });
+  }
+
+  steps.push({
+    id: 'install-wrapper',
+    title: `${steps.length + 1}. Install restricted Nextcloud occ wrapper`,
+    description:
+      'Installs the root-owned allowlisted wrapper script that executes only files_external occ commands inside your Nextcloud AIO Docker container.',
+    command: [
+      `sudo tee ${WRAPPER_PATH} >/dev/null <<'SAMBA_NC_WRAPPER_EOF'`,
+      wrapperSource.trimEnd(),
+      `SAMBA_NC_WRAPPER_EOF`,
+      `sudo chown root:root ${WRAPPER_PATH}`,
+      `sudo chmod 0755 ${WRAPPER_PATH}`,
+    ].join('\n'),
+  });
+
+  if (!isRootUser && sudoersPath) {
+    steps.push({
+      id: 'configure-sudoers',
+      title: `${steps.length + 1}. Grant least-privilege sudoers access to the wrapper`,
+      description:
+        'Allows the SSH user to invoke only the root-owned wrapper for this specific Docker container without granting docker group membership.',
+      command: [
+        `printf '%s\\n' '${sshUser} ALL=(root) NOPASSWD: ${WRAPPER_PATH} ${container}' | sudo tee ${sudoersPath} >/dev/null`,
+        `sudo chown root:root ${sudoersPath}`,
+        `sudo chmod 0440 ${sudoersPath}`,
+        `sudo visudo -cf ${sudoersPath}`,
+      ].join('\n'),
+    });
+  }
+
+  steps.push({
+    id: 'install-authorized-keys',
+    title: `${steps.length + 1}. Install SSH public key with forced-command restrictions`,
+    description:
+      'Adds the server public key to authorized_keys with "restrict,command=..." so the key cannot open a shell, forward ports, or run any other command. Safe to re-run after rotating keys.',
+    command: [
+      `NC_HOME="$(getent passwd ${sshUser} | cut -d: -f6)"`,
+      `sudo install -d -m 0700 -o ${sshUser} -g ${sshUser} "$NC_HOME/.ssh"`,
+      `sudo touch "$NC_HOME/.ssh/authorized_keys"`,
+      `sudo grep -vF '${marker}' "$NC_HOME/.ssh/authorized_keys" | sudo tee "$NC_HOME/.ssh/authorized_keys.tmp" >/dev/null || true`,
+      `printf '%s\\n' '${authorizedKeysLine.replace(/'/g, "'\\''")}' | sudo tee -a "$NC_HOME/.ssh/authorized_keys.tmp" >/dev/null`,
+      `sudo mv "$NC_HOME/.ssh/authorized_keys.tmp" "$NC_HOME/.ssh/authorized_keys"`,
+      `sudo chown ${sshUser}:${sshUser} "$NC_HOME/.ssh/authorized_keys"`,
+      `sudo chmod 0600 "$NC_HOME/.ssh/authorized_keys"`,
+    ].join('\n'),
+  });
+
+  const verifyCmd = isRootUser
+    ? `echo '{"action":"test"}' | sudo ${WRAPPER_PATH} ${container}`
+    : `echo '{"action":"test"}' | sudo -u ${sshUser} sudo -n ${WRAPPER_PATH} ${container}`;
+
+  steps.push({
+    id: 'verify-local',
+    title: `${steps.length + 1}. Verify the wrapper locally on the Nextcloud host`,
+    description:
+      'Runs a read-only files_external:list check through the exact wrapper path that SSH will invoke. Expect {"ok": true, "mounts": [...]}.',
+    command: verifyCmd,
+  });
+
+  const allInOneLines: string[] = [
+    '#!/usr/bin/env bash',
+    'set -euo pipefail',
+    '',
+    `# Samba & AD Console -> Nextcloud AIO SSH Sync Setup`,
+    `# Target Server: ${server.name} (${server.sshHost}:${server.sshPort})`,
+    `# SSH User: ${sshUser} | Docker Container: ${container}`,
+    `# Key Fingerprint: ${server.sshKeyFingerprint}`,
+    '',
+    'if ! command -v python3 >/dev/null 2>&1; then',
+    '  echo "ERROR: python3 is required on the Nextcloud Docker host." >&2',
+    '  exit 1',
+    'fi',
+    'if ! command -v docker >/dev/null 2>&1; then',
+    '  echo "ERROR: docker CLI not found on this host." >&2',
+    '  exit 1',
+    'fi',
+    '',
+  ];
+
+  for (const step of steps) {
+    allInOneLines.push(`echo "==> ${step.title}"`);
+    allInOneLines.push(step.command);
+    allInOneLines.push('');
+  }
+
+  allInOneLines.push('echo "Nextcloud SSH sync setup complete. You can now click Test Connection in the Samba Console."');
+
+  const slug = server.name
+    .toLowerCase()
+    .replace(/[^a-z0-9]+/g, '-')
+    .replace(/^-+|-+$/g, '')
+    .slice(0, 40) || server.id;
+
+  return {
+    serverId: server.id,
+    serverName: server.name,
+    sshUser,
+    sshHost: server.sshHost,
+    sshPort: server.sshPort,
+    containerName: container,
+    sshPublicKey: server.sshPublicKey,
+    sshKeyFingerprint: server.sshKeyFingerprint,
+    wrapperPath: WRAPPER_PATH,
+    sudoersPath,
+    authorizedKeysLine,
+    allInOneScript: `${allInOneLines.join('\n')}\n`,
+    scriptFilename: `setup-nextcloud-sync-${slug}.sh`,
+    steps,
+  };
+}
+
+function parseBoolOption(val: unknown, fallback: boolean): boolean {
+  if (typeof val === 'boolean') return val;
+  if (typeof val === 'number') return val !== 0;
+  if (typeof val === 'string') {
+    const low = val.trim().toLowerCase();
+    if (low === 'true' || low === '1' || low === 'yes') return true;
+    if (low === 'false' || low === '0' || low === 'no') return false;
+  }
+  return fallback;
+}
+
+function parseCheckChangesOption(val: unknown, fallback: 0 | 1 | 2): 0 | 1 | 2 {
+  const num = typeof val === 'number' ? val : Number(val);
+  if (num === 0 || num === 1 || num === 2) return num;
+  return fallback;
+}
+
+export function normalizeExternalMountList(rawList: unknown): NextcloudExternalMount[] {
+  const items: unknown[] = Array.isArray(rawList)
+    ? rawList
+    : rawList && typeof rawList === 'object'
+      ? Object.values(rawList as Record<string, unknown>)
+      : [];
+
+  const mounts: NextcloudExternalMount[] = [];
+  for (const item of items) {
+    if (!item || typeof item !== 'object') continue;
+    const obj = item as Record<string, unknown>;
+    const mountId = Number(obj.mount_id ?? obj.mountId ?? obj.id);
+    if (!Number.isFinite(mountId) || mountId <= 0) continue;
+
+    const storage = String(obj.storage || obj.backend || '').trim();
+    const mountPointRaw = String(obj.mount_point ?? obj.mountPoint ?? '').trim();
+    const mountPoint = mountPointRaw.replace(/^\/+/, '');
+    const authType = String(obj.authentication_type ?? obj.authenticationType ?? '').trim();
+
+    const cfg =
+      obj.configuration && typeof obj.configuration === 'object'
+        ? (obj.configuration as Record<string, unknown>)
+        : {};
+    const opts =
+      obj.options && typeof obj.options === 'object'
+        ? (obj.options as Record<string, unknown>)
+        : {};
+
+    const applicableUsersRaw = obj.applicable_users ?? obj.applicableUsers;
+    const applicableGroupsRaw = obj.applicable_groups ?? obj.applicableGroups;
+
+    const applicableUsers = Array.isArray(applicableUsersRaw)
+      ? applicableUsersRaw.map((u) => String(u).trim()).filter(Boolean)
+      : [];
+    const applicableGroups = Array.isArray(applicableGroupsRaw)
+      ? applicableGroupsRaw.map((g) => String(g).trim()).filter(Boolean)
+      : [];
+
+    mounts.push({
+      mountId,
+      mountPoint,
+      storage,
+      authenticationType: authType,
+      host: String(cfg.host ?? obj.host ?? '').trim(),
+      share: String(cfg.share ?? obj.share ?? '').trim(),
+      domain: String(cfg.domain ?? obj.domain ?? '').trim(),
+      root: String(cfg.root ?? obj.root ?? '').trim(),
+      applicableUsers,
+      applicableGroups,
+      options: {
+        enableSharing: parseBoolOption(
+          opts.enable_sharing ?? opts.enableSharing,
+          DEFAULT_NEXTCLOUD_OPTIONS.enableSharing
+        ),
+        filesystemCheckChanges: parseCheckChangesOption(
+          opts.filesystem_check_changes ?? opts.filesystemCheckChanges,
+          DEFAULT_NEXTCLOUD_OPTIONS.filesystemCheckChanges
+        ),
+        encrypt: parseBoolOption(opts.encrypt, DEFAULT_NEXTCLOUD_OPTIONS.encrypt),
+        previews: parseBoolOption(opts.previews, DEFAULT_NEXTCLOUD_OPTIONS.previews),
+      },
+    });
+  }
+  return mounts.sort((a, b) => a.mountId - b.mountId);
+}
+
+export type WrapperPayload =
+  | { action: 'test' }
+  | { action: 'list' }
+  | {
+      action: 'sync';
+      mountId: number | null;
+      mountPoint: string;
+      host: string;
+      share: string;
+      domain: string;
+      updateConfig?: boolean;
+      options: NextcloudMountOptions;
+      addGroups: string[];
+      removeGroups: string[];
+    }
+  | { action: 'delete'; mountId: number };
+
+export interface WrapperExecResult {
+  ok: boolean;
+  mounts?: NextcloudExternalMount[];
+  mountId?: number;
+  operations?: string[];
+  error?: string;
+  hostKeyFingerprint?: string | null;
+  durationMs: number;
+  commandPreview: string;
+}
+
+export async function invokeNextcloudWrapper(
+  server: NextcloudServer,
+  payload: WrapperPayload,
+  mode: ServerMode,
+  store: StateStore
+): Promise<WrapperExecResult> {
+  const started = Date.now();
+  const commandPreview = `ssh -p ${server.sshPort} ${server.sshUser}@${server.sshHost} [action=${payload.action}, container=${server.containerName}]`;
+
+  if (mode === 'simulator') {
+    const state = store.get();
+    if (!state.simNextcloudMounts) state.simNextcloudMounts = {};
+    if (!Array.isArray(state.simNextcloudMounts[server.id])) {
+      state.simNextcloudMounts[server.id] = [];
+    }
+    const list = state.simNextcloudMounts[server.id];
+
+    if (payload.action === 'test' || payload.action === 'list') {
+      return {
+        ok: true,
+        mounts: list.map((m) => ({
+          ...m,
+          applicableUsers: [...m.applicableUsers],
+          applicableGroups: [...m.applicableGroups],
+          options: { ...m.options },
+        })),
+        hostKeyFingerprint:
+          server.hostKeyFingerprint || `SHA256:sim-${server.id.replace(/^nc-/, '')}`,
+        durationMs: Date.now() - started,
+        commandPreview,
+      };
+    }
+
+    if (payload.action === 'sync') {
+      const ops: string[] = [];
+      let target = payload.mountId !== null ? list.find((m) => m.mountId === payload.mountId) : undefined;
+      if (!target) {
+        const nextId = list.reduce((max, m) => Math.max(max, m.mountId), 0) + 1;
+        target = {
+          mountId: nextId,
+          mountPoint: payload.mountPoint,
+          storage: '\\OC\\Files\\Storage\\SMB',
+          authenticationType: 'password::logincredentials',
+          host: payload.host,
+          share: payload.share,
+          domain: payload.domain,
+          root: '',
+          applicableUsers: [],
+          applicableGroups: [],
+          options: { ...payload.options },
+        };
+        list.push(target);
+        ops.push(`Created SMB mount '${payload.mountPoint}' (ID ${nextId})`);
+      } else {
+        if (payload.updateConfig) {
+          target.host = payload.host;
+          target.share = payload.share;
+          target.domain = payload.domain;
+          target.mountPoint = payload.mountPoint;
+          ops.push(`Updated SMB target on mount ID ${target.mountId}`);
+        }
+        target.options = { ...payload.options };
+      }
+
+      ops.push(
+        `Applied options (sharing=${payload.options.enableSharing}, check=${payload.options.filesystemCheckChanges}, encrypt=${payload.options.encrypt}, previews=${payload.options.previews})`
+      );
+
+      for (const grp of payload.addGroups) {
+        if (!target.applicableGroups.some((g) => g.toLowerCase() === grp.toLowerCase())) {
+          target.applicableGroups.push(grp);
+        }
+        ops.push(`Added group '${grp}'`);
+      }
+
+      for (const grp of payload.removeGroups) {
+        target.applicableGroups = target.applicableGroups.filter(
+          (g) => g.toLowerCase() !== grp.toLowerCase()
+        );
+        ops.push(`Removed group '${grp}'`);
+      }
+
+      store.save();
+      return {
+        ok: true,
+        mountId: target.mountId,
+        operations: ops,
+        durationMs: Date.now() - started,
+        commandPreview,
+      };
+    }
+
+    if (payload.action === 'delete') {
+      const idx = list.findIndex((m) => m.mountId === payload.mountId);
+      if (idx < 0) {
+        return {
+          ok: false,
+          error: `External mount ID ${payload.mountId} was not found in Nextcloud.`,
+          durationMs: Date.now() - started,
+          commandPreview,
+        };
+      }
+      list.splice(idx, 1);
+      store.save();
+      return {
+        ok: true,
+        mountId: payload.mountId,
+        operations: [`Deleted external mount ID ${payload.mountId}`],
+        durationMs: Date.now() - started,
+        commandPreview,
+      };
+    }
+  }
+
+  // Live mode: invoke OpenSSH binary directly without shell
+  const sshBin = resolveBinaryPath(['/usr/bin/ssh', '/usr/local/bin/ssh']);
+  if (!sshBin) {
+    return {
+      ok: false,
+      error: 'OpenSSH client (/usr/bin/ssh) is not installed on this Samba console server.',
+      durationMs: Date.now() - started,
+      commandPreview,
+    };
+  }
+
+  const { privateKeyPath, knownHostsPath } = resolveServerKeyPaths(server.id);
+  if (!fs.existsSync(privateKeyPath)) {
+    return {
+      ok: false,
+      error: 'SSH private key is missing on this server. Open Settings → Nextcloud and rotate the SSH key.',
+      durationMs: Date.now() - started,
+      commandPreview,
+    };
+  }
+
+  const sshArgs = [
+    '-i',
+    privateKeyPath,
+    '-p',
+    String(server.sshPort),
+    '-o',
+    'BatchMode=yes',
+    '-o',
+    'IdentitiesOnly=yes',
+    '-o',
+    'ConnectTimeout=10',
+    '-o',
+    'ServerAliveInterval=5',
+    '-o',
+    'ServerAliveCountMax=3',
+    '-o',
+    'StrictHostKeyChecking=accept-new',
+    '-o',
+    `UserKnownHostsFile=${knownHostsPath}`,
+    `${server.sshUser}@${server.sshHost}`,
+  ];
+
+  return await new Promise<WrapperExecResult>((resolve) => {
+    const child = spawn(sshBin, sshArgs, {
+      shell: false,
+      stdio: ['pipe', 'pipe', 'pipe'],
+    });
+
+    let stdout = '';
+    let stderr = '';
+    let settled = false;
+
+    const timer = setTimeout(() => {
+      if (!settled) {
+        settled = true;
+        child.kill('SIGKILL');
+        resolve({
+          ok: false,
+          error: `SSH request to ${server.sshHost}:${server.sshPort} timed out after 45s.`,
+          durationMs: Date.now() - started,
+          commandPreview,
+        });
+      }
+    }, 45000);
+
+    child.stdout.on('data', (chunk: Buffer) => {
+      stdout += chunk.toString('utf8');
+    });
+    child.stderr.on('data', (chunk: Buffer) => {
+      stderr += chunk.toString('utf8');
+    });
+
+    child.on('error', (err) => {
+      if (settled) return;
+      settled = true;
+      clearTimeout(timer);
+      resolve({
+        ok: false,
+        error: err.message || 'Failed to launch ssh process.',
+        durationMs: Date.now() - started,
+        commandPreview,
+      });
+    });
+
+    child.on('close', (code) => {
+      if (settled) return;
+      settled = true;
+      clearTimeout(timer);
+
+      const hostKeyFingerprint = readHostKeyFingerprint(knownHostsPath);
+      const trimmedOut = stdout.trim();
+      const trimmedErr = stderr.trim();
+
+      // Extract last JSON line in case MOTD or warnings appeared before JSON
+      let parsed: Record<string, unknown> | null = null;
+      if (trimmedOut) {
+        try {
+          parsed = JSON.parse(trimmedOut) as Record<string, unknown>;
+        } catch {
+          const lines = trimmedOut.split(/\r?\n/).reverse();
+          for (const line of lines) {
+            const candidate = line.trim();
+            if (candidate.startsWith('{') && candidate.endsWith('}')) {
+              try {
+                parsed = JSON.parse(candidate) as Record<string, unknown>;
+                break;
+              } catch {
+                // keep searching
+              }
+            }
+          }
+        }
+      }
+
+      if (parsed && parsed.ok === true) {
+        resolve({
+          ok: true,
+          mounts: parsed.mounts !== undefined ? normalizeExternalMountList(parsed.mounts) : undefined,
+          mountId: typeof parsed.mountId === 'number' ? parsed.mountId : undefined,
+          operations: Array.isArray(parsed.operations)
+            ? parsed.operations.map((o) => String(o))
+            : undefined,
+          hostKeyFingerprint,
+          durationMs: Date.now() - started,
+          commandPreview,
+        });
+        return;
+      }
+
+      const errMessage =
+        (parsed && typeof parsed.error === 'string' && parsed.error) ||
+        trimmedErr ||
+        trimmedOut ||
+        `SSH exited with code ${code ?? 'unknown'}.`;
+
+      resolve({
+        ok: false,
+        error: errMessage,
+        hostKeyFingerprint,
+        durationMs: Date.now() - started,
+        commandPreview,
+      });
+    });
+
+    try {
+      child.stdin.write(`${JSON.stringify(payload)}\n`);
+      child.stdin.end();
+    } catch (err) {
+      if (!settled) {
+        settled = true;
+        clearTimeout(timer);
+        resolve({
+          ok: false,
+          error: err instanceof Error ? err.message : 'Failed to write SSH payload.',
+          durationMs: Date.now() - started,
+          commandPreview,
+        });
+      }
+    }
+  });
+}
+
+function normalizeGroupToken(raw: string): string | null {
+  let token = raw.trim();
+  if (!token) return null;
+  if (!token.startsWith('@') && !token.startsWith('+')) return null;
+  token = token.replace(/^[@+]+/, '').trim();
+  if (
+    (token.startsWith('"') && token.endsWith('"')) ||
+    (token.startsWith("'") && token.endsWith("'"))
+  ) {
+    token = token.slice(1, -1).trim();
+  }
+  const slashIdx = token.lastIndexOf('\\');
+  if (slashIdx >= 0) {
+    token = token.slice(slashIdx + 1).trim();
+  }
+  if (!token) return null;
+  return token;
+}
+
+export function extractDetectedGroupsFromShare(share: FleetShareEntry, adGroups: AdGroup[]): string[] {
+  const seen = new Set<string>();
+  const detected: string[] = [];
+
+  const addGroup = (name: string) => {
+    const trimmed = name.trim();
+    if (!trimmed) return;
+    const key = trimmed.toLowerCase();
+    if (seen.has(key)) return;
+    seen.add(key);
+    detected.push(trimmed);
+  };
+
+  const lists = [
+    ...(share.validUsers || []),
+    ...(share.writeList || []),
+    ...(share.readList || []),
+    ...(share.adminUsers || []),
+  ];
+
+  for (const raw of lists) {
+    const grp = normalizeGroupToken(raw);
+    if (grp) {
+      const adMatch = adGroups.find((g) => g.samAccountName.toLowerCase() === grp.toLowerCase());
+      addGroup(adMatch ? adMatch.samAccountName : grp);
+    }
+  }
+
+  // Fallback: if no explicit @group entries exist on the share, match an AD group with the exact share name
+  if (detected.length === 0 && adGroups.length > 0) {
+    const exactMatch = adGroups.find(
+      (g) => g.samAccountName.toLowerCase() === share.name.trim().toLowerCase()
+    );
+    if (exactMatch) {
+      addGroup(exactMatch.samAccountName);
+    }
+  }
+
+  return detected;
+}
+
+function normalizeHostBase(host: string): string {
+  const lower = host.trim().toLowerCase();
+  if (!lower) return '';
+  // If IP address, return verbatim
+  if (/^\d{1,3}(\.\d{1,3}){3}$/.test(lower) || lower.includes(':')) return lower;
+  return lower.split('.')[0] || lower;
+}
+
+function defaultSmbHostForShare(share: FleetShareEntry, realm: string | null): string {
+  const rawHost = (share.serverHost || share.serverName || '').trim();
+  if (!rawHost) return '';
+  if (rawHost.includes('.') || /^\d{1,3}(\.\d{1,3}){3}$/.test(rawHost) || rawHost.includes(':')) {
+    return rawHost;
+  }
+  if (realm && realm.trim()) {
+    return `${rawHost.toLowerCase()}.${realm.trim().toLowerCase()}`;
+  }
+  return rawHost;
+}
+
+function sameStringSetCaseInsensitive(a: string[], b: string[]): {
+  equal: boolean;
+  missingInB: string[];
+  extraInB: string[];
+} {
+  const aMap = new Map<string, string>();
+  for (const item of a) {
+    const t = item.trim();
+    if (t) aMap.set(t.toLowerCase(), t);
+  }
+  const bMap = new Map<string, string>();
+  for (const item of b) {
+    const t = item.trim();
+    if (t) bMap.set(t.toLowerCase(), t);
+  }
+
+  const missingInB: string[] = [];
+  for (const [k, v] of aMap.entries()) {
+    if (!bMap.has(k)) missingInB.push(v);
+  }
+  const extraInB: string[] = [];
+  for (const [k, v] of bMap.entries()) {
+    if (!aMap.has(k)) extraInB.push(v);
+  }
+  return {
+    equal: missingInB.length === 0 && extraInB.length === 0,
+    missingInB,
+    extraInB,
+  };
+}
+
+export function reconcileSharesWithNextcloud(params: {
+  ncServer: NextcloudServer;
+  fleetShares: FleetShareEntry[];
+  liveMounts: NextcloudExternalMount[];
+  overrides: NextcloudShareOverride[];
+  adGroups: AdGroup[];
+  realm: string | null;
+  workgroup: string;
+}): {
+  shares: NextcloudReconciledShare[];
+  unmanagedMounts: NextcloudExternalMount[];
+  summary: { total: number; active: number; outOfSync: number; notSynced: number };
+} {
+  const { ncServer, fleetShares, liveMounts, overrides, adGroups, realm, workgroup } = params;
+
+  const smbMounts = liveMounts.filter((m) => m.storage.toLowerCase().includes('smb'));
+  const matchedMountIds = new Set<number>();
+
+  const overrideMap = new Map<string, NextcloudShareOverride>();
+  for (const ov of overrides) {
+    if (ov.nextcloudServerId === ncServer.id) {
+      overrideMap.set(makeShareKey(ov.sambaServerId, ov.shareName), ov);
+    }
+  }
+
+  const defaultDomain = ncServer.defaultDomain.trim() || workgroup.trim() || '';
+
+  const reconciled: NextcloudReconciledShare[] = fleetShares.map((share) => {
+    const shareKey = makeShareKey(share.serverId, share.name);
+    const ov = overrideMap.get(shareKey);
+    const detectedGroups = extractDetectedGroupsFromShare(share, adGroups);
+    const usingCustomGroups = Boolean(ov?.useCustomGroups);
+    const desiredGroups = usingCustomGroups
+      ? [...(ov?.groups || [])]
+      : [...detectedGroups];
+
+    const targetMountPoint = (ov?.mountPoint || '').trim() || share.name;
+    const targetSmbHost = (ov?.smbHost || '').trim() || defaultSmbHostForShare(share, realm);
+    const targetSmbDomain =
+      ov?.smbDomain !== undefined ? ov.smbDomain.trim() : defaultDomain;
+    const desiredOptions = normalizeNextcloudMountOptions(ov?.options, ncServer.defaultOptions);
+
+    // Match live SMB mount: exact (host, share) -> shortname host + share -> mountPoint + share
+    const targetShareLower = share.name.trim().toLowerCase();
+    const targetHostLower = targetSmbHost.trim().toLowerCase();
+    const targetHostBase = normalizeHostBase(targetSmbHost);
+    const targetMountLower = targetMountPoint.trim().toLowerCase();
+
+    let liveMount =
+      smbMounts.find(
+        (m) =>
+          !matchedMountIds.has(m.mountId) &&
+          m.share.trim().toLowerCase() === targetShareLower &&
+          m.host.trim().toLowerCase() === targetHostLower
+      ) ||
+      smbMounts.find(
+        (m) =>
+          !matchedMountIds.has(m.mountId) &&
+          m.share.trim().toLowerCase() === targetShareLower &&
+          normalizeHostBase(m.host) === targetHostBase &&
+          targetHostBase !== ''
+      ) ||
+      smbMounts.find(
+        (m) =>
+          !matchedMountIds.has(m.mountId) &&
+          m.share.trim().toLowerCase() === targetShareLower &&
+          m.mountPoint.trim().toLowerCase() === targetMountLower
+      ) ||
+      null;
+
+    if (liveMount) {
+      matchedMountIds.add(liveMount.mountId);
+    }
+
+    const driftReasons: string[] = [];
+    let status: 'active' | 'out_of_sync' | 'not_synced' = 'not_synced';
+
+    if (liveMount) {
+      if (liveMount.host.trim().toLowerCase() !== targetHostLower && targetHostLower) {
+        driftReasons.push(`SMB host (${liveMount.host || 'unset'} → ${targetSmbHost})`);
+      }
+      if (
+        targetSmbDomain &&
+        liveMount.domain.trim().toLowerCase() !== targetSmbDomain.trim().toLowerCase()
+      ) {
+        driftReasons.push(`Domain (${liveMount.domain || 'unset'} → ${targetSmbDomain})`);
+      }
+      if (liveMount.options.enableSharing !== desiredOptions.enableSharing) {
+        driftReasons.push(`enable_sharing=${desiredOptions.enableSharing}`);
+      }
+      if (liveMount.options.filesystemCheckChanges !== desiredOptions.filesystemCheckChanges) {
+        driftReasons.push(`check_changes=${desiredOptions.filesystemCheckChanges}`);
+      }
+      if (liveMount.options.encrypt !== desiredOptions.encrypt) {
+        driftReasons.push(`encrypt=${desiredOptions.encrypt}`);
+      }
+      if (liveMount.options.previews !== desiredOptions.previews) {
+        driftReasons.push(`previews=${desiredOptions.previews}`);
+      }
+      const groupDiff = sameStringSetCaseInsensitive(desiredGroups, liveMount.applicableGroups);
+      if (groupDiff.missingInB.length > 0) {
+        driftReasons.push(`Add group: ${groupDiff.missingInB.join(', ')}`);
+      }
+      if (groupDiff.extraInB.length > 0) {
+        driftReasons.push(`Remove group: ${groupDiff.extraInB.join(', ')}`);
+      }
+      status = driftReasons.length === 0 ? 'active' : 'out_of_sync';
+    }
+
+    return {
+      shareKey,
+      sambaServerId: share.serverId,
+      sambaServerName: share.serverName,
+      sambaServerHost: share.serverHost,
+      sambaServerRole: share.serverRole,
+      isLocalServer: share.isLocal,
+      shareName: share.name,
+      sharePath: share.path,
+      shareComment: share.comment,
+      hiddenSystemShare: isHiddenSystemShare(share.name),
+      targetMountPoint,
+      targetSmbHost,
+      targetSmbDomain,
+      detectedGroups,
+      desiredGroups,
+      usingCustomGroups,
+      desiredOptions,
+      hasOverride: Boolean(ov),
+      status,
+      mountId: liveMount ? liveMount.mountId : null,
+      liveMount,
+      driftReasons,
+    };
+  });
+
+  const unmanagedMounts = smbMounts.filter((m) => !matchedMountIds.has(m.mountId));
+
+  const visibleShares = reconciled.filter((s) => !s.hiddenSystemShare);
+  const summary = {
+    total: visibleShares.length,
+    active: visibleShares.filter((s) => s.status === 'active').length,
+    outOfSync: visibleShares.filter((s) => s.status === 'out_of_sync').length,
+    notSynced: visibleShares.filter((s) => s.status === 'not_synced').length,
+  };
+
+  return { shares: reconciled, unmanagedMounts, summary };
+}
+
+export function computeGroupSyncDiff(
+  desiredGroups: string[],
+  currentGroups: string[]
+): { addGroups: string[]; removeGroups: string[] } {
+  const diff = sameStringSetCaseInsensitive(desiredGroups, currentGroups);
+  return {
+    addGroups: diff.missingInB,
+    removeGroups: diff.extraInB,
+  };
+}

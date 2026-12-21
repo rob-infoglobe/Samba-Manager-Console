@@ -8,6 +8,7 @@ import type {
   AppUpdateCheckResult,
   AppUpdateSettings,
   AuthUser,
+  NextcloudServer,
   OverviewPayload,
   PeerSessionStatus,
   SambaRole,
@@ -28,6 +29,7 @@ import { LoginView } from './components/LoginView.tsx';
 import { OverviewView } from './components/OverviewView.tsx';
 import { DomainSetupView } from './components/DomainSetupView.tsx';
 import { SharesView } from './components/SharesView.tsx';
+import { NextcloudView } from './components/NextcloudView.tsx';
 import { UsersView } from './components/UsersView.tsx';
 import { GroupsView } from './components/GroupsView.tsx';
 import { OuTreeView } from './components/OuTreeView.tsx';
@@ -48,6 +50,7 @@ const VALID_VIEWS: ReadonlySet<ViewId> = new Set<ViewId>([
   'overview',
   'domain',
   'shares',
+  'nextcloud',
   'users',
   'groups',
   'ous',
@@ -101,6 +104,7 @@ export default function App() {
   // User Settings (change password) & multi-server state
   const [passwordModalOpen, setPasswordModalOpen] = useState(false);
   const [peers, setPeers] = useState<PeerWithSession[]>([]);
+  const [nextcloudServers, setNextcloudServers] = useState<NextcloudServer[]>([]);
   const peersRef = useRef<PeerWithSession[]>([]);
   useEffect(() => {
     peersRef.current = peers;
@@ -192,10 +196,30 @@ export default function App() {
     }
   }, []);
 
+  const loadNextcloudServers = useCallback(async () => {
+    try {
+      const data = await apiFetch<{ servers: NextcloudServer[] }>('/api/nextcloud/servers');
+      setNextcloudServers(data.servers);
+    } catch {
+      // ignore if unauthenticated
+    }
+  }, []);
+
+  const openNextcloudSettings = useCallback(() => {
+    if (typeof window !== 'undefined') {
+      const url = new URL(window.location.href);
+      url.searchParams.set('view', 'settings');
+      url.searchParams.set('tab', 'nextcloud');
+      window.history.pushState(null, '', `${url.pathname}${url.search}${url.hash}`);
+    }
+    setActiveView('settings');
+  }, []);
+
   useEffect(() => {
     setUnauthorizedHandler(() => {
       setActivePeer(null);
       setActivePeerState(null);
+      setNextcloudServers([]);
       setUser(null);
       setOverview(null);
       loadLocalStatus();
@@ -251,8 +275,9 @@ export default function App() {
     if (user) {
       loadOverview();
       loadPeers();
+      loadNextcloudServers();
     }
-  }, [user, activeView, activePeerState, loadOverview, loadPeers]);
+  }, [user, activeView, activePeerState, loadOverview, loadPeers, loadNextcloudServers]);
 
   const autoUpdateCheckedRef = useRef(false);
   useEffect(() => {
@@ -298,6 +323,7 @@ export default function App() {
     setActivePeer(null);
     setActivePeerState(null);
     setPeers([]);
+    setNextcloudServers([]);
     setAuthToken(null);
     setUser(null);
     setOverview(null);
@@ -476,6 +502,7 @@ export default function App() {
         activeView={activeView}
         peers={peers}
         activePeer={activePeerState}
+        nextcloudCount={nextcloudServers.length}
         onSelectPeer={handleSelectPeerById}
         onSelectView={navigateView}
         onRedetect={handleRedetect}
@@ -508,6 +535,17 @@ export default function App() {
             onRequestPeerAuth={(peer, err) =>
               void requestPeerAuth(peer, { switchOnSuccess: false, initialError: err || null })
             }
+            onNotify={showToast}
+          />
+        ) : activeView === 'nextcloud' ? (
+          <NextcloudView
+            user={user}
+            nextcloudServers={nextcloudServers}
+            peers={peers}
+            onRequestPeerAuth={(peer, err) =>
+              void requestPeerAuth(peer, { switchOnSuccess: false, initialError: err || null })
+            }
+            onOpenNextcloudSettings={openNextcloudSettings}
             onNotify={showToast}
           />
         ) : activeView === 'users' && isDomainActive ? (
@@ -554,6 +592,8 @@ export default function App() {
             user={user}
             activePeerId={activePeerState?.id || null}
             onPeersUpdated={setPeers}
+            onNextcloudUpdated={setNextcloudServers}
+            onOpenNextcloud={() => navigateView('nextcloud')}
             onSwitchPeer={switchToPeer}
             onRequestPeerAuth={(peer) => void requestPeerAuth(peer, { switchOnSuccess: true })}
             onNotify={showToast}
