@@ -83,22 +83,43 @@ export function NextcloudSettingsPanel({
     onServersChangedRef.current = onServersChanged;
   }, [onServersChanged]);
 
+  const mountedRef = useRef(true);
+  const hasLoadedOnceRef = useRef(false);
+  const inFlightRef = useRef(false);
+
+  useEffect(() => {
+    mountedRef.current = true;
+    return () => {
+      mountedRef.current = false;
+    };
+  }, []);
+
   const loadServers = useCallback(async (showSkeleton = false) => {
-    if (showSkeleton) setLoading(true);
+    if (inFlightRef.current) return;
+    inFlightRef.current = true;
+    if (showSkeleton && !hasLoadedOnceRef.current) {
+      setLoading(true);
+    }
     try {
       const data = await apiFetch<{
         servers: NextcloudServer[];
         canManage: boolean;
         defaultDomain: string;
       }>('/api/nextcloud/servers');
+      if (!mountedRef.current) return;
+      hasLoadedOnceRef.current = true;
       setServers(data.servers);
       setCanManage(data.canManage);
       setDefaultDomainHint(data.defaultDomain || '');
       onServersChangedRef.current?.(data.servers);
     } catch (err) {
+      if (!mountedRef.current) return;
       setError(err instanceof Error ? err.message : 'Unable to load Nextcloud servers.');
     } finally {
-      setLoading(false);
+      inFlightRef.current = false;
+      if (mountedRef.current) {
+        setLoading(false);
+      }
     }
   }, []);
 

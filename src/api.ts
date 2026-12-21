@@ -94,7 +94,7 @@ export async function apiFetchForPeer<T>(
   if (memoryToken) {
     headers.set('Authorization', `Bearer ${memoryToken}`);
   }
-  const response = await fetch(effectiveUrl, { ...options, headers });
+  const response = await fetch(effectiveUrl, { cache: 'no-store', ...options, headers });
   const contentType = response.headers.get('content-type') || '';
   const data = contentType.includes('application/json') ? await response.json() : null;
 
@@ -132,7 +132,7 @@ export async function apiFetch<T>(url: string, options: RequestInit = {}): Promi
   if (memoryToken) {
     headers.set('Authorization', `Bearer ${memoryToken}`);
   }
-  const response = await fetch(effectiveUrl, { ...options, headers });
+  const response = await fetch(effectiveUrl, { cache: 'no-store', ...options, headers });
   const contentType = response.headers.get('content-type') || '';
   const data = contentType.includes('application/json') ? await response.json() : null;
 

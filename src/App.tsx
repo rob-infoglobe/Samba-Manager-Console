@@ -187,23 +187,35 @@ export default function App() {
     }
   }, [showToast]);
 
+  const updatePeers = useCallback((next: PeerWithSession[]) => {
+    setPeers((prev) =>
+      prev.length === next.length && JSON.stringify(prev) === JSON.stringify(next) ? prev : next
+    );
+  }, []);
+
+  const updateNextcloudServers = useCallback((next: NextcloudServer[]) => {
+    setNextcloudServers((prev) =>
+      prev.length === next.length && JSON.stringify(prev) === JSON.stringify(next) ? prev : next
+    );
+  }, []);
+
   const loadPeers = useCallback(async () => {
     try {
       const data = await apiFetch<{ peers: PeerWithSession[] }>('/api/peers');
-      setPeers(data.peers);
+      updatePeers(data.peers);
     } catch {
       // ignore if unauthenticated
     }
-  }, []);
+  }, [updatePeers]);
 
   const loadNextcloudServers = useCallback(async () => {
     try {
       const data = await apiFetch<{ servers: NextcloudServer[] }>('/api/nextcloud/servers');
-      setNextcloudServers(data.servers);
+      updateNextcloudServers(data.servers);
     } catch {
       // ignore if unauthenticated
     }
-  }, []);
+  }, [updateNextcloudServers]);
 
   const openNextcloudSettings = useCallback(() => {
     if (typeof window !== 'undefined') {
@@ -214,6 +226,10 @@ export default function App() {
     }
     setActiveView('settings');
   }, []);
+
+  const openNextcloudView = useCallback(() => {
+    navigateView('nextcloud');
+  }, [navigateView]);
 
   useEffect(() => {
     setUnauthorizedHandler(() => {
@@ -275,9 +291,14 @@ export default function App() {
     if (user) {
       loadOverview();
       loadPeers();
+    }
+  }, [user, activeView, activePeerState, loadOverview, loadPeers]);
+
+  useEffect(() => {
+    if (user) {
       loadNextcloudServers();
     }
-  }, [user, activeView, activePeerState, loadOverview, loadPeers, loadNextcloudServers]);
+  }, [user, loadNextcloudServers]);
 
   const autoUpdateCheckedRef = useRef(false);
   useEffect(() => {
@@ -424,6 +445,13 @@ export default function App() {
       return false;
     },
     [loadPeers, showToast, switchToPeer]
+  );
+
+  const handleRequestPeerAuthAndSwitch = useCallback(
+    (peer: PeerWithSession) => {
+      void requestPeerAuth(peer, { switchOnSuccess: true });
+    },
+    [requestPeerAuth]
   );
 
   const handleSelectPeerById = (peerId: string | null) => {
@@ -591,11 +619,11 @@ export default function App() {
           <SettingsView
             user={user}
             activePeerId={activePeerState?.id || null}
-            onPeersUpdated={setPeers}
-            onNextcloudUpdated={setNextcloudServers}
-            onOpenNextcloud={() => navigateView('nextcloud')}
+            onPeersUpdated={updatePeers}
+            onNextcloudUpdated={updateNextcloudServers}
+            onOpenNextcloud={openNextcloudView}
             onSwitchPeer={switchToPeer}
-            onRequestPeerAuth={(peer) => void requestPeerAuth(peer, { switchOnSuccess: true })}
+            onRequestPeerAuth={handleRequestPeerAuthAndSwitch}
             onNotify={showToast}
           />
         ) : overview ? (
