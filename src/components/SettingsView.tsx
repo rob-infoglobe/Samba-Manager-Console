@@ -4,6 +4,7 @@ import {
   Download,
   ExternalLink,
   LogOut,
+  Pencil,
   Plus,
   Radar,
   RefreshCw,
@@ -55,12 +56,13 @@ export function SettingsView({
   const [networkStatus, setNetworkStatus] = useState<NetworkAccessStatus | null>(null);
   const [error, setError] = useState<string | null>(null);
 
-  // Add peer modal
+  // Add / Edit peer modal
   const [addOpen, setAddOpen] = useState(false);
+  const [editingPeerId, setEditingPeerId] = useState<string | null>(null);
   const [name, setName] = useState('');
   const [host, setHost] = useState('');
   const [port, setPort] = useState('3000');
-  const [protocol, setProtocol] = useState<'https' | 'http'>('https');
+  const [protocol, setProtocol] = useState<'https' | 'http'>('http');
   const [verifyTls, setVerifyTls] = useState(true);
   const [saving, setSaving] = useState(false);
 
@@ -241,32 +243,79 @@ export function SettingsView({
     }
   };
 
-  const handleManualAdd = async (e: React.FormEvent) => {
+  const resetPeerModal = () => {
+    setEditingPeerId(null);
+    setName('');
+    setHost('');
+    setPort('3000');
+    setProtocol('http');
+    setVerifyTls(true);
+    setAddOpen(false);
+  };
+
+  const openAddPeerModal = () => {
+    setEditingPeerId(null);
+    setName('');
+    setHost('');
+    setPort('3000');
+    setProtocol('http');
+    setVerifyTls(true);
+    setError(null);
+    setAddOpen(true);
+  };
+
+  const openEditPeerModal = (peer: PeerWithSession) => {
+    setEditingPeerId(peer.id);
+    setName(peer.name);
+    setHost(peer.host);
+    setPort(String(peer.port));
+    setProtocol(peer.protocol);
+    setVerifyTls(peer.verifyTls);
+    setError(null);
+    setAddOpen(true);
+  };
+
+  const handleSavePeer = async (e: React.FormEvent) => {
     e.preventDefault();
     setError(null);
     setSaving(true);
     try {
-      await apiFetch('/api/peers', {
-        method: 'POST',
-        body: JSON.stringify({
-          name,
-          host,
-          port: Number(port),
-          protocol,
-          verifyTls,
-          source: 'manual',
-        }),
-      });
-      onNotify(`Registered peer server ${name} (${host}:${port}).`);
-      setName('');
-      setHost('');
-      setPort('3000');
-      setProtocol('https');
-      setVerifyTls(true);
-      setAddOpen(false);
+      if (editingPeerId) {
+        await apiFetch(`/api/peers/${encodeURIComponent(editingPeerId)}`, {
+          method: 'PUT',
+          body: JSON.stringify({
+            name,
+            host,
+            port: Number(port),
+            protocol,
+            verifyTls,
+          }),
+        });
+        onNotify(`Updated peer server ${name} (${protocol}://${host}:${port}).`);
+      } else {
+        await apiFetch('/api/peers', {
+          method: 'POST',
+          body: JSON.stringify({
+            name,
+            host,
+            port: Number(port),
+            protocol,
+            verifyTls,
+            source: 'manual',
+          }),
+        });
+        onNotify(`Registered peer server ${name} (${protocol}://${host}:${port}).`);
+      }
+      resetPeerModal();
       await loadPeers();
     } catch (err) {
-      setError(err instanceof Error ? err.message : 'Failed to register server.');
+      setError(
+        err instanceof Error
+          ? err.message
+          : editingPeerId
+            ? 'Failed to update server.'
+            : 'Failed to register server.'
+      );
     } finally {
       setSaving(false);
     }
@@ -382,7 +431,7 @@ export function SettingsView({
                 {discovering ? 'Discovering...' : 'Discover via AD/DNS'}
               </Button>
               {canManage ? (
-                <Button variant="primary" size="sm" onClick={() => setAddOpen(true)}>
+                <Button variant="primary" size="sm" onClick={openAddPeerModal}>
                   <Plus className="h-3.5 w-3.5" />
                   Add Server
                 </Button>
@@ -525,6 +574,17 @@ export function SettingsView({
                               {p.session.authenticated ? (
                                 <Button variant="secondary" size="sm" onClick={() => handlePeerLogout(p)} aria-label={`Sign out of ${p.name}`}>
                                   <LogOut className="h-3.5 w-3.5" />
+                                </Button>
+                              ) : null}
+                              {canManage ? (
+                                <Button
+                                  variant="secondary"
+                                  size="sm"
+                                  onClick={() => openEditPeerModal(p)}
+                                  aria-label={`Edit ${p.name}`}
+                                >
+                                  <Pencil className="h-3.5 w-3.5" />
+                                  Edit
                                 </Button>
                               ) : null}
                               {canManage ? (
@@ -872,25 +932,27 @@ export function SettingsView({
 
       {addOpen ? (
         <div className="fixed inset-0 z-50 flex items-center justify-center p-4">
-          <div className="fixed inset-0 bg-[#0F172A]/30" onClick={() => setAddOpen(false)} aria-hidden="true" />
+          <div className="fixed inset-0 bg-[#0F172A]/30" onClick={resetPeerModal} aria-hidden="true" />
           <div
             role="dialog"
             aria-modal="true"
-            aria-label="Add Peer Samba Server"
+            aria-label={editingPeerId ? 'Edit Peer Samba Server' : 'Add Peer Samba Server'}
             className="relative z-10 w-full max-w-md rounded-lg border border-[#E2E8F0] bg-white shadow-xl overflow-hidden"
           >
             <div className="flex items-center justify-between gap-4 border-b border-[#E2E8F0] px-6 py-4">
-              <h2 className="text-base font-semibold text-[#0F172A]">Add Peer Samba Server</h2>
+              <h2 className="text-base font-semibold text-[#0F172A]">
+                {editingPeerId ? 'Edit Peer Samba Server' : 'Add Peer Samba Server'}
+              </h2>
               <button
                 type="button"
-                onClick={() => setAddOpen(false)}
+                onClick={resetPeerModal}
                 className="rounded-md p-1 text-[#64748B] hover:bg-[#F1F5F9] hover:text-[#0F172A] cursor-pointer"
                 aria-label="Close modal"
               >
                 <X className="h-4.5 w-4.5" />
               </button>
             </div>
-            <form onSubmit={handleManualAdd} className="p-6 space-y-4">
+            <form onSubmit={handleSavePeer} className="p-6 space-y-4">
               <Field label="Display Name" required>
                 <input
                   type="text"
@@ -932,11 +994,11 @@ export function SettingsView({
                 <Field label="Protocol">
                   <select
                     value={protocol}
-                    onChange={(e) => setProtocol(e.target.value === 'http' ? 'http' : 'https')}
+                    onChange={(e) => setProtocol(e.target.value === 'https' ? 'https' : 'http')}
                     className={inputCls}
                   >
-                    <option value="https">HTTPS (recommended)</option>
-                    <option value="http">HTTP</option>
+                    <option value="http">HTTP (LAN default)</option>
+                    <option value="https">HTTPS</option>
                   </select>
                 </Field>
                 {protocol === 'https' ? (
@@ -952,11 +1014,11 @@ export function SettingsView({
                 ) : null}
               </div>
               <div className="flex items-center justify-end gap-2 pt-3 border-t border-[#E2E8F0]">
-                <Button type="button" variant="secondary" onClick={() => setAddOpen(false)}>
+                <Button type="button" variant="secondary" onClick={resetPeerModal}>
                   Cancel
                 </Button>
                 <Button type="submit" variant="primary" disabled={saving}>
-                  {saving ? 'Adding...' : 'Add Server'}
+                  {saving ? (editingPeerId ? 'Saving...' : 'Adding...') : editingPeerId ? 'Save Changes' : 'Add Server'}
                 </Button>
               </div>
             </form>

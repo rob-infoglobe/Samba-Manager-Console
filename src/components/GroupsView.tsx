@@ -1,4 +1,4 @@
-import { useCallback, useEffect, useMemo, useState } from 'react';
+import { useCallback, useEffect, useMemo, useState, type RefObject } from 'react';
 import { Plus, Trash2 } from 'lucide-react';
 import type { AdGroup, AdGroupScope, AdGroupType, AdUser, AuthUser, OrganizationalUnit } from '../types.ts';
 import { apiFetch } from '../api.ts';
@@ -31,16 +31,27 @@ export function GroupsView({
   onNotify: (msg: string) => void;
 }) {
   const canEdit = user.role === 'root' || user.capabilities.manageGroups;
-  const [groups, setGroups] = useState<AdGroup[]>([]);
   const [users, setUsers] = useState<AdUser[]>([]);
   const [ous, setOus] = useState<OrganizationalUnit[]>([]);
-  const [loading, setLoading] = useState(true);
-  const [loadingMore, setLoadingMore] = useState(false);
   const [query, setQuery] = useState('');
-  const [totalGroups, setTotalGroups] = useState(0);
-  const [startOffset, setStartOffset] = useState(0);
-  const [hasMore, setHasMore] = useState(false);
   const { sortKey, sortDir, toggleSort } = useSortState('samAccountName', 'asc');
+
+  // Created (custom) groups state
+  const [customGroups, setCustomGroups] = useState<AdGroup[]>([]);
+  const [customTotal, setCustomTotal] = useState(0);
+  const [customOffset, setCustomOffset] = useState(0);
+  const [customHasMore, setCustomHasMore] = useState(false);
+  const [customLoading, setCustomLoading] = useState(true);
+  const [customLoadingMore, setCustomLoadingMore] = useState(false);
+
+  // Built-in groups state
+  const [builtinGroups, setBuiltinGroups] = useState<AdGroup[]>([]);
+  const [builtinTotal, setBuiltinTotal] = useState(0);
+  const [builtinOffset, setBuiltinOffset] = useState(0);
+  const [builtinHasMore, setBuiltinHasMore] = useState(false);
+  const [builtinLoading, setBuiltinLoading] = useState(true);
+  const [builtinLoadingMore, setBuiltinLoadingMore] = useState(false);
+
   const [drawerOpen, setDrawerOpen] = useState(false);
   const [isNew, setIsNew] = useState(false);
   const [editing, setEditing] = useState<AdGroup | null>(null);
@@ -48,12 +59,18 @@ export function GroupsView({
   const [error, setError] = useState<string | null>(null);
   const [busy, setBusy] = useState(false);
 
-  const fetchGroupsPage = useCallback(
-    async (offset: number, append: boolean) => {
-      if (append) setLoadingMore(true);
-      else setLoading(true);
+  const fetchCategoryPage = useCallback(
+    async (category: 'custom' | 'builtin', offset: number, append: boolean) => {
+      if (category === 'custom') {
+        if (append) setCustomLoadingMore(true);
+        else setCustomLoading(true);
+      } else {
+        if (append) setBuiltinLoadingMore(true);
+        else setBuiltinLoading(true);
+      }
       try {
         const params = new URLSearchParams({
+          category,
           offset: String(offset),
           limit: String(PAGE_SIZE),
           search: query.trim(),
@@ -66,15 +83,27 @@ export function GroupsView({
           offset: number;
           hasMore: boolean;
         }>(`/api/ad/groups?${params.toString()}`);
-        setGroups((prev) => (append ? [...prev, ...gRes.groups] : gRes.groups));
-        setTotalGroups(gRes.total);
-        if (!append) setStartOffset(gRes.offset);
-        setHasMore(gRes.hasMore);
+        if (category === 'custom') {
+          setCustomGroups((prev) => (append ? [...prev, ...gRes.groups] : gRes.groups));
+          setCustomTotal(gRes.total);
+          if (!append) setCustomOffset(gRes.offset);
+          setCustomHasMore(gRes.hasMore);
+        } else {
+          setBuiltinGroups((prev) => (append ? [...prev, ...gRes.groups] : gRes.groups));
+          setBuiltinTotal(gRes.total);
+          if (!append) setBuiltinOffset(gRes.offset);
+          setBuiltinHasMore(gRes.hasMore);
+        }
       } catch (err) {
         setError(err instanceof Error ? err.message : 'Unable to load AD groups.');
       } finally {
-        if (append) setLoadingMore(false);
-        else setLoading(false);
+        if (category === 'custom') {
+          if (append) setCustomLoadingMore(false);
+          else setCustomLoading(false);
+        } else {
+          if (append) setBuiltinLoadingMore(false);
+          else setBuiltinLoading(false);
+        }
       }
     },
     [query, sortKey, sortDir]
@@ -94,8 +123,12 @@ export function GroupsView({
   }, []);
 
   const load = useCallback(async () => {
-    await Promise.all([fetchGroupsPage(0, false), loadMeta()]);
-  }, [fetchGroupsPage, loadMeta]);
+    await Promise.all([
+      fetchCategoryPage('custom', 0, false),
+      fetchCategoryPage('builtin', 0, false),
+      loadMeta(),
+    ]);
+  }, [fetchCategoryPage, loadMeta]);
 
   useEffect(() => {
     loadMeta();
@@ -103,29 +136,26 @@ export function GroupsView({
 
   useEffect(() => {
     const handle = window.setTimeout(() => {
-      fetchGroupsPage(0, false);
+      void Promise.all([
+        fetchCategoryPage('custom', 0, false),
+        fetchCategoryPage('builtin', 0, false),
+      ]);
     }, query ? 180 : 0);
     return () => window.clearTimeout(handle);
-  }, [fetchGroupsPage, query]);
+  }, [fetchCategoryPage, query]);
 
-  const handleLoadMore = useCallback(() => {
-    if (loadingMore || loading || !hasMore) return;
-    fetchGroupsPage(startOffset + groups.length, true);
-  }, [loadingMore, loading, hasMore, fetchGroupsPage, startOffset, groups.length]);
+  const handleLoadMoreCustom = useCallback(() => {
+    if (customLoadingMore || customLoading || !customHasMore) return;
+    void fetchCategoryPage('custom', customOffset + customGroups.length, true);
+  }, [customLoadingMore, customLoading, customHasMore, fetchCategoryPage, customOffset, customGroups.length]);
 
-  const handleGoToPage = useCallback(
-    (page: number) => {
-      fetchGroupsPage(Math.max(0, (page - 1) * PAGE_SIZE), false);
-    },
-    [fetchGroupsPage]
-  );
+  const handleLoadMoreBuiltin = useCallback(() => {
+    if (builtinLoadingMore || builtinLoading || !builtinHasMore) return;
+    void fetchCategoryPage('builtin', builtinOffset + builtinGroups.length, true);
+  }, [builtinLoadingMore, builtinLoading, builtinHasMore, fetchCategoryPage, builtinOffset, builtinGroups.length]);
 
-  const sentinelRef = useScrollSentinel(handleLoadMore, hasMore && !loadingMore && !loading);
-
-  const currentPage = Math.floor(startOffset / PAGE_SIZE) + 1;
-  const totalPages = Math.max(1, Math.ceil(totalGroups / PAGE_SIZE));
-
-  const filtered = groups;
+  const customSentinelRef = useScrollSentinel(handleLoadMoreCustom, customHasMore && !customLoadingMore && !customLoading);
+  const builtinSentinelRef = useScrollSentinel(handleLoadMoreBuiltin, builtinHasMore && !builtinLoadingMore && !builtinLoading);
 
   const ouOptions = useMemo(() => {
     const seen = new Set<string>();
@@ -221,6 +251,134 @@ export function GroupsView({
     }
   };
 
+  const renderGroupSection = ({
+    title,
+    description,
+    items,
+    total,
+    offset,
+    hasMore,
+    isLoading,
+    isLoadingMore,
+    emptyTitle,
+    emptyDescription,
+    onLoadMore,
+    onGoToPage,
+    sentinelRef,
+    showCreateAction,
+  }: {
+    title: string;
+    description: string;
+    items: AdGroup[];
+    total: number;
+    offset: number;
+    hasMore: boolean;
+    isLoading: boolean;
+    isLoadingMore: boolean;
+    emptyTitle: string;
+    emptyDescription: string;
+    onLoadMore: () => void;
+    onGoToPage: (page: number) => void;
+    sentinelRef: RefObject<HTMLDivElement | null>;
+    showCreateAction?: boolean;
+  }) => {
+    const currentPage = Math.floor(offset / PAGE_SIZE) + 1;
+    const totalPages = Math.max(1, Math.ceil(total / PAGE_SIZE));
+    return (
+      <section className="rounded-lg border border-[#E2E8F0] bg-white overflow-hidden">
+        <div className="flex flex-wrap items-center justify-between gap-2 border-b border-[#E2E8F0] bg-[#F9FAFB] px-5 py-3.5">
+          <div>
+            <h2 className="text-sm font-semibold text-[#0F172A]">{title}</h2>
+            <p className="mt-0.5 text-xs text-[#64748B]">{description}</p>
+          </div>
+          <span className="text-xs font-mono text-[#64748B] tabular-nums">{total}</span>
+        </div>
+
+        {isLoading ? (
+          <div className="p-6 space-y-3">
+            {[1, 2].map((i) => (
+              <div key={i} className="h-10 rounded bg-[#F1F5F9] animate-pulse" />
+            ))}
+          </div>
+        ) : items.length === 0 ? (
+          <div className="p-6">
+            <EmptyState
+              title={emptyTitle}
+              description={emptyDescription}
+              action={
+                showCreateAction && canEdit ? (
+                  <Button variant="primary" size="sm" onClick={openCreate}>
+                    Create Group
+                  </Button>
+                ) : undefined
+              }
+            />
+          </div>
+        ) : (
+          <>
+            <div className="overflow-x-auto">
+              <table className="w-full text-left text-sm">
+                <thead className="bg-[#F9FAFB] border-b border-[#E2E8F0]">
+                  <tr>
+                    <SortableHeader label="Group Name" sortKey="samAccountName" activeKey={sortKey} sortDir={sortDir} onSort={toggleSort} />
+                    <SortableHeader label="Type & Scope" sortKey="groupType" activeKey={sortKey} sortDir={sortDir} onSort={toggleSort} className="px-4" />
+                    <SortableHeader label="POSIX GID" sortKey="gidNumber" activeKey={sortKey} sortDir={sortDir} onSort={toggleSort} className="px-4" />
+                    <SortableHeader label="Members" sortKey="members" activeKey={sortKey} sortDir={sortDir} onSort={toggleSort} align="right" className="px-4" />
+                    <th className="px-5 py-3 text-xs font-semibold uppercase tracking-wider text-[#64748B] text-right whitespace-nowrap">Actions</th>
+                  </tr>
+                </thead>
+                <tbody className="divide-y divide-[#E2E8F0]">
+                  {items.map((grp) => (
+                    <tr key={grp.id} className="hover:bg-[#F8FAFC]">
+                      <td className="px-5 py-3">
+                        <p className="font-medium text-[#0F172A]">{grp.samAccountName}</p>
+                        <p className="text-xs text-[#64748B]">{grp.description || grp.dn}</p>
+                      </td>
+                      <td className="px-4 py-3 text-xs text-[#334155] whitespace-nowrap capitalize">
+                        {grp.groupType} · {grp.groupScope.replace('_', ' ')}
+                      </td>
+                      <td className="px-4 py-3 font-mono text-xs text-[#475569] tabular-nums">
+                        {grp.gidNumber || '—'}
+                      </td>
+                      <td className="px-4 py-3 text-right font-mono text-xs text-[#0F172A] tabular-nums">
+                        {grp.members.length}
+                      </td>
+                      <td className="px-5 py-3 text-right whitespace-nowrap">
+                        <div className="inline-flex items-center gap-1">
+                          <Button variant="ghost" size="sm" onClick={() => openEdit(grp)}>
+                            {canEdit ? 'Edit' : 'View'}
+                          </Button>
+                          {canEdit && !grp.builtIn ? (
+                            <Button variant="ghost" size="sm" onClick={() => setDeleteTarget(grp)}>
+                              <Trash2 className="h-3.5 w-3.5 text-[#B91C1C]" />
+                            </Button>
+                          ) : null}
+                        </div>
+                      </td>
+                    </tr>
+                  ))}
+                </tbody>
+              </table>
+            </div>
+            <TableFooter
+              startOffset={offset}
+              visibleCount={items.length}
+              total={total}
+              hasMore={hasMore}
+              loadingMore={isLoadingMore}
+              pageSize={PAGE_SIZE}
+              currentPage={currentPage}
+              totalPages={totalPages}
+              onLoadMore={onLoadMore}
+              onGoToPage={onGoToPage}
+              sentinelRef={sentinelRef}
+            />
+          </>
+        )}
+      </section>
+    );
+  };
+
   return (
     <div className="space-y-5">
       <div className="flex flex-col sm:flex-row sm:items-center justify-between gap-4">
@@ -247,82 +405,42 @@ export function GroupsView({
         className="max-w-sm"
       />
 
-      {loading ? (
-        <div className="rounded-lg border border-[#E2E8F0] bg-white p-6 space-y-3">
-          {[1, 2, 3].map((i) => (
-            <div key={i} className="h-10 rounded bg-[#F1F5F9] animate-pulse" />
-          ))}
-        </div>
-      ) : filtered.length === 0 ? (
-        <EmptyState
-          title="No AD groups found"
-          description="Create a security or distribution group to organize share and console permissions."
-          action={canEdit ? <Button variant="primary" onClick={openCreate}>Create Group</Button> : undefined}
-        />
-      ) : (
-        <div className="rounded-lg border border-[#E2E8F0] bg-white overflow-hidden">
-          <div className="overflow-x-auto">
-            <table className="w-full text-left text-sm">
-              <thead className="bg-[#F9FAFB] border-b border-[#E2E8F0]">
-                <tr>
-                  <SortableHeader label="Group Name" sortKey="samAccountName" activeKey={sortKey} sortDir={sortDir} onSort={toggleSort} />
-                  <SortableHeader label="Type & Scope" sortKey="groupType" activeKey={sortKey} sortDir={sortDir} onSort={toggleSort} className="px-4" />
-                  <SortableHeader label="POSIX GID" sortKey="gidNumber" activeKey={sortKey} sortDir={sortDir} onSort={toggleSort} className="px-4" />
-                  <SortableHeader label="Members" sortKey="members" activeKey={sortKey} sortDir={sortDir} onSort={toggleSort} align="right" className="px-4" />
-                  <th className="px-5 py-3 text-xs font-semibold uppercase tracking-wider text-[#64748B] text-right whitespace-nowrap">Actions</th>
-                </tr>
-              </thead>
-              <tbody className="divide-y divide-[#E2E8F0]">
-                {filtered.map((grp) => (
-                  <tr key={grp.id} className="hover:bg-[#F8FAFC]">
-                    <td className="px-5 py-3">
-                      <p className="font-medium text-[#0F172A]">
-                        {grp.samAccountName}
-                        {grp.builtIn ? <span className="ml-2 text-xs font-normal text-[#64748B]">Built-in</span> : null}
-                      </p>
-                      <p className="text-xs text-[#64748B]">{grp.description || grp.dn}</p>
-                    </td>
-                    <td className="px-4 py-3 text-xs text-[#334155] whitespace-nowrap capitalize">
-                      {grp.groupType} · {grp.groupScope.replace('_', ' ')}
-                    </td>
-                    <td className="px-4 py-3 font-mono text-xs text-[#475569] tabular-nums">
-                      {grp.gidNumber || '—'}
-                    </td>
-                    <td className="px-4 py-3 text-right font-mono text-xs text-[#0F172A] tabular-nums">
-                      {grp.members.length}
-                    </td>
-                    <td className="px-5 py-3 text-right whitespace-nowrap">
-                      <div className="inline-flex items-center gap-1">
-                        <Button variant="ghost" size="sm" onClick={() => openEdit(grp)}>
-                          {canEdit ? 'Edit' : 'View'}
-                        </Button>
-                        {canEdit && !grp.builtIn ? (
-                          <Button variant="ghost" size="sm" onClick={() => setDeleteTarget(grp)}>
-                            <Trash2 className="h-3.5 w-3.5 text-[#B91C1C]" />
-                          </Button>
-                        ) : null}
-                      </div>
-                    </td>
-                  </tr>
-                ))}
-              </tbody>
-            </table>
-          </div>
-          <TableFooter
-            startOffset={startOffset}
-            visibleCount={groups.length}
-            total={totalGroups}
-            hasMore={hasMore}
-            loadingMore={loadingMore}
-            pageSize={PAGE_SIZE}
-            currentPage={currentPage}
-            totalPages={totalPages}
-            onLoadMore={handleLoadMore}
-            onGoToPage={handleGoToPage}
-            sentinelRef={sentinelRef}
-          />
-        </div>
-      )}
+      <div className="space-y-6">
+        {renderGroupSection({
+          title: 'Created Groups',
+          description: 'Custom security and distribution groups created for shares, departments, and delegated access.',
+          items: customGroups,
+          total: customTotal,
+          offset: customOffset,
+          hasMore: customHasMore,
+          isLoading: customLoading,
+          isLoadingMore: customLoadingMore,
+          emptyTitle: query.trim() ? 'No matching created groups' : 'No created groups yet',
+          emptyDescription: query.trim()
+            ? 'Clear or adjust your search filter to view custom groups.'
+            : 'Create a security or distribution group to organize share and console permissions.',
+          onLoadMore: handleLoadMoreCustom,
+          onGoToPage: (page) => void fetchCategoryPage('custom', Math.max(0, (page - 1) * PAGE_SIZE), false),
+          sentinelRef: customSentinelRef,
+          showCreateAction: !query.trim(),
+        })}
+
+        {renderGroupSection({
+          title: 'Built-in Groups',
+          description: 'Default Active Directory system and domain privilege groups.',
+          items: builtinGroups,
+          total: builtinTotal,
+          offset: builtinOffset,
+          hasMore: builtinHasMore,
+          isLoading: builtinLoading,
+          isLoadingMore: builtinLoadingMore,
+          emptyTitle: 'No matching built-in groups',
+          emptyDescription: 'Clear or adjust your search filter to view built-in Active Directory groups.',
+          onLoadMore: handleLoadMoreBuiltin,
+          onGoToPage: (page) => void fetchCategoryPage('builtin', Math.max(0, (page - 1) * PAGE_SIZE), false),
+          sentinelRef: builtinSentinelRef,
+        })}
+      </div>
 
       <Drawer
         open={drawerOpen}

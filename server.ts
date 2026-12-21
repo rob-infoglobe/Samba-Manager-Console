@@ -2431,9 +2431,13 @@ app.get('/api/ad/groups', requireAuth, async (req, res) => {
   const source = isLiveAd ? (system.role === 'member' ? 'net-ads' : 'ldbsearch') : 'simulator';
   const query = parseListQuery(req);
   const ouFilter = typeof req.query.ouDn === 'string' ? req.query.ouDn.trim().toLowerCase() : '';
-  const scoped = ouFilter
-    ? allGroups.filter((g) => g.ouDn.toLowerCase() === ouFilter)
-    : allGroups;
+  const categoryFilter = typeof req.query.category === 'string' ? req.query.category.trim().toLowerCase() : '';
+  const scoped = allGroups.filter((g) => {
+    if (ouFilter && g.ouDn.toLowerCase() !== ouFilter) return false;
+    if (categoryFilter === 'builtin' && !g.builtIn) return false;
+    if (categoryFilter === 'custom' && g.builtIn) return false;
+    return true;
+  });
   const paged = applyListQuery(
     scoped,
     query,
@@ -5824,7 +5828,7 @@ app.get('/api/peers/discover', requireAuth, async (_req, res) => {
         host: d.host,
         name: d.name,
         port: 3000,
-        protocol: 'https',
+        protocol: 'http',
         source: 'ad_dns',
         roleHint: d.roleHint,
         realmHint: d.realmHint,
@@ -5840,7 +5844,7 @@ app.get('/api/peers/discover', requireAuth, async (_req, res) => {
       discovered = simCandidates.map((c) => ({
         ...c,
         port: 3000,
-        protocol: 'https',
+        protocol: 'http',
         source: 'ad_dns',
         realmHint: system.realm,
         alreadyRegistered: existingHosts.has(c.host.toLowerCase()),
@@ -5862,7 +5866,7 @@ app.post('/api/peers', requireAuth, (req: AuthedRequest, res) => {
     const name = cleanText(req.body?.name, 80);
     const host = cleanText(req.body?.host, 253);
     const port = Number(req.body?.port ?? 3000);
-    const protocol: 'http' | 'https' = req.body?.protocol === 'http' ? 'http' : 'https';
+    const protocol: 'http' | 'https' = req.body?.protocol === 'https' ? 'https' : 'http';
     const verifyTls = Boolean(req.body?.verifyTls ?? true);
     const source: 'manual' | 'ad_dns' = req.body?.source === 'ad_dns' ? 'ad_dns' : 'manual';
     const roleHint: SambaRole | null = ['standalone', 'member', 'ad_dc'].includes(req.body?.roleHint)
@@ -5929,6 +5933,7 @@ app.put('/api/peers/:id', requireAuth, (req: AuthedRequest, res) => {
     assertValid(Boolean(peer), 'Peer server not found.');
     if (!peer) return;
 
+    const prevEndpoint = `${peer.protocol}://${peer.host.toLowerCase()}:${peer.port}`;
     if (req.body?.name !== undefined) {
       const name = cleanText(req.body.name, 80);
       assertValid(name.length > 0, 'Display name cannot be empty.');
@@ -5949,6 +5954,16 @@ app.put('/api/peers/:id', requireAuth, (req: AuthedRequest, res) => {
     }
     if (typeof req.body?.verifyTls === 'boolean') {
       peer.verifyTls = req.body.verifyTls;
+    }
+    const nextEndpoint = `${peer.protocol}://${peer.host.toLowerCase()}:${peer.port}`;
+    if (nextEndpoint !== prevEndpoint) {
+      assertValid(
+        !state.peerServers.some(
+          (p) => p.id !== peer.id && p.host.toLowerCase() === peer.host.toLowerCase() && p.port === peer.port
+        ),
+        `A peer server at ${peer.host}:${peer.port} is already registered.`
+      );
+      clearPeerSessionsForPeerId(peer.id);
     }
     peer.updatedAt = new Date().toISOString();
     store.save();
