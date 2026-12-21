@@ -14,6 +14,7 @@ import {
   X,
 } from 'lucide-react';
 import type {
+  AppUpdateSettings,
   AuthUser,
   DiscoveredPeer,
   FleetUpdateResult,
@@ -75,6 +76,12 @@ export function SettingsView({
     user.capabilities.manageDomain ||
     user.capabilities.editConfig;
   const [fleetUpdates, setFleetUpdates] = useState<FleetUpdateResult | null>(null);
+  const [updateSettings, setUpdateSettings] = useState<AppUpdateSettings | null>(null);
+  const [updateAutoCheck, setUpdateAutoCheck] = useState(true);
+  const [updateRepoUrl, setUpdateRepoUrl] = useState('https://github.com/rob-infoglobe/Samba-Manager-Console');
+  const [updateBranch, setUpdateBranch] = useState('main');
+  const [savingUpdateSettings, setSavingUpdateSettings] = useState(false);
+  const [updateSettingsError, setUpdateSettingsError] = useState<string | null>(null);
   const [checkingUpdates, setCheckingUpdates] = useState(false);
   const [installingUpdates, setInstallingUpdates] = useState(false);
   const [selectedUpdateIds, setSelectedUpdateIds] = useState<Set<string>>(() => new Set());
@@ -124,16 +131,77 @@ export function SettingsView({
     }
   }, []);
 
+  const loadUpdateSettings = useCallback(async () => {
+    try {
+      const cfg = await apiFetch<AppUpdateSettings>('/api/system/updates/settings');
+      setUpdateSettings(cfg);
+      setUpdateAutoCheck(cfg.autoCheck);
+      setUpdateRepoUrl(cfg.repoUrl);
+      setUpdateBranch(cfg.branch);
+      setUpdateSettingsError(null);
+      return cfg;
+    } catch (err) {
+      setUpdateSettingsError(err instanceof Error ? err.message : 'Unable to load update preferences.');
+      return null;
+    }
+  }, []);
+
+  const handleSaveUpdateSettings = async (e: React.FormEvent) => {
+    e.preventDefault();
+    setUpdateSettingsError(null);
+    setSavingUpdateSettings(true);
+    try {
+      const prevRepo = updateSettings?.repoUrl;
+      const prevBranch = updateSettings?.branch;
+      const saved = await apiFetch<AppUpdateSettings>('/api/system/updates/settings', {
+        method: 'PUT',
+        body: JSON.stringify({
+          autoCheck: updateAutoCheck,
+          repoUrl: updateRepoUrl.trim(),
+          branch: updateBranch.trim() || 'main',
+        }),
+      });
+      setUpdateSettings(saved);
+      setUpdateAutoCheck(saved.autoCheck);
+      setUpdateRepoUrl(saved.repoUrl);
+      setUpdateBranch(saved.branch);
+      onNotify('Saved GitHub update check preferences.');
+      if (saved.repoUrl !== prevRepo || saved.branch !== prevBranch) {
+        await loadFleetUpdates(true);
+      }
+    } catch (err) {
+      setUpdateSettingsError(err instanceof Error ? err.message : 'Failed to save update preferences.');
+    } finally {
+      setSavingUpdateSettings(false);
+    }
+  };
+
   useEffect(() => {
     loadPeers();
     loadNetwork();
   }, [loadPeers, loadNetwork]);
 
   useEffect(() => {
-    if (tab === 'updates' && !fleetUpdates && !checkingUpdates) {
+    if (tab !== 'updates') return;
+    let cancelled = false;
+    if (!updateSettings) {
+      void loadUpdateSettings().then((cfg) => {
+        if (cancelled) return;
+        if (cfg && cfg.autoCheck && !fleetUpdates && !checkingUpdates) {
+          void loadFleetUpdates(false);
+        }
+      });
+      return () => {
+        cancelled = true;
+      };
+    }
+    if (updateSettings.autoCheck && !fleetUpdates && !checkingUpdates) {
       void loadFleetUpdates(false);
     }
-  }, [tab, fleetUpdates, checkingUpdates, loadFleetUpdates]);
+    return () => {
+      cancelled = true;
+    };
+  }, [tab, updateSettings, fleetUpdates, checkingUpdates, loadUpdateSettings, loadFleetUpdates]);
 
   const anyUpdateRunning = Boolean(
     fleetUpdates?.servers.some((s) => s.installState === 'running')
@@ -747,8 +815,95 @@ export function SettingsView({
           </div>
 
           <div className="p-5 space-y-5">
+            <form
+              onSubmit={handleSaveUpdateSettings}
+              className="rounded-md border border-[#E2E8F0] bg-[#F9FAFB] p-4 space-y-3"
+            >
+              <div className="flex flex-wrap items-center justify-between gap-2">
+                <div>
+                  <h3 className="text-xs font-semibold uppercase tracking-wider text-[#475569]">
+                    Update Check Preferences
+                  </h3>
+                  <p className="mt-0.5 text-xs text-[#64748B]">
+                    Configure automatic GitHub checks and customize the repository URL if you use a fork.
+                  </p>
+                </div>
+                {canInstallUpdates ? (
+                  <div className="flex items-center gap-2">
+                    <Button
+                      type="button"
+                      variant="ghost"
+                      size="sm"
+                      disabled={savingUpdateSettings}
+                      onClick={() => {
+                        setUpdateRepoUrl(
+                          updateSettings?.defaultRepoUrl || 'https://github.com/rob-infoglobe/Samba-Manager-Console'
+                        );
+                        setUpdateBranch(updateSettings?.defaultBranch || 'main');
+                        setUpdateSettingsError(null);
+                      }}
+                    >
+                      Reset to Default
+                    </Button>
+                    <Button type="submit" variant="secondary" size="sm" disabled={savingUpdateSettings}>
+                      {savingUpdateSettings ? 'Saving...' : 'Save Settings'}
+                    </Button>
+                  </div>
+                ) : null}
+              </div>
+
+              {updateSettingsError ? (
+                <NoticeBanner tone="error" onDismiss={() => setUpdateSettingsError(null)}>
+                  {updateSettingsError}
+                </NoticeBanner>
+              ) : null}
+
+              <label className="flex items-center gap-2 text-xs text-[#0F172A] cursor-pointer select-none">
+                <input
+                  type="checkbox"
+                  checked={updateAutoCheck}
+                  disabled={!canInstallUpdates || savingUpdateSettings}
+                  onChange={(e) => setUpdateAutoCheck(e.target.checked)}
+                  className="rounded border-[#CBD5E1]"
+                />
+                Automatically check GitHub for a new program version
+              </label>
+
+              <div className="grid grid-cols-1 md:grid-cols-3 gap-3">
+                <div className="md:col-span-2">
+                  <Field label="GitHub Repository URL">
+                    <input
+                      type="url"
+                      className={inputCls}
+                      value={updateRepoUrl}
+                      onChange={(e) => setUpdateRepoUrl(e.target.value)}
+                      disabled={!canInstallUpdates || savingUpdateSettings}
+                      placeholder="https://github.com/rob-infoglobe/Samba-Manager-Console"
+                      required
+                    />
+                  </Field>
+                </div>
+                <Field label="Branch / Ref">
+                  <input
+                    type="text"
+                    className={inputCls}
+                    value={updateBranch}
+                    onChange={(e) => setUpdateBranch(e.target.value)}
+                    disabled={!canInstallUpdates || savingUpdateSettings}
+                    placeholder="main"
+                  />
+                </Field>
+              </div>
+            </form>
+
             {!fleetUpdates ? (
-              <p className="text-sm text-[#64748B]">Checking GitHub and connected Samba servers...</p>
+              <p className="text-sm text-[#64748B]">
+                {checkingUpdates
+                  ? 'Checking GitHub and connected Samba servers...'
+                  : updateSettings && !updateSettings.autoCheck
+                    ? 'Automatic update checks are disabled. Click "Check Now" to check GitHub manually.'
+                    : 'Ready to check GitHub for updates.'}
+              </p>
             ) : (
               <>
                 {fleetUpdates.latest.error ? (

@@ -5,6 +5,7 @@ import path from 'node:path';
 import type { AppUpdateCheckResult, AppUpdateInstallStatus } from '../src/types.ts';
 
 export const DEFAULT_GITHUB_REPO = 'rob-infoglobe/Samba-Manager-Console';
+export const DEFAULT_GITHUB_URL = `https://github.com/${DEFAULT_GITHUB_REPO}`;
 export const DEFAULT_GITHUB_REF = 'main';
 
 const REPO_RE = /^[A-Za-z0-9._-]+\/[A-Za-z0-9._-]+$/;
@@ -48,6 +49,52 @@ export function getConfiguredGithubRef(): string {
 
 export function isValidGithubRef(ref: string): boolean {
   return REF_RE.test(ref) && !ref.includes('..') && !ref.startsWith('/') && !ref.endsWith('/');
+}
+
+export function isValidGithubRepo(repo: string): boolean {
+  return REPO_RE.test(repo) && !repo.includes('..');
+}
+
+export function parseAndValidateGithubUrl(
+  raw: string
+): { ok: true; repo: string; url: string } | { ok: false; error: string } {
+  const trimmed = (raw || '').trim();
+  if (!trimmed) {
+    return { ok: false, error: 'GitHub repository URL is required.' };
+  }
+  if (trimmed.includes('..') || trimmed.includes('\\')) {
+    return { ok: false, error: 'Repository URL contains invalid path segments.' };
+  }
+  let parsed: URL;
+  try {
+    parsed = new URL(trimmed);
+  } catch {
+    return { ok: false, error: 'Enter a valid https://github.com/<owner>/<repository> URL.' };
+  }
+  if (parsed.protocol !== 'https:') {
+    return { ok: false, error: 'Repository URL must use https://.' };
+  }
+  if (parsed.hostname.toLowerCase() !== 'github.com') {
+    return { ok: false, error: 'Repository URL must point to github.com.' };
+  }
+  if (parsed.port || parsed.username || parsed.password || parsed.search || parsed.hash) {
+    return { ok: false, error: 'Repository URL must not include credentials, ports, query strings, or fragments.' };
+  }
+  const match = parsed.pathname.match(/^\/([A-Za-z0-9._-]+)\/([A-Za-z0-9._-]+?)(?:\.git)?\/?$/);
+  if (!match) {
+    return { ok: false, error: 'Use the format https://github.com/<owner>/<repository>.' };
+  }
+  const owner = match[1];
+  const name = match[2];
+  if (owner === '.' || owner === '..' || name === '.' || name === '..' || owner.includes('..') || name.includes('..')) {
+    return { ok: false, error: 'Repository URL contains invalid path segments.' };
+  }
+  const repo = `${owner}/${name}`;
+  return { ok: true, repo, url: `https://github.com/${repo}` };
+}
+
+export function clearUpdateCheckCache(): void {
+  cachedCheck = null;
 }
 
 export function readLocalAppVersion(): { version: string; commitSha: string | null; installedAt: string | null } {
@@ -197,8 +244,8 @@ function isLiveInstallHost(): boolean {
   }
 }
 
-export async function checkGithubForUpdates(options: { force?: boolean; ref?: string } = {}): Promise<AppUpdateCheckResult> {
-  const repo = getConfiguredGithubRepo();
+export async function checkGithubForUpdates(options: { force?: boolean; ref?: string; repo?: string } = {}): Promise<AppUpdateCheckResult> {
+  const repo = options.repo && isValidGithubRepo(options.repo) ? options.repo : getConfiguredGithubRepo();
   const ref = options.ref && isValidGithubRef(options.ref) ? options.ref : getConfiguredGithubRef();
   const cacheKey = `${repo}@${ref}`;
   const now = Date.now();
@@ -358,12 +405,13 @@ function writeLiveStatus(status: AppUpdateInstallStatus): void {
 }
 
 export function triggerSelfUpdate(options: {
+  repo?: string;
   ref?: string;
   targetLabel?: string;
   commitSha?: string | null;
   forceLiveMode: boolean;
 }): AppUpdateInstallStatus {
-  const repo = getConfiguredGithubRepo();
+  const repo = options.repo && isValidGithubRepo(options.repo) ? options.repo : getConfiguredGithubRepo();
   const ref = options.ref && isValidGithubRef(options.ref) ? options.ref : getConfiguredGithubRef();
   const commitSha = options.commitSha && SHA_RE.test(options.commitSha) ? options.commitSha.toLowerCase() : null;
   const startedAt = new Date().toISOString();

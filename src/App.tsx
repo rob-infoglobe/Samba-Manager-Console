@@ -4,7 +4,16 @@
  */
 
 import { useCallback, useEffect, useRef, useState } from 'react';
-import type { AuthUser, OverviewPayload, PeerSessionStatus, SambaRole, SystemStatus, ViewId } from './types.ts';
+import type {
+  AppUpdateCheckResult,
+  AppUpdateSettings,
+  AuthUser,
+  OverviewPayload,
+  PeerSessionStatus,
+  SambaRole,
+  SystemStatus,
+  ViewId,
+} from './types.ts';
 import {
   apiFetch,
   getAuthToken,
@@ -161,6 +170,33 @@ export default function App() {
       loadPeers();
     }
   }, [user, activeView, activePeerState, loadOverview, loadPeers]);
+
+  const autoUpdateCheckedRef = useRef(false);
+  useEffect(() => {
+    if (!user) {
+      autoUpdateCheckedRef.current = false;
+      return;
+    }
+    if (activePeerState || autoUpdateCheckedRef.current) return;
+    autoUpdateCheckedRef.current = true;
+    let cancelled = false;
+    apiFetch<AppUpdateSettings>('/api/system/updates/settings')
+      .then((cfg) => {
+        if (cancelled || !cfg.autoCheck) return null;
+        return apiFetch<AppUpdateCheckResult>('/api/system/updates/check');
+      })
+      .then((chk) => {
+        if (cancelled || !chk || !chk.updateAvailable) return;
+        const label = chk.latestVersion || chk.latestCommit?.slice(0, 7) || 'latest';
+        showToast(`New console version available on GitHub (${label}). Open Settings → Updates to review.`);
+      })
+      .catch(() => {
+        // quiet background check
+      });
+    return () => {
+      cancelled = true;
+    };
+  }, [user, activePeerState, showToast]);
 
   const handleAuthenticated = (token: string, authedUser: AuthUser) => {
     setAuthToken(token);

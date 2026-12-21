@@ -46,10 +46,17 @@ import type {
   FleetUpdateServerStatus,
   FsBrowseEntry,
   FsBrowseResponse,
+  AppUpdateSettings,
 } from './src/types.ts';
 import {
+  DEFAULT_GITHUB_REF,
+  DEFAULT_GITHUB_URL,
   checkGithubForUpdates,
+  clearUpdateCheckCache,
+  getConfiguredGithubRef,
+  getConfiguredGithubRepo,
   isValidGithubRef,
+  parseAndValidateGithubUrl,
   readLocalAppVersion,
   readUpdateInstallStatus,
   triggerSelfUpdate,
@@ -92,11 +99,14 @@ import {
   collectAdmxFiles,
   deleteLiveGpoSecurityAce,
   discoverLivePeersFromAdDns,
+  downloadRemoteSysvolGpoFiles,
   extractMsiPackage,
   gpoStatusToFlags,
   listLivePeerDcs,
   listLiveSysvolFilesLocal,
   listLiveSysvolFilesRemote,
+  listRemoteSysvolSubdirFiles,
+  parseGptIniMetadata,
   probeHostBinaries,
   queryLiveServiceStatus,
   readLiveAdGroups,
@@ -106,17 +116,22 @@ import {
   readLiveGpos,
   readLiveOus,
   readLiveSmbSessions,
+  readRemoteSysvolGpos,
   resolveBinary,
   resolveCaseInsensitivePathUnderRoot,
   resolveLiveAdmxTargetDir,
   resolveLiveSysvolRealmDir,
+  resolveRemoteDcHost,
   runLiveSysvolReset,
   runSafeCommand,
   safeJoinUnderRoot,
+  syncRemoteSysvolAdmxTemplates,
   transferLiveSysvolFile,
   updateLiveGpoAttributes,
+  uploadRemoteSysvolGpoFiles,
   validateWithLiveTestparm,
   writeLiveContainerGpLinks,
+  type SmbSysvolCredential,
 } from './server/cli.ts';
 import {
   ALLOWED_ADMX_HOSTS,
@@ -4206,11 +4221,38 @@ function buildGpoPrincipalsList(groups: Array<{ samAccountName: string }>, users
   );
 }
 
-app.get('/api/ad/gpos', requireAuth, async (_req, res) => {
+function getSessionSmbCredential(req: AuthedRequest, system: SystemStatus): SmbSysvolCredential | undefined {
+  const token = req.authToken;
+  if (!token) return undefined;
+  const rec = sessions.get(token);
+  if (!rec || rec.user.accountType !== 'ad' || !rec.adCredential) return undefined;
+  const dec = decryptEphemeralAdCredential(rec.adCredential);
+  if (!dec || !dec.principal || !dec.password) return undefined;
+  return {
+    username: dec.principal,
+    password: dec.password,
+    workgroup: system.workgroup || undefined,
+  };
+}
+
+function getRemoteAdmxCacheDir(realm: string | null): string {
+  const realmLower = (realm || 'domain.local').toLowerCase().replace(/[^a-z0-9._-]/g, '');
+  const preferred = path.join('/var/lib/samba-console/sysvol-cache', realmLower || 'domain.local', 'Policies', 'PolicyDefinitions');
+  try {
+    fs.mkdirSync(preferred, { recursive: true, mode: 0o700 });
+    return preferred;
+  } catch {
+    return path.join(os.tmpdir(), 'samba-console-sysvol-cache', realmLower || 'domain.local', 'Policies', 'PolicyDefinitions');
+  }
+}
+
+app.get('/api/ad/gpos', requireAuth, async (req: AuthedRequest, res) => {
   try {
     const system = await inspectSystemStatus();
-    if (system.role !== 'ad_dc') {
-      res.status(409).json({ error: 'Group Policy management is only available on an Active Directory Domain Controller.' });
+    if (system.role !== 'ad_dc' && system.role !== 'member') {
+      res.status(409).json({
+        error: 'Group Policy management is available on an Active Directory Domain Controller or domain-joined member server.',
+      });
       return;
     }
 
@@ -4221,20 +4263,46 @@ app.get('/api/ad/gpos', requireAuth, async (_req, res) => {
         workgroup: system.workgroup,
         baseDn: system.baseDn,
       };
-      const [{ gpos, containers }, liveGroups, liveUsers] = await Promise.all([
-        readLiveGpos(ctx),
-        readLiveAdGroups(ctx),
-        readLiveAdUsers(ctx),
+      if (system.role === 'ad_dc') {
+        const [{ gpos, containers }, liveGroups, liveUsers] = await Promise.all([
+          readLiveGpos(ctx),
+          readLiveAdGroups(ctx),
+          readLiveAdUsers(ctx),
+        ]);
+        res.json({
+          role: system.role,
+          mode: system.mode,
+          realm: system.realm,
+          baseDn: system.baseDn,
+          gpos,
+          containers,
+          principals: buildGpoPrincipalsList(liveGroups, liveUsers),
+          source: 'ldbsearch',
+          sysvolOnly: false,
+          dcHost: system.hostname,
+        });
+        return;
+      }
+
+      // Member server SYSVOL-only mode (supports Windows Domain Controllers without a console API)
+      const cred = getSessionSmbCredential(req, system);
+      const [remote, liveGroups, liveUsers] = await Promise.all([
+        readRemoteSysvolGpos(ctx, { targetDc: system.targetDc, cred }),
+        readLiveAdGroups(ctx).catch(() => []),
+        readLiveAdUsers(ctx).catch(() => []),
       ]);
       res.json({
         role: system.role,
         mode: system.mode,
         realm: system.realm,
         baseDn: system.baseDn,
-        gpos,
-        containers,
+        gpos: remote.gpos,
+        containers: remote.containers,
         principals: buildGpoPrincipalsList(liveGroups, liveUsers),
-        source: 'ldbsearch',
+        source: remote.discoverySource === 'ldap+sysvol' ? 'sysvol-remote-ldap' : 'sysvol-remote',
+        sysvolOnly: true,
+        dcHost: remote.dcHost,
+        warnings: remote.warnings,
       });
       return;
     }
@@ -4245,6 +4313,7 @@ app.get('/api/ad/gpos', requireAuth, async (_req, res) => {
       a.displayName.localeCompare(b.displayName, undefined, { numeric: true, sensitivity: 'base' })
     );
     const containers = buildSimulatorContainers(state);
+    const isMember = system.role === 'member';
     res.json({
       role: system.role,
       mode: system.mode,
@@ -4253,7 +4322,9 @@ app.get('/api/ad/gpos', requireAuth, async (_req, res) => {
       gpos,
       containers,
       principals: buildGpoPrincipalsList(state.adGroups, state.adUsers),
-      source: 'simulator',
+      source: isMember ? 'sysvol-remote' : 'simulator',
+      sysvolOnly: isMember,
+      dcHost: isMember ? state.targetDc || `dc01.${(system.realm || 'corp.example.com').toLowerCase()}` : system.hostname,
     });
   } catch (err) {
     sendError(res, err, 500);
@@ -4907,7 +4978,10 @@ app.delete('/api/ad/gpos/:gpoId/security', requireAuth, requireGpoManage, async 
 app.post('/api/ad/gpos/:gpoId/backup', requireAuth, requireGpoManage, async (req: AuthedRequest, res) => {
   try {
     const system = await inspectSystemStatus();
-    assertValid(system.role === 'ad_dc', 'Backing up GPOs requires an Active Directory Domain Controller.');
+    assertValid(
+      system.role === 'ad_dc' || system.role === 'member',
+      'Backing up GPOs requires an Active Directory Domain Controller or domain member server.'
+    );
     const gpoId = cleanText(req.params.gpoId, 64).toUpperCase();
     assertValid(GPO_GUID_RE.test(gpoId), 'Invalid GPO GUID.');
 
@@ -4916,11 +4990,46 @@ app.post('/api/ad/gpos/:gpoId/backup', requireAuth, requireGpoManage, async (req
     let commandUsed = `samba-tool gpo backup ${gpoId} --tmpdir=${backupDir}`;
 
     if (system.mode === 'live') {
-      fs.mkdirSync(backupDir, { recursive: true, mode: 0o700 });
-      const bkpRes = await runSafeCommand('samba-tool', ['gpo', 'backup', gpoId, `--tmpdir=${backupDir}`], { timeoutMs: 30000 });
-      commandUsed = bkpRes.command;
-      if (bkpRes.exitCode !== 0) {
-        res.status(500).json({ error: bkpRes.stderr || 'GPO backup failed.' });
+      if (system.role === 'ad_dc') {
+        fs.mkdirSync(backupDir, { recursive: true, mode: 0o700 });
+        const bkpRes = await runSafeCommand('samba-tool', ['gpo', 'backup', gpoId, `--tmpdir=${backupDir}`], { timeoutMs: 30000 });
+        commandUsed = bkpRes.command;
+        if (bkpRes.exitCode !== 0) {
+          res.status(500).json({ error: bkpRes.stderr || 'GPO backup failed.' });
+          return;
+        }
+      } else {
+        const ctx = { role: system.role, realm: system.realm, workgroup: system.workgroup, baseDn: system.baseDn };
+        const dcHost = await resolveRemoteDcHost(ctx, system.targetDc);
+        assertValid(Boolean(dcHost && system.realm), 'Unable to resolve Domain Controller for SYSVOL backup.');
+        const cred = getSessionSmbCredential(req, system);
+        const safeBackupDir = path.join('/var/lib/samba-console/gpo-backups', `${gpoId}-${stamp}`);
+        fs.mkdirSync(safeBackupDir, { recursive: true, mode: 0o700 });
+        const dl = await downloadRemoteSysvolGpoFiles({
+          dcHost: dcHost!,
+          realm: system.realm!,
+          gpoId,
+          localRootDir: safeBackupDir,
+          cred,
+        });
+        commandUsed = `smbclient //${dcHost}/sysvol -> ${safeBackupDir}`;
+        if (dl.downloaded.length === 0) {
+          res.status(500).json({ error: dl.warnings[0] || `No SYSVOL files found to back up for ${gpoId}.` });
+          return;
+        }
+        const audit = store.appendAudit(
+          createAuditEntry({
+            actor: req.auth!.username,
+            actorType: req.auth!.accountType,
+            category: 'gpo',
+            summary: `Backed up GPO ${gpoId} via SYSVOL (${dl.downloaded.length} file(s)) to ${safeBackupDir}`,
+            command: commandUsed,
+            mode: system.mode,
+            exitCode: 0,
+            durationMs: 320,
+          })
+        );
+        res.json({ ok: true, backupPath: safeBackupDir, audit });
         return;
       }
     }
@@ -4944,16 +5053,52 @@ app.post('/api/ad/gpos/:gpoId/backup', requireAuth, requireGpoManage, async (req
 });
 
 // Load parsed ADMX/ADML templates for the full-page Group Policy Management Editor
-app.get('/api/ad/gpos/templates', requireAuth, async (req, res) => {
+app.get('/api/ad/gpos/templates', requireAuth, async (req: AuthedRequest, res) => {
   try {
     const system = await inspectSystemStatus();
-    assertValid(system.role === 'ad_dc', 'Group Policy templates require an Active Directory Domain Controller.');
+    assertValid(
+      system.role === 'ad_dc' || system.role === 'member',
+      'Group Policy templates require an Active Directory Domain Controller or domain member server.'
+    );
     const rawLang = typeof req.query.language === 'string' ? cleanText(req.query.language, 32) : '';
     const requestedLanguage = rawLang && /^[a-z]{2,3}(-[A-Za-z0-9]{2,8})*$/i.test(rawLang) ? rawLang : undefined;
 
     if (system.mode === 'live') {
-      const targetDir = resolveLiveAdmxTargetDir(system.realm);
-      const catalog = loadLiveAdmxCatalog(targetDir, requestedLanguage);
+      if (system.role === 'ad_dc') {
+        const targetDir = resolveLiveAdmxTargetDir(system.realm);
+        const catalog = loadLiveAdmxCatalog(targetDir, requestedLanguage);
+        res.json(catalog);
+        return;
+      }
+      const ctx = { role: system.role, realm: system.realm, workgroup: system.workgroup, baseDn: system.baseDn };
+      const dcHost = await resolveRemoteDcHost(ctx, system.targetDc);
+      if (!dcHost || !system.realm) {
+        res.json({
+          source: 'sysvol',
+          targetDir: '',
+          availableLanguages: [],
+          selectedLanguage: requestedLanguage || 'en-US',
+          categories: [],
+          policies: [],
+          warnings: ['Unable to resolve a Domain Controller hostname to fetch PolicyDefinitions from SYSVOL.'],
+          fileCount: 0,
+          loadedAt: new Date().toISOString(),
+        });
+        return;
+      }
+      const cacheDir = getRemoteAdmxCacheDir(system.realm);
+      const cred = getSessionSmbCredential(req, system);
+      const syncRes = await syncRemoteSysvolAdmxTemplates({
+        dcHost,
+        realm: system.realm,
+        cacheDir,
+        requestedLanguage,
+        cred,
+      });
+      const catalog = loadLiveAdmxCatalog(syncRes.targetDir, requestedLanguage);
+      if (syncRes.warnings.length > 0) {
+        catalog.warnings = [...syncRes.warnings, ...catalog.warnings];
+      }
       res.json(catalog);
       return;
     }
@@ -4969,10 +5114,13 @@ app.get('/api/ad/gpos/templates', requireAuth, async (req, res) => {
 });
 
 // Read actual GPO policy settings (Registry.pol Computer/User + GptTmpl.inf Security/Kerberos)
-app.get('/api/ad/gpos/:gpoId/settings', requireAuth, async (req, res) => {
+app.get('/api/ad/gpos/:gpoId/settings', requireAuth, async (req: AuthedRequest, res) => {
   try {
     const system = await inspectSystemStatus();
-    assertValid(system.role === 'ad_dc', 'Group Policy settings require an Active Directory Domain Controller.');
+    assertValid(
+      system.role === 'ad_dc' || system.role === 'member',
+      'Group Policy settings require an Active Directory Domain Controller or domain member server.'
+    );
     const gpoId = cleanText(req.params.gpoId, 64).toUpperCase();
     assertValid(GPO_GUID_RE.test(gpoId), 'Invalid GPO GUID.');
 
@@ -4983,19 +5131,51 @@ app.get('/api/ad/gpos/:gpoId/settings', requireAuth, async (req, res) => {
         workgroup: system.workgroup,
         baseDn: system.baseDn,
       };
-      const { gpos } = await readLiveGpos(ctx);
-      const gpo = gpos.find((g) => g.id.toUpperCase() === gpoId);
-      assertValid(Boolean(gpo), `GPO ${gpoId} not found.`);
-      if (!gpo) return;
+      let gpoDisplayName = gpoId;
+      let gpoComputerVersion = 0;
+      let gpoUserVersion = 0;
+      let sysvolRealmDir = resolveLiveSysvolRealmDir(system.realm);
+      let tempRootDir: string | null = null;
+      let remoteDcHost: string | null = null;
+      const remoteCred = system.role === 'member' ? getSessionSmbCredential(req, system) : undefined;
 
-      const sysvolRealmDir = resolveLiveSysvolRealmDir(system.realm);
-      const gptIniPath = resolveCaseInsensitivePathUnderRoot(sysvolRealmDir, `Policies/${gpoId}/GPT.INI`);
-      const machinePolPath = resolveCaseInsensitivePathUnderRoot(sysvolRealmDir, `Policies/${gpoId}/Machine/Registry.pol`);
-      const userPolPath = resolveCaseInsensitivePathUnderRoot(sysvolRealmDir, `Policies/${gpoId}/User/Registry.pol`);
-      const infPath = resolveCaseInsensitivePathUnderRoot(
-        sysvolRealmDir,
-        `Policies/${gpoId}/Machine/Microsoft/Windows NT/SecEdit/GptTmpl.inf`
-      );
+      try {
+        if (system.role === 'ad_dc') {
+          const { gpos } = await readLiveGpos(ctx);
+          const gpo = gpos.find((g) => g.id.toUpperCase() === gpoId);
+          assertValid(Boolean(gpo), `GPO ${gpoId} not found.`);
+          if (!gpo) return;
+          gpoDisplayName = gpo.displayName;
+          gpoComputerVersion = gpo.computerVersion;
+          gpoUserVersion = gpo.userVersion;
+        } else {
+          remoteDcHost = await resolveRemoteDcHost(ctx, system.targetDc);
+          assertValid(Boolean(remoteDcHost && system.realm), 'Unable to resolve Domain Controller for SYSVOL access.');
+          const remoteInfo = await readRemoteSysvolGpos(ctx, { targetDc: system.targetDc, cred: remoteCred });
+          const gpo = remoteInfo.gpos.find((g) => g.id.toUpperCase() === gpoId);
+          if (gpo) {
+            gpoDisplayName = gpo.displayName;
+            gpoComputerVersion = gpo.computerVersion;
+            gpoUserVersion = gpo.userVersion;
+          }
+          tempRootDir = fs.mkdtempSync(path.join(os.tmpdir(), 'samba-gpo-read-'));
+          sysvolRealmDir = tempRootDir;
+          await downloadRemoteSysvolGpoFiles({
+            dcHost: remoteDcHost!,
+            realm: system.realm!,
+            gpoId,
+            localRootDir: tempRootDir,
+            cred: remoteCred,
+          });
+        }
+
+        const gptIniPath = resolveCaseInsensitivePathUnderRoot(sysvolRealmDir, `Policies/${gpoId}/GPT.INI`);
+        const machinePolPath = resolveCaseInsensitivePathUnderRoot(sysvolRealmDir, `Policies/${gpoId}/Machine/Registry.pol`);
+        const userPolPath = resolveCaseInsensitivePathUnderRoot(sysvolRealmDir, `Policies/${gpoId}/User/Registry.pol`);
+        const infPath = resolveCaseInsensitivePathUnderRoot(
+          sysvolRealmDir,
+          `Policies/${gpoId}/Machine/Microsoft/Windows NT/SecEdit/GptTmpl.inf`
+        );
       const machScriptsIniPath = resolveCaseInsensitivePathUnderRoot(
         sysvolRealmDir,
         `Policies/${gpoId}/Machine/Scripts/scripts.ini`
@@ -5148,12 +5328,16 @@ app.get('/api/ad/gpos/:gpoId/settings', requireAuth, async (req, res) => {
         return { windowsFiles, controlPanelFiles };
       };
 
-      const machApps = listSafeRelativeFiles(
-        resolveCaseInsensitivePathUnderRoot(sysvolRealmDir, `Policies/${gpoId}/Machine/Applications`)
-      );
-      const userApps = listSafeRelativeFiles(
-        resolveCaseInsensitivePathUnderRoot(sysvolRealmDir, `Policies/${gpoId}/User/Applications`)
-      );
+      const machApps = tempRootDir && remoteDcHost && system.realm
+        ? await listRemoteSysvolSubdirFiles({ dcHost: remoteDcHost, realm: system.realm, relativeDir: `Policies/${gpoId}/Machine/Applications`, cred: remoteCred })
+        : listSafeRelativeFiles(
+            resolveCaseInsensitivePathUnderRoot(sysvolRealmDir, `Policies/${gpoId}/Machine/Applications`)
+          );
+      const userApps = tempRootDir && remoteDcHost && system.realm
+        ? await listRemoteSysvolSubdirFiles({ dcHost: remoteDcHost, realm: system.realm, relativeDir: `Policies/${gpoId}/User/Applications`, cred: remoteCred })
+        : listSafeRelativeFiles(
+            resolveCaseInsensitivePathUnderRoot(sysvolRealmDir, `Policies/${gpoId}/User/Applications`)
+          );
       const machPrefs = splitPrefFiles(
         listSafeRelativeFiles(
           resolveCaseInsensitivePathUnderRoot(sysvolRealmDir, `Policies/${gpoId}/Machine/Preferences`)
@@ -5165,11 +5349,19 @@ app.get('/api/ad/gpos/:gpoId/settings', requireAuth, async (req, res) => {
         )
       );
 
+      if (hasGptIni && tempRootDir) {
+        const meta = parseGptIniMetadata(fs.readFileSync(gptIniPath));
+        if (meta.version > 0 && gpoComputerVersion === 0 && gpoUserVersion === 0) {
+          gpoUserVersion = (meta.version >>> 16) & 0xffff;
+          gpoComputerVersion = meta.version & 0xffff;
+        }
+      }
+
       const doc: GpoSettingsDocument = {
         gpoId,
-        displayName: gpo.displayName,
-        computerVersion: gpo.computerVersion,
-        userVersion: gpo.userVersion,
+        displayName: gpoDisplayName,
+        computerVersion: gpoComputerVersion,
+        userVersion: gpoUserVersion,
         computerPolicies,
         userPolicies,
         securityPolicy: parsedInf.securityPolicy,
@@ -5201,6 +5393,11 @@ app.get('/api/ad/gpos/:gpoId/settings', requireAuth, async (req, res) => {
       };
       res.json(doc);
       return;
+      } finally {
+        if (tempRootDir) {
+          fs.rmSync(tempRootDir, { recursive: true, force: true });
+        }
+      }
     }
 
     store.ensureSimulatorGpoSeed();
@@ -5249,7 +5446,10 @@ app.get('/api/ad/gpos/:gpoId/settings', requireAuth, async (req, res) => {
 app.put('/api/ad/gpos/:gpoId/settings', requireAuth, requireGpoManage, async (req: AuthedRequest, res) => {
   try {
     const system = await inspectSystemStatus();
-    assertValid(system.role === 'ad_dc', 'Editing Group Policy settings requires an Active Directory Domain Controller.');
+    assertValid(
+      system.role === 'ad_dc' || system.role === 'member',
+      'Editing Group Policy settings requires an Active Directory Domain Controller or domain member server.'
+    );
     const gpoId = cleanText(req.params.gpoId, 64).toUpperCase();
     assertValid(GPO_GUID_RE.test(gpoId), 'Invalid GPO GUID.');
 
@@ -5262,6 +5462,195 @@ app.put('/api/ad/gpos/:gpoId/settings', requireAuth, requireGpoManage, async (re
 
     const computerChanged = Boolean(req.body?.computerChanged ?? true);
     const userChanged = Boolean(req.body?.userChanged ?? true);
+
+    if (system.mode === 'live' && system.role === 'member') {
+      const ctx = {
+        role: system.role,
+        realm: system.realm,
+        workgroup: system.workgroup,
+        baseDn: system.baseDn,
+      };
+      const dcHost = await resolveRemoteDcHost(ctx, system.targetDc);
+      assertValid(Boolean(dcHost && system.realm), 'Unable to resolve Domain Controller for SYSVOL write.');
+      const cred = getSessionSmbCredential(req, system);
+      const tmpRoot = fs.mkdtempSync(path.join(os.tmpdir(), 'samba-gpo-write-'));
+      try {
+        await downloadRemoteSysvolGpoFiles({
+          dcHost: dcHost!,
+          realm: system.realm!,
+          gpoId,
+          localRootDir: tmpRoot,
+          cred,
+        });
+
+        const gptIniPath = resolveCaseInsensitivePathUnderRoot(tmpRoot, `Policies/${gpoId}/GPT.INI`)!;
+        const machinePolPath = resolveCaseInsensitivePathUnderRoot(tmpRoot, `Policies/${gpoId}/Machine/Registry.pol`)!;
+        const userPolPath = resolveCaseInsensitivePathUnderRoot(tmpRoot, `Policies/${gpoId}/User/Registry.pol`)!;
+        const infPath = resolveCaseInsensitivePathUnderRoot(tmpRoot, `Policies/${gpoId}/Machine/Microsoft/Windows NT/SecEdit/GptTmpl.inf`)!;
+        const machScriptsIniPath = resolveCaseInsensitivePathUnderRoot(tmpRoot, `Policies/${gpoId}/Machine/Scripts/scripts.ini`)!;
+        const machPsScriptsIniPath = resolveCaseInsensitivePathUnderRoot(tmpRoot, `Policies/${gpoId}/Machine/Scripts/psscripts.ini`)!;
+        const userScriptsIniPath = resolveCaseInsensitivePathUnderRoot(tmpRoot, `Policies/${gpoId}/User/Scripts/scripts.ini`)!;
+        const userPsScriptsIniPath = resolveCaseInsensitivePathUnderRoot(tmpRoot, `Policies/${gpoId}/User/Scripts/psscripts.ini`)!;
+
+        let currentCompVer = 0;
+        let currentUserVer = 0;
+        let gpoDisplayName = gpoId;
+        if (fs.existsSync(gptIniPath)) {
+          const meta = parseGptIniMetadata(fs.readFileSync(gptIniPath));
+          currentUserVer = (meta.version >>> 16) & 0xffff;
+          currentCompVer = meta.version & 0xffff;
+          if (meta.displayName) gpoDisplayName = meta.displayName;
+        }
+        const remoteList = await readRemoteSysvolGpos(ctx, { targetDc: system.targetDc, cred });
+        const remoteGpo = remoteList.gpos.find((g) => g.id.toUpperCase() === gpoId);
+        if (remoteGpo) {
+          gpoDisplayName = remoteGpo.displayName;
+          if (currentCompVer === 0 && currentUserVer === 0) {
+            currentCompVer = remoteGpo.computerVersion;
+            currentUserVer = remoteGpo.userVersion;
+          }
+        }
+
+        const nextComputerVer = computerChanged ? (currentCompVer + 1) & 0xffff : currentCompVer;
+        const nextUserVer = userChanged ? (currentUserVer + 1) & 0xffff : currentUserVer;
+        const combinedVersion = ((nextUserVer & 0xffff) << 16) | (nextComputerVer & 0xffff);
+        const toUpload: string[] = [];
+
+        if (computerPolicies.length > 0 || fs.existsSync(machinePolPath)) {
+          fs.mkdirSync(path.dirname(machinePolPath), { recursive: true });
+          fs.writeFileSync(machinePolPath, serializeRegistryPol(computerPolicies));
+          toUpload.push('Machine/Registry.pol');
+        }
+        if (userPolicies.length > 0 || fs.existsSync(userPolPath)) {
+          fs.mkdirSync(path.dirname(userPolPath), { recursive: true });
+          fs.writeFileSync(userPolPath, serializeRegistryPol(userPolicies));
+          toUpload.push('User/Registry.pol');
+        }
+
+        let extraInfSections: string[] = [];
+        if (hasSecurity || fs.existsSync(infPath)) {
+          const existingInf = fs.existsSync(infPath) ? fs.readFileSync(infPath) : null;
+          fs.mkdirSync(path.dirname(infPath), { recursive: true });
+          const serializedInf = serializeGptTmplInf(existingInf, securityPolicy);
+          fs.writeFileSync(infPath, serializedInf);
+          extraInfSections = parseGptTmplInf(serializedInf).extraInfSections;
+          toUpload.push('Machine/Microsoft/Windows NT/SecEdit/GptTmpl.inf');
+        }
+
+        if (scripts) {
+          const writeScriptFile = (
+            filePath: string,
+            relPath: string,
+            scope: 'computer' | 'user',
+            engine: 'powershell' | 'classic',
+            count: number,
+            psFirst?: boolean | null
+          ) => {
+            if (count > 0 || fs.existsSync(filePath)) {
+              const existing = fs.existsSync(filePath) ? fs.readFileSync(filePath) : null;
+              fs.mkdirSync(path.dirname(filePath), { recursive: true });
+              fs.writeFileSync(filePath, serializeGpoScriptsIni(existing, scope, engine, scripts.entries, psFirst));
+              toUpload.push(relPath);
+            }
+          };
+          writeScriptFile(
+            machScriptsIniPath,
+            'Machine/Scripts/scripts.ini',
+            'computer',
+            'classic',
+            scripts.entries.filter((e) => e.scope === 'computer' && e.engine === 'classic').length
+          );
+          writeScriptFile(
+            machPsScriptsIniPath,
+            'Machine/Scripts/psscripts.ini',
+            'computer',
+            'powershell',
+            scripts.entries.filter((e) => e.scope === 'computer' && e.engine === 'powershell').length,
+            scripts.computerPsFirst
+          );
+          writeScriptFile(
+            userScriptsIniPath,
+            'User/Scripts/scripts.ini',
+            'user',
+            'classic',
+            scripts.entries.filter((e) => e.scope === 'user' && e.engine === 'classic').length
+          );
+          writeScriptFile(
+            userPsScriptsIniPath,
+            'User/Scripts/psscripts.ini',
+            'user',
+            'powershell',
+            scripts.entries.filter((e) => e.scope === 'user' && e.engine === 'powershell').length,
+            scripts.userPsFirst
+          );
+        }
+
+        fs.mkdirSync(path.dirname(gptIniPath), { recursive: true });
+        const existingIni = fs.existsSync(gptIniPath) ? fs.readFileSync(gptIniPath, 'utf8') : null;
+        fs.writeFileSync(gptIniPath, updateGptIniVersion(existingIni, combinedVersion), 'utf8');
+        toUpload.push('GPT.INI');
+
+        const uploadRes = await uploadRemoteSysvolGpoFiles({
+          dcHost: dcHost!,
+          realm: system.realm!,
+          gpoId,
+          localRootDir: tmpRoot,
+          relativePaths: Array.from(new Set(toUpload)),
+          cred,
+        });
+
+        if (uploadRes.failed.length > 0) {
+          res.status(500).json({
+            error: `Failed to upload ${uploadRes.failed.length} file(s) to //${dcHost}/sysvol: ${uploadRes.failed[0].error}`,
+          });
+          return;
+        }
+
+        const doc: GpoSettingsDocument = {
+          gpoId,
+          displayName: gpoDisplayName,
+          computerVersion: nextComputerVer,
+          userVersion: nextUserVer,
+          computerPolicies,
+          userPolicies,
+          securityPolicy,
+          extraInfSections,
+          scripts: scripts || { entries: [], computerPsFirst: null, userPsFirst: null },
+          source: 'sysvol',
+          sysvolFiles: {
+            gptIni: true,
+            machineRegistryPol: fs.existsSync(machinePolPath),
+            userRegistryPol: fs.existsSync(userPolPath),
+            gptTmplInf: fs.existsSync(infPath),
+            machineScriptsIni: fs.existsSync(machScriptsIniPath),
+            machinePsScriptsIni: fs.existsSync(machPsScriptsIniPath),
+            userScriptsIni: fs.existsSync(userScriptsIniPath),
+            userPsScriptsIni: fs.existsSync(userPsScriptsIniPath),
+          },
+        };
+
+        const adWarning =
+          'SYSVOL files were updated on the Domain Controller. Because no DC console API is connected, Active Directory versionNumber and extension GUID attributes were not modified directly.';
+
+        const audit = store.appendAudit(
+          createAuditEntry({
+            actor: req.auth!.username,
+            actorType: req.auth!.accountType,
+            category: 'gpo',
+            summary: `Updated SYSVOL policy settings for GPO "${gpoDisplayName}" on //${dcHost}/sysvol (${uploadRes.uploaded.length} file(s))`,
+            command: `smbclient //${dcHost}/sysvol put Policies/${gpoId}/{${uploadRes.uploaded.join(',')}}`,
+            mode: system.mode,
+            exitCode: 0,
+            durationMs: 220,
+            stdout: `User v${nextUserVer} / Computer v${nextComputerVer}`,
+          })
+        );
+        res.json({ settings: doc, audit, adWarning });
+        return;
+      } finally {
+        fs.rmSync(tmpRoot, { recursive: true, force: true });
+      }
+    }
 
     if (system.mode === 'live') {
       const ctx = {
@@ -7269,12 +7658,85 @@ app.get('/api/fleet/shares', requireAuth, async (req: AuthedRequest, res) => {
   }
 });
 
+function resolveUpdateSettings(): AppUpdateSettings {
+  const saved = store.get().updateSettings;
+  const fallbackRepo = getConfiguredGithubRepo();
+  const fallbackRef = getConfiguredGithubRef();
+  const validated = saved?.repoUrl ? parseAndValidateGithubUrl(saved.repoUrl) : null;
+  const repo = validated && validated.ok ? validated.repo : fallbackRepo;
+  const repoUrl = validated && validated.ok ? validated.url : `https://github.com/${fallbackRepo}`;
+  const branch = saved?.branch && isValidGithubRef(saved.branch) ? saved.branch : fallbackRef;
+  return {
+    autoCheck: saved?.autoCheck !== false,
+    repoUrl,
+    repo,
+    branch,
+    defaultRepoUrl: DEFAULT_GITHUB_URL,
+    defaultBranch: DEFAULT_GITHUB_REF,
+  };
+}
+
 // GitHub Release / Commit Update Checker & Fleet Installer
+app.get('/api/system/updates/settings', requireAuth, (_req, res) => {
+  res.json(resolveUpdateSettings());
+});
+
+app.put('/api/system/updates/settings', requireAuth, (req: AuthedRequest, res) => {
+  try {
+    if (!canManageUpdates(req.auth!)) {
+      res.status(403).json({ error: 'Only administrators can modify update settings.' });
+      return;
+    }
+    const autoCheck = req.body?.autoCheck;
+    if (typeof autoCheck !== 'boolean') {
+      res.status(400).json({ error: 'autoCheck must be a boolean.' });
+      return;
+    }
+    const urlCheck = parseAndValidateGithubUrl(typeof req.body?.repoUrl === 'string' ? req.body.repoUrl : '');
+    if (!urlCheck.ok) {
+      res.status(400).json({ error: urlCheck.error });
+      return;
+    }
+    const rawBranch = typeof req.body?.branch === 'string' ? req.body.branch.trim() : DEFAULT_GITHUB_REF;
+    const branch = rawBranch || DEFAULT_GITHUB_REF;
+    if (!isValidGithubRef(branch)) {
+      res.status(400).json({ error: 'Invalid Git branch or ref name.' });
+      return;
+    }
+
+    store.get().updateSettings = {
+      autoCheck,
+      repoUrl: urlCheck.url,
+      branch,
+    };
+    store.save();
+    clearUpdateCheckCache();
+
+    store.appendAudit(
+      createAuditEntry({
+        actor: req.auth!.username,
+        actorType: req.auth!.accountType,
+        category: 'config',
+        summary: `Updated GitHub update settings (autoCheck=${autoCheck ? 'on' : 'off'}, repo=${urlCheck.repo}, branch=${branch})`,
+        command: 'update-settings',
+        mode: detectActiveMode().mode,
+        exitCode: 0,
+        durationMs: 12,
+      })
+    );
+
+    res.json(resolveUpdateSettings());
+  } catch (err) {
+    sendError(res, err, 400);
+  }
+});
+
 app.get('/api/system/updates/check', requireAuth, async (req, res) => {
   try {
+    const cfg = resolveUpdateSettings();
     const force = req.query.force === '1' || req.query.force === 'true';
-    const ref = typeof req.query.ref === 'string' && isValidGithubRef(req.query.ref) ? req.query.ref : undefined;
-    const result = await checkGithubForUpdates({ force, ref });
+    const ref = typeof req.query.ref === 'string' && isValidGithubRef(req.query.ref) ? req.query.ref : cfg.branch;
+    const result = await checkGithubForUpdates({ force, ref, repo: cfg.repo });
     res.json(result);
   } catch (err) {
     sendError(res, err, 500);
@@ -7287,8 +7749,9 @@ app.post('/api/system/updates/install', requireAuth, (req: AuthedRequest, res) =
       res.status(403).json({ error: 'Only administrators can install application updates.' });
       return;
     }
+    const cfg = resolveUpdateSettings();
     const { mode } = detectActiveMode();
-    const ref = typeof req.body?.ref === 'string' ? req.body.ref.trim() : undefined;
+    const ref = typeof req.body?.ref === 'string' ? req.body.ref.trim() : cfg.branch;
     if (ref && !isValidGithubRef(ref)) {
       res.status(400).json({ error: 'Invalid Git ref.' });
       return;
@@ -7296,6 +7759,7 @@ app.post('/api/system/updates/install', requireAuth, (req: AuthedRequest, res) =
     const commitSha = typeof req.body?.commitSha === 'string' ? req.body.commitSha.trim() : null;
     const targetLabel = typeof req.body?.targetLabel === 'string' ? cleanText(req.body.targetLabel, 64) : undefined;
     const status = triggerSelfUpdate({
+      repo: cfg.repo,
       ref,
       commitSha,
       targetLabel,
@@ -7308,7 +7772,7 @@ app.post('/api/system/updates/install', requireAuth, (req: AuthedRequest, res) =
         actorType: req.auth!.accountType,
         category: 'config',
         summary: `Initiated console update (${status.targetLabel || status.targetRef || 'latest'})`,
-        command: `deploy/bootstrap.sh --ref ${status.targetRef || 'main'} --non-interactive`,
+        command: `deploy/bootstrap.sh --repo ${cfg.repo} --ref ${status.targetRef || cfg.branch} --non-interactive`,
         mode: status.mode,
         exitCode: status.state === 'failed' ? 1 : 0,
         durationMs: 25,
@@ -7323,10 +7787,11 @@ app.post('/api/system/updates/install', requireAuth, (req: AuthedRequest, res) =
 
 app.get('/api/system/updates/fleet', requireAuth, async (req: AuthedRequest, res) => {
   try {
+    const cfg = resolveUpdateSettings();
     const force = req.query.force === '1' || req.query.force === 'true';
     const localToken = req.authToken!;
     const [latest, localSystem] = await Promise.all([
-      checkGithubForUpdates({ force }),
+      checkGithubForUpdates({ force, repo: cfg.repo, ref: cfg.branch }),
       inspectSystemStatus(),
     ]);
     const localInstall = readUpdateInstallStatus();
@@ -7479,8 +7944,9 @@ app.post('/api/system/updates/fleet/install', requireAuth, async (req: AuthedReq
       res.status(403).json({ error: 'Only administrators can install updates across Samba servers.' });
       return;
     }
+    const cfg = resolveUpdateSettings();
     const localToken = req.authToken!;
-    const latest = await checkGithubForUpdates({ force: false });
+    const latest = await checkGithubForUpdates({ force: false, repo: cfg.repo, ref: cfg.branch });
     const targetRef = latest.source === 'release' && latest.latestVersion ? latest.latestVersion : latest.ref;
     const requestedIds: string[] = Array.isArray(req.body?.serverIds)
       ? req.body.serverIds.map((v: unknown) => String(v))

@@ -524,6 +524,15 @@ export interface FleetUpdateResult {
   servers: FleetUpdateServerStatus[];
 }
 
+export interface AppUpdateSettings {
+  autoCheck: boolean;
+  repoUrl: string;
+  repo: string;
+  branch: string;
+  defaultRepoUrl: string;
+  defaultBranch: string;
+}
+
 export type GpoStatusMode =
   | 'enabled'
   | 'user_disabled'

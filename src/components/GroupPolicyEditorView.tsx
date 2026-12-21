@@ -714,7 +714,7 @@ export function GroupPolicyEditorView({
     setSaving(true);
     setError(null);
     try {
-      const res = await fetchFn<{ settings: GpoSettingsDocument }>(
+      const res = await fetchFn<{ settings: GpoSettingsDocument; adWarning?: string }>(
         `/api/ad/gpos/${encodeURIComponent(gpo.id)}/settings`,
         {
           method: 'PUT',
@@ -732,7 +732,11 @@ export function GroupPolicyEditorView({
       setSavedSignature(makeDraftSignature(res.settings));
       setComputerChanged(false);
       setUserChanged(false);
-      onNotify(`Saved Group Policy settings for "${gpo.displayName}".`);
+      onNotify(
+        res.adWarning
+          ? `Saved SYSVOL settings for "${gpo.displayName}". ${res.adWarning}`
+          : `Saved Group Policy settings for "${gpo.displayName}".`
+      );
       await onSaved();
     } catch (err) {
       setError(err instanceof Error ? err.message : 'Unable to save GPO settings.');

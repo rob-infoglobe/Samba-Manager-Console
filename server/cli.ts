@@ -2541,4 +2541,596 @@ export async function changeLiveUnixPassword(params: {
   return { ok: true };
 }
 
+// ---------------------------------------------------------------------------
+// Remote SYSVOL-Only Group Policy helpers (Member Server -> Windows/Samba DC)
+// ---------------------------------------------------------------------------
 
+export interface SmbSysvolCredential {
+  username: string;
+  password: string;
+  workgroup?: string;
+}
+
+const REMOTE_DC_HOST_RE = /^[A-Za-z0-9._-]{1,253}$/;
+const REMOTE_GPO_GUID_RE = /^\{[0-9A-Fa-f]{8}-[0-9A-Fa-f]{4}-[0-9A-Fa-f]{4}-[0-9A-Fa-f]{4}-[0-9A-Fa-f]{12}\}$/;
+const ADMX_SAFE_FILE_RE = /^[A-Za-z0-9._() -]{1,160}\.(admx|adml)$/i;
+const ADMX_SAFE_LANG_RE = /^[a-z]{2,3}(?:-[A-Za-z0-9]{2,8}){0,2}$/i;
+
+function safeSmbRelativePath(relPath: string): string | null {
+  const normalized = relPath.replace(/\\/g, '/').replace(/^\/+|\/+$/g, '');
+  if (!normalized || normalized.length > 512) return null;
+  if (/[\0\r\n";|&`$<>]/.test(normalized)) return null;
+  const segs = normalized.split('/');
+  if (segs.some((s) => !s || s === '.' || s === '..')) return null;
+  return segs.join('\\');
+}
+
+function safeLocalSmbQuotedPath(localPath: string): string | null {
+  if (!localPath || /[\0\r\n";]/.test(localPath)) return null;
+  return localPath;
+}
+
+function createSmbClientAuthFile(cred?: SmbSysvolCredential): { filePath: string | null; cleanup: () => void } {
+  if (!cred || !cred.username || !cred.password) {
+    return { filePath: null, cleanup: () => {} };
+  }
+  const cleanUser = cred.username.replace(/[\0\r\n]/g, '').trim();
+  const cleanPass = cred.password.replace(/[\0\r\n]/g, '');
+  const cleanDomain = (cred.workgroup || '').replace(/[\0\r\n]/g, '').trim();
+  if (!cleanUser || !cleanPass) {
+    return { filePath: null, cleanup: () => {} };
+  }
+  const filePath = path.join(os.tmpdir(), `samba-smbauth-${crypto.randomUUID()}.cred`);
+  const lines = [`username=${cleanUser}`, `password=${cleanPass}`];
+  if (cleanDomain && !cleanUser.includes('@') && !cleanUser.includes('\\')) {
+    lines.push(`domain=${cleanDomain}`);
+  }
+  fs.writeFileSync(filePath, `${lines.join('\n')}\n`, { mode: 0o600 });
+  return {
+    filePath,
+    cleanup: () => {
+      try {
+        if (fs.existsSync(filePath)) fs.unlinkSync(filePath);
+      } catch {
+        // ignore cleanup error
+      }
+    },
+  };
+}
+
+async function runSmbClientSysvol(
+  dcHost: string,
+  smbCmd: string,
+  cred?: SmbSysvolCredential,
+  options?: { allowMachineFallback?: boolean; timeoutMs?: number }
+): Promise<ExecResult> {
+  if (!resolveBinary('smbclient')) {
+    return { exitCode: 127, stdout: '', stderr: 'smbclient is not installed on this server.', durationMs: 0, command: 'smbclient' };
+  }
+  if (!REMOTE_DC_HOST_RE.test(dcHost) || dcHost.includes('..')) {
+    return { exitCode: 1, stdout: '', stderr: 'Invalid Domain Controller hostname for SYSVOL.', durationMs: 0, command: 'smbclient' };
+  }
+  const share = `//${dcHost}/sysvol`;
+  const timeoutMs = options?.timeoutMs ?? 30000;
+  const allowMachine = options?.allowMachineFallback !== false;
+
+  const { filePath: authFile, cleanup } = createSmbClientAuthFile(cred);
+  try {
+    if (authFile) {
+      const credRes = await runSafeCommand('smbclient', [share, '-A', authFile, '-c', smbCmd], { timeoutMs });
+      if (credRes.exitCode === 0) return credRes;
+      if (!allowMachine) return credRes;
+    }
+    const krbRes = await runSafeCommand('smbclient', [share, '--use-kerberos=required', '-c', smbCmd], { timeoutMs });
+    if (krbRes.exitCode === 0) return krbRes;
+    if (allowMachine) {
+      return await runSafeCommand('smbclient', [share, '-P', '-c', smbCmd], { timeoutMs });
+    }
+    return krbRes;
+  } finally {
+    cleanup();
+  }
+}
+
+export async function resolveRemoteDcHost(ctx: LiveAdContext, targetDc?: string | null): Promise<string | null> {
+  const candidate = (targetDc || '').trim().replace(/^\\\\+/, '').split('/')[0];
+  if (candidate && REMOTE_DC_HOST_RE.test(candidate) && !candidate.includes('..')) {
+    return candidate;
+  }
+  const realmLower = (ctx.realm || '').trim().toLowerCase();
+  if (realmLower && resolveBinary('dig')) {
+    const srv = await runSafeCommand('dig', ['+short', 'SRV', `_ldap._tcp.dc._msdcs.${realmLower}`], { timeoutMs: 8000 });
+    if (srv.exitCode === 0 && srv.stdout.trim()) {
+      for (const line of srv.stdout.split(/\r?\n/)) {
+        const parts = line.trim().split(/\s+/);
+        if (parts.length < 4) continue;
+        const fqdn = parts[3].replace(/\.$/, '').toLowerCase();
+        if (fqdn && REMOTE_DC_HOST_RE.test(fqdn) && !fqdn.includes('..')) {
+          return fqdn;
+        }
+      }
+    }
+  }
+  if (realmLower && REMOTE_DC_HOST_RE.test(realmLower) && !realmLower.includes('..')) {
+    return realmLower;
+  }
+  return null;
+}
+
+export function parseGptIniMetadata(raw: string | Buffer): { version: number; displayName: string | null } {
+  const text = Buffer.isBuffer(raw)
+    ? raw.length >= 2 && raw[0] === 0xff && raw[1] === 0xfe
+      ? raw.subarray(2).toString('utf16le')
+      : raw.toString('utf8')
+    : raw;
+  const verMatch = text.match(/^\s*Version\s*=\s*(\d+)/im);
+  const nameMatch = text.match(/^\s*displayName\s*=\s*(.+?)\s*$/im);
+  return {
+    version: verMatch ? Number(verMatch[1]) || 0 : 0,
+    displayName: nameMatch ? nameMatch[1].trim() || null : null,
+  };
+}
+
+function parseSmbLsEntries(stdout: string): Array<{ name: string; isDir: boolean; size: number }> {
+  const entries: Array<{ name: string; isDir: boolean; size: number }> = [];
+  for (const rawLine of stdout.split(/\r?\n/)) {
+    const match = rawLine.match(
+      /^\s+(.+?)\s+([AHRSND]*)\s+(\d+)\s+[A-Z][a-z]{2}\s+[A-Z][a-z]{2}\s+\d+\s+\d{2}:\d{2}:\d{2}\s+\d{4}\s*$/
+    );
+    if (!match) continue;
+    const name = match[1].trim();
+    const attrs = match[2];
+    if (!name || name === '.' || name === '..') continue;
+    entries.push({
+      name,
+      isDir: attrs.includes('D'),
+      size: Number(match[3]) || 0,
+    });
+  }
+  return entries;
+}
+
+export async function readRemoteSysvolGpos(
+  ctx: LiveAdContext,
+  opts: { targetDc?: string | null; cred?: SmbSysvolCredential } = {}
+): Promise<{
+  gpos: GpoObject[];
+  containers: GpoContainerLinks[];
+  dcHost: string | null;
+  discoverySource: 'ldap+sysvol' | 'sysvol-only';
+  warnings: string[];
+}> {
+  const realmLower = (ctx.realm || ctx.workgroup || 'domain.local').toLowerCase();
+  const baseDn = ctx.baseDn || `DC=${realmLower.split('.').join(',DC=')}`;
+  const dcHost = await resolveRemoteDcHost(ctx, opts.targetDc);
+  const warnings: string[] = [];
+  const gpoMap = new Map<string, GpoObject>();
+  const containers: GpoContainerLinks[] = [];
+  let ldapWorked = false;
+
+  // 1. Try read-only AD metadata lookup via `net ads search -P` (works against Windows DCs with no API)
+  if (resolveBinary('net')) {
+    const [gpoRes, containerRes] = await Promise.all([
+      runSafeCommand(
+        'net',
+        [
+          'ads',
+          'search',
+          '-P',
+          '(objectClass=groupPolicyContainer)',
+          'cn',
+          'displayName',
+          'description',
+          'flags',
+          'versionNumber',
+          'gPCFileSysPath',
+          'gPCWQLFilter',
+          'whenCreated',
+          'whenChanged',
+          'distinguishedName',
+        ],
+        { timeoutMs: 20000 }
+      ),
+      runSafeCommand(
+        'net',
+        [
+          'ads',
+          'search',
+          '-P',
+          '(|(objectClass=domainDNS)(objectClass=organizationalUnit))',
+          'distinguishedName',
+          'name',
+          'gPLink',
+          'gPOptions',
+        ],
+        { timeoutMs: 20000 }
+      ),
+    ]);
+
+    if (gpoRes.exitCode === 0 && gpoRes.stdout.trim()) {
+      ldapWorked = true;
+      for (const rec of parseNetAdsMultiValues(gpoRes.stdout)) {
+        const upperGuid = (rec.cn?.[0] || '').trim().toUpperCase();
+        if (!REMOTE_GPO_GUID_RE.test(upperGuid)) continue;
+        const dn = rec.distinguishedname?.[0] || `CN=${upperGuid},CN=Policies,CN=System,${baseDn}`;
+        const flags = Number(rec.flags?.[0] || 0);
+        const versionNumber = Number(rec.versionnumber?.[0] || 0);
+        const builtIn =
+          upperGuid === '{31B2F340-016D-11D2-945F-00C04FB984F9}' ||
+          upperGuid === '{6AC1786C-016F-11D2-945F-00C04FB984F9}';
+        gpoMap.set(upperGuid, {
+          id: upperGuid,
+          dn,
+          displayName: rec.displayname?.[0] || upperGuid,
+          description: rec.description?.[0] || '',
+          status: flagsToGpoStatus(flags),
+          flags,
+          userVersion: (versionNumber >>> 16) & 0xffff,
+          computerVersion: versionNumber & 0xffff,
+          gpcFileSysPath: rec.gpcfilesyspath?.[0] || `\\\\${dcHost || realmLower}\\SysVol\\${realmLower}\\Policies\\${upperGuid}`,
+          wmiFilter: rec.gpcwqlfilter?.[0] || '',
+          createdAt: parseGeneralizedTime(rec.whencreated?.[0]),
+          modifiedAt: parseGeneralizedTime(rec.whenchanged?.[0]),
+          builtIn,
+          links: [],
+          security: [],
+        });
+      }
+    }
+
+    if (containerRes.exitCode === 0 && containerRes.stdout.trim()) {
+      for (const rec of parseNetAdsMultiValues(containerRes.stdout)) {
+        const dn = rec.distinguishedname?.[0] || '';
+        if (!dn) continue;
+        const isDomainRoot = dn.toLowerCase() === baseDn.toLowerCase();
+        const gpOptions = Number(rec.gpoptions?.[0] || 0);
+        const rawLinks = parseGpLink(rec.gplink?.[0]);
+        const linksList: GpoContainerLinks['links'] = [];
+        rawLinks.forEach((lk, idx) => {
+          const order = idx + 1;
+          const gpoObj = gpoMap.get(lk.gpoGuid);
+          linksList.push({
+            gpoId: lk.gpoGuid,
+            gpoDisplayName: gpoObj?.displayName || lk.gpoGuid,
+            enforced: lk.enforced,
+            enabled: lk.enabled,
+            order,
+          });
+          if (gpoObj) {
+            gpoObj.links.push({
+              containerDn: dn,
+              containerName: containerDisplayName(dn, ctx.realm),
+              isDomainRoot,
+              enforced: lk.enforced,
+              enabled: lk.enabled,
+              order,
+            });
+          }
+        });
+        containers.push({
+          containerDn: dn,
+          containerName: containerDisplayName(dn, ctx.realm),
+          isDomainRoot,
+          blockInheritance: (gpOptions & 1) !== 0,
+          links: linksList,
+        });
+      }
+    }
+  }
+
+  // 2. Always enumerate SYSVOL Policies folder directly (discovers GPOs even without LDAP access)
+  if (dcHost) {
+    const policiesWin = safeSmbRelativePath(`${realmLower}/Policies`);
+    if (policiesWin) {
+      const lsRes = await runSmbClientSysvol(dcHost, `ls "${policiesWin}\\*"`, opts.cred, { timeoutMs: 20000 });
+      if (lsRes.exitCode !== 0 && gpoMap.size === 0) {
+        warnings.push(lsRes.stderr.trim() || `Unable to list SYSVOL on //${dcHost}/sysvol.`);
+      } else if (lsRes.exitCode === 0) {
+        const entries = parseSmbLsEntries(lsRes.stdout).filter((e) => e.isDir && REMOTE_GPO_GUID_RE.test(e.name.toUpperCase()));
+        const tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), 'samba-gptini-'));
+        try {
+          for (const ent of entries.slice(0, 150)) {
+            const upperGuid = ent.name.toUpperCase();
+            if (gpoMap.has(upperGuid)) continue;
+            const localIni = path.join(tmpDir, `${upperGuid}.ini`);
+            const winIni = safeSmbRelativePath(`${realmLower}/Policies/${ent.name}/GPT.INI`);
+            const localQuoted = safeLocalSmbQuotedPath(localIni);
+            let versionNumber = 0;
+            let iniDisplayName: string | null = null;
+            if (winIni && localQuoted) {
+              const iniRes = await runSmbClientSysvol(dcHost, `get "${winIni}" "${localQuoted}"`, opts.cred, { timeoutMs: 10000 });
+              if (iniRes.exitCode === 0 && fs.existsSync(localIni)) {
+                const meta = parseGptIniMetadata(fs.readFileSync(localIni));
+                versionNumber = meta.version;
+                iniDisplayName = meta.displayName;
+              }
+            }
+            const builtIn =
+              upperGuid === '{31B2F340-016D-11D2-945F-00C04FB984F9}' ||
+              upperGuid === '{6AC1786C-016F-11D2-945F-00C04FB984F9}';
+            const knownName =
+              upperGuid === '{31B2F340-016D-11D2-945F-00C04FB984F9}'
+                ? 'Default Domain Policy'
+                : upperGuid === '{6AC1786C-016F-11D2-945F-00C04FB984F9}'
+                  ? 'Default Domain Controllers Policy'
+                  : null;
+            gpoMap.set(upperGuid, {
+              id: upperGuid,
+              dn: `CN=${upperGuid},CN=Policies,CN=System,${baseDn}`,
+              displayName: iniDisplayName || knownName || upperGuid,
+              description: ldapWorked ? '' : 'Discovered via SYSVOL',
+              status: 'enabled',
+              flags: 0,
+              userVersion: (versionNumber >>> 16) & 0xffff,
+              computerVersion: versionNumber & 0xffff,
+              gpcFileSysPath: `\\\\${dcHost}\\SysVol\\${realmLower}\\Policies\\${upperGuid}`,
+              wmiFilter: '',
+              createdAt: new Date().toISOString(),
+              modifiedAt: new Date().toISOString(),
+              builtIn,
+              links: [],
+              security: [],
+            });
+          }
+        } finally {
+          fs.rmSync(tmpDir, { recursive: true, force: true });
+        }
+      }
+    }
+  } else if (gpoMap.size === 0) {
+    warnings.push('No Domain Controller hostname could be resolved for SYSVOL access.');
+  }
+
+  const gpos = Array.from(gpoMap.values()).sort((a, b) =>
+    a.displayName.localeCompare(b.displayName, undefined, { numeric: true, sensitivity: 'base' })
+  );
+  containers.sort((a, b) => {
+    if (a.isDomainRoot !== b.isDomainRoot) return a.isDomainRoot ? -1 : 1;
+    return a.containerName.localeCompare(b.containerName, undefined, { numeric: true, sensitivity: 'base' });
+  });
+
+  return {
+    gpos,
+    containers,
+    dcHost,
+    discoverySource: ldapWorked ? 'ldap+sysvol' : 'sysvol-only',
+    warnings,
+  };
+}
+
+export async function downloadRemoteSysvolGpoFiles(params: {
+  dcHost: string;
+  realm: string;
+  gpoId: string;
+  localRootDir: string;
+  cred?: SmbSysvolCredential;
+}): Promise<{ downloaded: string[]; missing: string[]; warnings: string[] }> {
+  const realmLower = params.realm.toLowerCase();
+  const gpoId = params.gpoId.toUpperCase();
+  const targets = [
+    'GPT.INI',
+    'Machine/Registry.pol',
+    'User/Registry.pol',
+    'Machine/Microsoft/Windows NT/SecEdit/GptTmpl.inf',
+    'Machine/Scripts/scripts.ini',
+    'Machine/Scripts/psscripts.ini',
+    'User/Scripts/scripts.ini',
+    'User/Scripts/psscripts.ini',
+  ];
+
+  const downloaded: string[] = [];
+  const missing: string[] = [];
+  const warnings: string[] = [];
+
+  for (const rel of targets) {
+    const gpoRel = `Policies/${gpoId}/${rel}`;
+    const localPath = safeJoinUnderRoot(params.localRootDir, gpoRel);
+    const remoteWin = safeSmbRelativePath(`${realmLower}/${gpoRel}`);
+    if (!localPath || !remoteWin) continue;
+    const localQuoted = safeLocalSmbQuotedPath(localPath);
+    if (!localQuoted) continue;
+    fs.mkdirSync(path.dirname(localPath), { recursive: true });
+    const res = await runSmbClientSysvol(params.dcHost, `get "${remoteWin}" "${localQuoted}"`, params.cred, { timeoutMs: 15000 });
+    if (res.exitCode === 0 && fs.existsSync(localPath) && fs.statSync(localPath).size >= 0) {
+      downloaded.push(rel);
+    } else {
+      try {
+        if (fs.existsSync(localPath)) fs.unlinkSync(localPath);
+      } catch {
+        // ignore
+      }
+      missing.push(rel);
+      const stderr = res.stderr || '';
+      if (/NT_STATUS_ACCESS_DENIED|NT_STATUS_LOGON_FAILURE/i.test(stderr)) {
+        warnings.push(`Access denied reading ${rel} from //${params.dcHost}/sysvol.`);
+      }
+    }
+  }
+  return { downloaded, missing, warnings };
+}
+
+export async function listRemoteSysvolSubdirFiles(params: {
+  dcHost: string;
+  realm: string;
+  relativeDir: string;
+  cred?: SmbSysvolCredential;
+}): Promise<string[]> {
+  const winDir = safeSmbRelativePath(`${params.realm.toLowerCase()}/${params.relativeDir}`);
+  if (!winDir) return [];
+  const res = await runSmbClientSysvol(params.dcHost, `ls "${winDir}\\*"`, params.cred, { timeoutMs: 10000 });
+  if (res.exitCode !== 0) return [];
+  return parseSmbLsEntries(res.stdout)
+    .filter((e) => !e.isDir)
+    .map((e) => e.name)
+    .slice(0, 80);
+}
+
+export async function uploadRemoteSysvolGpoFiles(params: {
+  dcHost: string;
+  realm: string;
+  gpoId: string;
+  localRootDir: string;
+  relativePaths: string[];
+  cred?: SmbSysvolCredential;
+}): Promise<{ uploaded: string[]; failed: Array<{ path: string; error: string }> }> {
+  const realmLower = params.realm.toLowerCase();
+  const gpoId = params.gpoId.toUpperCase();
+  const uploaded: string[] = [];
+  const failed: Array<{ path: string; error: string }> = [];
+  const createdDirs = new Set<string>();
+
+  for (const rel of params.relativePaths) {
+    const gpoRel = `Policies/${gpoId}/${rel}`;
+    const localPath = safeJoinUnderRoot(params.localRootDir, gpoRel);
+    const remoteWin = safeSmbRelativePath(`${realmLower}/${gpoRel}`);
+    if (!localPath || !remoteWin || !fs.existsSync(localPath)) {
+      failed.push({ path: rel, error: 'Local file missing or invalid SYSVOL path.' });
+      continue;
+    }
+    const localQuoted = safeLocalSmbQuotedPath(localPath);
+    if (!localQuoted) {
+      failed.push({ path: rel, error: 'Invalid local path.' });
+      continue;
+    }
+
+    // Ensure parent directory chain exists on remote SYSVOL
+    const parts = `${realmLower}/${gpoRel}`.replace(/\\/g, '/').split('/').filter(Boolean);
+    parts.pop();
+    let accum = '';
+    for (const part of parts) {
+      accum = accum ? `${accum}\\${part}` : part;
+      if (createdDirs.has(accum)) continue;
+      createdDirs.add(accum);
+      // mkdir returns non-zero if directory already exists — that is expected and safe to ignore
+      await runSmbClientSysvol(params.dcHost, `mkdir "${accum}"`, params.cred, {
+        allowMachineFallback: false,
+        timeoutMs: 10000,
+      });
+    }
+
+    const res = await runSmbClientSysvol(params.dcHost, `put "${localQuoted}" "${remoteWin}"`, params.cred, {
+      allowMachineFallback: false,
+      timeoutMs: 20000,
+    });
+    if (res.exitCode === 0) {
+      uploaded.push(rel);
+    } else {
+      failed.push({
+        path: rel,
+        error: res.stderr.trim() || `Failed to upload ${rel} to //${params.dcHost}/sysvol.`,
+      });
+    }
+  }
+
+  return { uploaded, failed };
+}
+
+export async function syncRemoteSysvolAdmxTemplates(params: {
+  dcHost: string;
+  realm: string;
+  cacheDir: string;
+  requestedLanguage?: string;
+  cred?: SmbSysvolCredential;
+}): Promise<{ ok: boolean; targetDir: string; warnings: string[] }> {
+  const realmLower = params.realm.toLowerCase();
+  const warnings: string[] = [];
+  const targetDir = path.resolve(params.cacheDir);
+  const stampFile = path.join(targetDir, '.sync-stamp');
+
+  // Reuse cache if synced within the last 5 minutes
+  try {
+    if (fs.existsSync(stampFile)) {
+      const ageMs = Date.now() - fs.statSync(stampFile).mtimeMs;
+      if (ageMs < 5 * 60 * 1000) {
+        return { ok: true, targetDir, warnings };
+      }
+    }
+  } catch {
+    // proceed with fresh sync
+  }
+
+  fs.mkdirSync(targetDir, { recursive: true, mode: 0o700 });
+  const remoteBase = safeSmbRelativePath(`${realmLower}/Policies/PolicyDefinitions`);
+  if (!remoteBase) {
+    return { ok: false, targetDir, warnings: ['Invalid SYSVOL PolicyDefinitions path.'] };
+  }
+
+  const rootLs = await runSmbClientSysvol(params.dcHost, `ls "${remoteBase}\\*"`, params.cred, { timeoutMs: 20000 });
+  if (rootLs.exitCode !== 0) {
+    warnings.push(
+      `PolicyDefinitions Central Store was not found or accessible on //${params.dcHost}/sysvol/${realmLower}/Policies/PolicyDefinitions.`
+    );
+    return { ok: false, targetDir, warnings };
+  }
+
+  const rootEntries = parseSmbLsEntries(rootLs.stdout);
+  const admxFiles = rootEntries
+    .filter((e) => !e.isDir && e.name.toLowerCase().endsWith('.admx') && ADMX_SAFE_FILE_RE.test(e.name))
+    .slice(0, 400);
+
+  const langDirs = rootEntries
+    .filter((e) => e.isDir && ADMX_SAFE_LANG_RE.test(e.name))
+    .map((e) => e.name);
+
+  const preferredLang = params.requestedLanguage && ADMX_SAFE_LANG_RE.test(params.requestedLanguage)
+    ? params.requestedLanguage
+    : 'en-US';
+  const matchedLang =
+    langDirs.find((l) => l.toLowerCase() === preferredLang.toLowerCase()) ||
+    langDirs.find((l) => l.toLowerCase() === 'en-us') ||
+    langDirs[0];
+
+  // Pull ADMX files in bounded batches using a single smbclient session when possible
+  for (let i = 0; i < admxFiles.length; i += 25) {
+    const batch = admxFiles.slice(i, i + 25);
+    const cmds: string[] = [];
+    for (const f of batch) {
+      const dest = safeJoinUnderRoot(targetDir, f.name);
+      const srcWin = safeSmbRelativePath(`${realmLower}/Policies/PolicyDefinitions/${f.name}`);
+      if (!dest || !srcWin) continue;
+      const destQuoted = safeLocalSmbQuotedPath(dest);
+      if (!destQuoted) continue;
+      cmds.push(`get "${srcWin}" "${destQuoted}"`);
+    }
+    if (cmds.length > 0) {
+      await runSmbClientSysvol(params.dcHost, cmds.join('; '), params.cred, { timeoutMs: 45000 });
+    }
+  }
+
+  if (matchedLang) {
+    const langDirLocal = safeJoinUnderRoot(targetDir, matchedLang);
+    const langWin = safeSmbRelativePath(`${realmLower}/Policies/PolicyDefinitions/${matchedLang}`);
+    if (langDirLocal && langWin) {
+      fs.mkdirSync(langDirLocal, { recursive: true, mode: 0o700 });
+      const langLs = await runSmbClientSysvol(params.dcHost, `ls "${langWin}\\*"`, params.cred, { timeoutMs: 20000 });
+      if (langLs.exitCode === 0) {
+        const admlFiles = parseSmbLsEntries(langLs.stdout)
+          .filter((e) => !e.isDir && e.name.toLowerCase().endsWith('.adml') && ADMX_SAFE_FILE_RE.test(e.name))
+          .slice(0, 400);
+        for (let i = 0; i < admlFiles.length; i += 25) {
+          const batch = admlFiles.slice(i, i + 25);
+          const cmds: string[] = [];
+          for (const f of batch) {
+            const dest = safeJoinUnderRoot(langDirLocal, f.name);
+            const srcWin = safeSmbRelativePath(`${realmLower}/Policies/PolicyDefinitions/${matchedLang}/${f.name}`);
+            if (!dest || !srcWin) continue;
+            const destQuoted = safeLocalSmbQuotedPath(dest);
+            if (!destQuoted) continue;
+            cmds.push(`get "${srcWin}" "${destQuoted}"`);
+          }
+          if (cmds.length > 0) {
+            await runSmbClientSysvol(params.dcHost, cmds.join('; '), params.cred, { timeoutMs: 45000 });
+          }
+        }
+      }
+    }
+  }
+
+  try {
+    fs.writeFileSync(stampFile, new Date().toISOString(), { mode: 0o600 });
+  } catch {
+    // ignore stamp write failure
+  }
+
+  return { ok: true, targetDir, warnings };
+}

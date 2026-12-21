@@ -79,6 +79,11 @@ export interface PersistedState {
   simGpoBlockedContainers?: string[];
   simGpoSettings?: Record<string, GpoSettingsDocument>;
   simDirectories?: string[];
+  updateSettings?: {
+    autoCheck: boolean;
+    repoUrl: string;
+    branch: string;
+  };
 }
 
 const DATA_DIR = path.resolve(process.cwd(), 'data');
@@ -180,6 +185,11 @@ function createInitialState(): PersistedState {
     admxBackups: [],
     sysvolRuns: [],
     peerServers: [],
+    updateSettings: {
+      autoCheck: true,
+      repoUrl: 'https://github.com/rob-infoglobe/Samba-Manager-Console',
+      branch: 'main',
+    },
   };
 }
 
@@ -199,6 +209,23 @@ export class StateStore {
           if (!Array.isArray(parsed.admxBackups)) parsed.admxBackups = [];
           if (!Array.isArray(parsed.sysvolRuns)) parsed.sysvolRuns = [];
           if (!Array.isArray(parsed.peerServers)) parsed.peerServers = [];
+          if (!parsed.updateSettings || typeof parsed.updateSettings !== 'object') {
+            parsed.updateSettings = {
+              autoCheck: true,
+              repoUrl: 'https://github.com/rob-infoglobe/Samba-Manager-Console',
+              branch: 'main',
+            };
+          } else {
+            if (typeof parsed.updateSettings.autoCheck !== 'boolean') {
+              parsed.updateSettings.autoCheck = true;
+            }
+            if (typeof parsed.updateSettings.repoUrl !== 'string' || !parsed.updateSettings.repoUrl.trim()) {
+              parsed.updateSettings.repoUrl = 'https://github.com/rob-infoglobe/Samba-Manager-Console';
+            }
+            if (typeof parsed.updateSettings.branch !== 'string' || !parsed.updateSettings.branch.trim()) {
+              parsed.updateSettings.branch = 'main';
+            }
+          }
           return parsed;
         }
       }

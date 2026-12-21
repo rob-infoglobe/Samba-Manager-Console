@@ -59,6 +59,9 @@ interface GpoListResponse {
   containers: GpoContainerLinks[];
   principals: GpoPrincipalOption[];
   source: string;
+  sysvolOnly?: boolean;
+  dcHost?: string | null;
+  warnings?: string[];
 }
 
 const GPO_STATUS_META: Record<GpoStatusMode, { label: string; tone: 'ok' | 'warn' | 'danger' | 'neutral' }> = {
@@ -103,7 +106,9 @@ export function GroupPolicyView({
 
   const dcPeers = useMemo(() => peers.filter((p) => p.roleHint === 'ad_dc'), [peers]);
   const [selectedDcPeerId, setSelectedDcPeerId] = useState<string>(() =>
-    status.role === 'ad_dc' || isRemoteContext ? 'local' : peers.find((p) => p.roleHint === 'ad_dc')?.id || ''
+    status.role === 'ad_dc' || isRemoteContext
+      ? 'local'
+      : peers.find((p) => p.roleHint === 'ad_dc')?.id || (status.role === 'member' ? 'local' : '')
   );
 
   useEffect(() => {
@@ -112,11 +117,12 @@ export function GroupPolicyView({
       return;
     }
     if (!selectedDcPeerId || (selectedDcPeerId !== 'local' && !dcPeers.some((p) => p.id === selectedDcPeerId))) {
-      setSelectedDcPeerId(dcPeers[0]?.id || '');
+      setSelectedDcPeerId(dcPeers[0]?.id || (status.role === 'member' ? 'local' : ''));
     }
   }, [dcPeers, isRemoteContext, selectedDcPeerId, status.role]);
 
-  const effectiveDcAvailable = status.role === 'ad_dc' || isRemoteContext || Boolean(selectedDcPeerId);
+  const effectiveDcAvailable =
+    status.role === 'ad_dc' || status.role === 'member' || isRemoteContext || Boolean(selectedDcPeerId);
   const activeRemoteDc =
     !isRemoteContext && selectedDcPeerId && selectedDcPeerId !== 'local'
       ? dcPeers.find((p) => p.id === selectedDcPeerId) || null
@@ -330,7 +336,7 @@ export function GroupPolicyView({
     setBusyAction('save-settings');
     setDrawerError(null);
     try {
-      const res = await gpoFetch<{ settings: GpoSettingsDocument }>(
+      const res = await gpoFetch<{ settings: GpoSettingsDocument; adWarning?: string }>(
         `/api/ad/gpos/${encodeURIComponent(selectedGpo.id)}/settings`,
         {
           method: 'PUT',
@@ -347,7 +353,11 @@ export function GroupPolicyView({
       setSettingsDirty(false);
       setSettingsComputerChanged(false);
       setSettingsUserChanged(false);
-      onNotify(`Saved policy settings for "${selectedGpo.displayName}".`);
+      onNotify(
+        res.adWarning
+          ? `Saved SYSVOL settings for "${selectedGpo.displayName}". ${res.adWarning}`
+          : `Saved policy settings for "${selectedGpo.displayName}".`
+      );
       await loadGpos();
     } catch (err) {
       setDrawerError(err instanceof Error ? err.message : 'Unable to save GPO settings.');
@@ -635,7 +645,7 @@ export function GroupPolicyView({
           </p>
         </div>
         <div className="flex flex-wrap items-center gap-2">
-          {!isRemoteContext && dcPeers.length > 0 ? (
+          {!isRemoteContext && (dcPeers.length > 0 || status.role === 'member') ? (
             <select
               aria-label="Target Domain Controller for Group Policy"
               value={selectedDcPeerId}
@@ -644,10 +654,14 @@ export function GroupPolicyView({
             >
               {status.role === 'ad_dc' ? (
                 <option value="local">Local DC: {status.hostname}</option>
+              ) : status.role === 'member' ? (
+                <option value="local">
+                  SYSVOL Direct ({data?.dcHost || status.targetDc || status.realm || 'Domain Controller'})
+                </option>
               ) : null}
               {dcPeers.map((dc) => (
                 <option key={dc.id} value={dc.id}>
-                  DC: {dc.name} ({dc.host})
+                  DC API: {dc.name} ({dc.host})
                 </option>
               ))}
             </select>
@@ -656,7 +670,7 @@ export function GroupPolicyView({
             <RefreshCw className={`h-3.5 w-3.5 ${loading ? 'animate-spin' : ''}`} />
             Refresh
           </Button>
-          {canManage ? (
+          {canManage && !data?.sysvolOnly ? (
             <Button
               variant="primary"
               size="sm"
@@ -671,6 +685,18 @@ export function GroupPolicyView({
           ) : null}
         </div>
       </div>
+
+      {data?.sysvolOnly ? (
+        <NoticeBanner tone="info" title="Managing Group Policy directly via SYSVOL">
+          Connected to {data.dcHost ? <code className="font-mono">{data.dcHost}</code> : 'the domain'} without a Domain Controller console API (such as a Windows Domain Controller). You can browse, back up, and edit GPO policy settings and scripts directly over SYSVOL. Creating or deleting GPOs, OU links, inheritance, and security ACLs must be changed on the Domain Controller.
+        </NoticeBanner>
+      ) : null}
+
+      {data?.warnings && data.warnings.length > 0 ? (
+        <NoticeBanner tone="warning" title="SYSVOL notice">
+          {data.warnings[0]}
+        </NoticeBanner>
+      ) : null}
 
       {error ? (
         <NoticeBanner tone="error" onDismiss={() => setError(null)}>
@@ -796,7 +822,7 @@ export function GroupPolicyView({
                               <Button variant="ghost" size="sm" onClick={() => openGpoDrawer(gpo, 'general')}>
                                 Manage
                               </Button>
-                              {canManage && !gpo.builtIn ? (
+                              {canManage && !gpo.builtIn && !data?.sysvolOnly ? (
                                 <Button
                                   variant="ghost"
                                   size="sm"
@@ -862,7 +888,7 @@ export function GroupPolicyView({
                     <td className="px-5 py-3 whitespace-nowrap">
                       {c.isDomainRoot ? (
                         <span className="text-xs text-[#64748B]">Root</span>
-                      ) : canManage ? (
+                      ) : canManage && !data?.sysvolOnly ? (
                         <button
                           type="button"
                           onClick={() => handleToggleInheritance(c)}
@@ -899,7 +925,7 @@ export function GroupPolicyView({
                                   <span className="ml-2 text-[#B45309] font-medium">Disabled</span>
                                 ) : null}
                               </div>
-                              {canManage ? (
+                              {canManage && !data?.sysvolOnly ? (
                                 <div className="inline-flex items-center gap-1">
                                   <button
                                     type="button"
@@ -949,7 +975,7 @@ export function GroupPolicyView({
                       )}
                     </td>
                     <td className="px-5 py-3 text-right whitespace-nowrap">
-                      {canManage ? (
+                      {canManage && !data?.sysvolOnly ? (
                         <Button
                           variant="secondary"
                           size="sm"
@@ -1109,7 +1135,7 @@ export function GroupPolicyView({
                     {busyAction === `backup-${selectedGpo.id}` ? 'Backing up...' : 'Backup GPO'}
                   </Button>
                 ) : null}
-                {canManage && !selectedGpo.builtIn ? (
+                {canManage && !selectedGpo.builtIn && !data?.sysvolOnly ? (
                   <Button
                     variant="danger"
                     size="sm"
@@ -1124,7 +1150,7 @@ export function GroupPolicyView({
                 <Button variant="secondary" onClick={() => setSelectedGpoId(null)}>
                   Close
                 </Button>
-                {drawerTab === 'general' && canManage ? (
+                {drawerTab === 'general' && canManage && !data?.sysvolOnly ? (
                   <Button
                     type="submit"
                     form="edit-gpo-general-form"
@@ -1191,7 +1217,7 @@ export function GroupPolicyView({
                     type="text"
                     value={editName}
                     onChange={(e) => setEditName(e.target.value)}
-                    disabled={!canManage}
+                    disabled={!canManage || Boolean(data?.sysvolOnly)}
                     className={inputCls}
                     required
                   />
@@ -1201,7 +1227,7 @@ export function GroupPolicyView({
                     rows={2}
                     value={editDesc}
                     onChange={(e) => setEditDesc(e.target.value)}
-                    disabled={!canManage}
+                    disabled={!canManage || Boolean(data?.sysvolOnly)}
                     className={inputCls}
                   />
                 </Field>
@@ -1210,7 +1236,7 @@ export function GroupPolicyView({
                     <select
                       value={editStatus}
                       onChange={(e) => setEditStatus(e.target.value as GpoStatusMode)}
-                      disabled={!canManage}
+                      disabled={!canManage || Boolean(data?.sysvolOnly)}
                       className={inputCls}
                     >
                       <option value="enabled">Enabled (User & Computer)</option>
@@ -1224,7 +1250,7 @@ export function GroupPolicyView({
                       type="text"
                       value={editWmiFilter}
                       onChange={(e) => setEditWmiFilter(e.target.value)}
-                      disabled={!canManage}
+                      disabled={!canManage || Boolean(data?.sysvolOnly)}
                       placeholder="None"
                       className={inputCls}
                     />
@@ -1301,7 +1327,7 @@ export function GroupPolicyView({
               </div>
             ) : drawerTab === 'links' ? (
               <div className="space-y-5">
-                {canManage ? (
+                {canManage && !data?.sysvolOnly ? (
                   <div className="rounded-md border border-[#E2E8F0] bg-[#F9FAFB] p-4 space-y-3">
                     <p className="text-xs font-semibold text-[#0F172A]">Link to Container or OU</p>
                     <div className="flex flex-col sm:flex-row gap-2.5 items-stretch sm:items-end">
@@ -1368,7 +1394,7 @@ export function GroupPolicyView({
                             {lk.containerDn} · Link order #{lk.order}
                           </p>
                         </div>
-                        {canManage ? (
+                        {canManage && !data?.sysvolOnly ? (
                           <div className="flex flex-wrap items-center gap-2">
                             <Button
                               variant="secondary"
@@ -1406,7 +1432,7 @@ export function GroupPolicyView({
               </div>
             ) : (
               <div className="space-y-5">
-                {canManage ? (
+                {canManage && !data?.sysvolOnly ? (
                   <div className="rounded-md border border-[#E2E8F0] bg-[#F9FAFB] p-4 space-y-3">
                     <p className="text-xs font-semibold text-[#0F172A]">Add or Update Principal Permission</p>
                     <div className="grid grid-cols-1 sm:grid-cols-2 gap-3">
@@ -1466,7 +1492,7 @@ export function GroupPolicyView({
                           <p className="text-xs text-[#64748B] capitalize">{ace.principalType.replace('_', ' ')}</p>
                         </div>
                         <div className="flex items-center gap-2">
-                          {canManage && !ace.inherited ? (
+                          {canManage && !ace.inherited && !data?.sysvolOnly ? (
                             <>
                               <select
                                 value={ace.permission}
