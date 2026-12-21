@@ -647,12 +647,17 @@ export function normalizeExternalMountList(rawList: unknown): NextcloudExternalM
     const applicableUsersRaw = obj.applicable_users ?? obj.applicableUsers;
     const applicableGroupsRaw = obj.applicable_groups ?? obj.applicableGroups;
 
-    const applicableUsers = Array.isArray(applicableUsersRaw)
-      ? applicableUsersRaw.map((u) => String(u).trim()).filter(Boolean)
-      : [];
-    const applicableGroups = Array.isArray(applicableGroupsRaw)
-      ? applicableGroupsRaw.map((g) => String(g).trim()).filter(Boolean)
-      : [];
+    const toStringArray = (val: unknown): string[] => {
+      const arr = Array.isArray(val)
+        ? val
+        : val && typeof val === 'object'
+          ? Object.values(val as Record<string, unknown>)
+          : [];
+      return arr.map((item) => String(item).trim()).filter(Boolean);
+    };
+
+    const applicableUsers = toStringArray(applicableUsersRaw);
+    const applicableGroups = toStringArray(applicableGroupsRaw);
 
     mounts.push({
       mountId,
@@ -987,60 +992,203 @@ export async function invokeNextcloudWrapper(
   });
 }
 
-function normalizeGroupToken(raw: string): string | null {
-  let token = raw.trim();
+function hasUppercaseLetters(value: string): boolean {
+  return value !== value.toLowerCase();
+}
+
+function cleanGroupDisplayName(raw: string): string {
+  return raw
+    .trim()
+    .replace(/^["',]+|["',]+$/g, '')
+    .trim();
+}
+
+function normalizeGroupToken(
+  raw: string,
+  options?: { workgroup?: string; realm?: string | null }
+): string | null {
+  let token = raw.trim().replace(/,+$/, '').trim();
   if (!token) return null;
-  if (!token.startsWith('@') && !token.startsWith('+')) return null;
-  token = token.replace(/^[@+]+/, '').trim();
+
+  // Handle outer quotes around the entire principal token (e.g. "@MADISON\Domain Admins")
   if (
     (token.startsWith('"') && token.endsWith('"')) ||
     (token.startsWith("'") && token.endsWith("'"))
   ) {
     token = token.slice(1, -1).trim();
   }
+
+  if (!token.startsWith('@') && !token.startsWith('+') && !token.startsWith('&')) {
+    return null;
+  }
+
+  token = token.replace(/^[@+&]+/, '').trim();
+  // Strip both balanced and stray quotes (e.g., from older smb.conf parsers leaving @"group)
+  token = token.replace(/^["']+|["',]+$/g, '').trim();
+
+  // Strip DOMAIN\group prefix
   const slashIdx = token.lastIndexOf('\\');
   if (slashIdx >= 0) {
     token = token.slice(slashIdx + 1).trim();
   }
+
+  // Strip winbind '+' separator domain prefix (e.g. MADISON+accounting)
+  const plusIdx = token.indexOf('+');
+  if (plusIdx > 0) {
+    const prefix = token.slice(0, plusIdx).trim().toLowerCase();
+    const wgLower = (options?.workgroup || '').trim().toLowerCase();
+    const realmShort = (options?.realm || '').trim().toLowerCase().split('.')[0] || '';
+    if (prefix === wgLower || (realmShort && prefix === realmShort)) {
+      token = token.slice(plusIdx + 1).trim();
+    }
+  }
+
+  // Strip @realm suffix (e.g. accounting@madison.local)
+  const atIdx = token.lastIndexOf('@');
+  if (atIdx > 0) {
+    const suffix = token.slice(atIdx + 1).trim().toLowerCase();
+    const realmLower = (options?.realm || '').trim().toLowerCase();
+    const wgLower = (options?.workgroup || '').trim().toLowerCase();
+    if (
+      (realmLower && suffix === realmLower) ||
+      (wgLower && suffix === wgLower) ||
+      suffix.includes('.')
+    ) {
+      token = token.slice(0, atIdx).trim();
+    }
+  }
+
+  token = token.replace(/^["']+|["',]+$/g, '').trim();
   if (!token) return null;
   return token;
 }
 
-export function extractDetectedGroupsFromShare(share: FleetShareEntry, adGroups: AdGroup[]): string[] {
+function registerCanonicalGroup(map: Map<string, string>, name: string, preferOverride = false): void {
+  const cleaned = cleanGroupDisplayName(name);
+  if (!cleaned) return;
+  const key = cleaned.toLowerCase();
+  const existing = map.get(key);
+  if (!existing) {
+    map.set(key, cleaned);
+    return;
+  }
+  const existingHasUpper = hasUppercaseLetters(existing);
+  const candidateHasUpper = hasUppercaseLetters(cleaned);
+  // Never replace mixed/capitalized casing with an all-lowercase copy
+  if (existingHasUpper && !candidateHasUpper) return;
+  if (!existingHasUpper && candidateHasUpper) {
+    map.set(key, cleaned);
+    return;
+  }
+  if (preferOverride) {
+    map.set(key, cleaned);
+  }
+}
+
+/**
+ * Reconstruct split quoted group tokens that may come from older remote peer servers
+ * (e.g., ['@"MADISON\\domain', 'admins'] -> ['@"MADISON\\domain admins"']).
+ */
+function reassembleSplitPrincipalTokens(
+  list: string[],
+  knownGroupKeys: Set<string>,
+  options?: { workgroup?: string; realm?: string | null }
+): string[] {
+  const out: string[] = [];
+  for (let i = 0; i < list.length; i += 1) {
+    const cur = list[i];
+    const hasUnmatchedQuote =
+      /^[@+&]+["']/.test(cur.trim()) &&
+      !cur.trim().endsWith('"') &&
+      !cur.trim().endsWith("'");
+
+    if (hasUnmatchedQuote && i + 1 < list.length) {
+      let matched = false;
+      let combined = cur;
+      for (let j = i + 1; j < Math.min(list.length, i + 5); j += 1) {
+        const nextTok = list[j];
+        if (/^[@+&]/.test(nextTok.trim())) break;
+        combined = `${combined} ${nextTok}`;
+        const candidate = normalizeGroupToken(combined, options);
+        if (candidate && knownGroupKeys.has(candidate.toLowerCase())) {
+          out.push(combined);
+          i = j;
+          matched = true;
+          break;
+        }
+      }
+      if (matched) continue;
+    }
+    out.push(cur);
+  }
+  return out;
+}
+
+export function extractDetectedGroupsFromShare(
+  share: FleetShareEntry,
+  adGroups: AdGroup[],
+  options?: {
+    canonicalGroupMap?: Map<string, string>;
+    workgroup?: string;
+    realm?: string | null;
+  }
+): string[] {
   const seen = new Set<string>();
   const detected: string[] = [];
 
+  const canonicalMap = new Map<string, string>();
+  if (options?.canonicalGroupMap) {
+    for (const [k, v] of options.canonicalGroupMap.entries()) {
+      canonicalMap.set(k, v);
+    }
+  }
+  for (const g of adGroups) {
+    registerCanonicalGroup(canonicalMap, g.samAccountName);
+  }
+  if (hasUppercaseLetters(share.name.trim())) {
+    registerCanonicalGroup(canonicalMap, share.name.trim());
+  }
+
+  const knownKeys = new Set<string>(canonicalMap.keys());
+
   const addGroup = (name: string) => {
-    const trimmed = name.trim();
+    const trimmed = cleanGroupDisplayName(name);
     if (!trimmed) return;
     const key = trimmed.toLowerCase();
     if (seen.has(key)) return;
     seen.add(key);
-    detected.push(trimmed);
+    const canonical = canonicalMap.get(key);
+    if (canonical && (hasUppercaseLetters(canonical) || !hasUppercaseLetters(trimmed))) {
+      detected.push(canonical);
+    } else {
+      detected.push(trimmed);
+    }
   };
 
-  const lists = [
-    ...(share.validUsers || []),
-    ...(share.writeList || []),
-    ...(share.readList || []),
-    ...(share.adminUsers || []),
+  const tokenOpts = { workgroup: options?.workgroup, realm: options?.realm };
+  const rawLists = [
+    share.validUsers || [],
+    share.writeList || [],
+    share.readList || [],
+    share.adminUsers || [],
   ];
 
-  for (const raw of lists) {
-    const grp = normalizeGroupToken(raw);
-    if (grp) {
-      const adMatch = adGroups.find((g) => g.samAccountName.toLowerCase() === grp.toLowerCase());
-      addGroup(adMatch ? adMatch.samAccountName : grp);
+  for (const rawList of rawLists) {
+    const normalizedList = reassembleSplitPrincipalTokens(rawList, knownKeys, tokenOpts);
+    for (const raw of normalizedList) {
+      const grp = normalizeGroupToken(raw, tokenOpts);
+      if (grp) {
+        addGroup(grp);
+      }
     }
   }
 
-  // Fallback: if no explicit @group entries exist on the share, match an AD group with the exact share name
-  if (detected.length === 0 && adGroups.length > 0) {
-    const exactMatch = adGroups.find(
-      (g) => g.samAccountName.toLowerCase() === share.name.trim().toLowerCase()
-    );
-    if (exactMatch) {
-      addGroup(exactMatch.samAccountName);
+  // Fallback: if no explicit @group entries exist on the share, match an AD or Nextcloud group with the exact share name
+  if (detected.length === 0) {
+    const shareKey = share.name.trim().toLowerCase();
+    const adExact = adGroups.find((g) => g.samAccountName.toLowerCase() === shareKey);
+    if (adExact) {
+      addGroup(adExact.samAccountName);
     }
   }
 
@@ -1074,12 +1222,12 @@ function sameStringSetCaseInsensitive(a: string[], b: string[]): {
 } {
   const aMap = new Map<string, string>();
   for (const item of a) {
-    const t = item.trim();
+    const t = cleanGroupDisplayName(item);
     if (t) aMap.set(t.toLowerCase(), t);
   }
   const bMap = new Map<string, string>();
   for (const item of b) {
-    const t = item.trim();
+    const t = cleanGroupDisplayName(item);
     if (t) bMap.set(t.toLowerCase(), t);
   }
 
@@ -1116,6 +1264,17 @@ export function reconcileSharesWithNextcloud(params: {
   const smbMounts = liveMounts.filter((m) => m.storage.toLowerCase().includes('smb'));
   const matchedMountIds = new Set<number>();
 
+  // Build global canonical group casing map from AD groups and existing Nextcloud mounts
+  const globalCanonicalGroups = new Map<string, string>();
+  for (const g of adGroups) {
+    registerCanonicalGroup(globalCanonicalGroups, g.samAccountName);
+  }
+  for (const m of liveMounts) {
+    for (const grp of m.applicableGroups) {
+      registerCanonicalGroup(globalCanonicalGroups, grp);
+    }
+  }
+
   const overrideMap = new Map<string, NextcloudShareOverride>();
   for (const ov of overrides) {
     if (ov.nextcloudServerId === ncServer.id) {
@@ -1128,11 +1287,6 @@ export function reconcileSharesWithNextcloud(params: {
   const reconciled: NextcloudReconciledShare[] = fleetShares.map((share) => {
     const shareKey = makeShareKey(share.serverId, share.name);
     const ov = overrideMap.get(shareKey);
-    const detectedGroups = extractDetectedGroupsFromShare(share, adGroups);
-    const usingCustomGroups = Boolean(ov?.useCustomGroups);
-    const desiredGroups = usingCustomGroups
-      ? [...(ov?.groups || [])]
-      : [...detectedGroups];
 
     const targetMountPoint = (ov?.mountPoint || '').trim() || share.name;
     const targetSmbHost = (ov?.smbHost || '').trim() || defaultSmbHostForShare(share, realm);
@@ -1140,13 +1294,14 @@ export function reconcileSharesWithNextcloud(params: {
       ov?.smbDomain !== undefined ? ov.smbDomain.trim() : defaultDomain;
     const desiredOptions = normalizeNextcloudMountOptions(ov?.options, ncServer.defaultOptions);
 
-    // Match live SMB mount: exact (host, share) -> shortname host + share -> mountPoint + share
+    // Match live SMB mount first so we can preserve existing Nextcloud group capitalization
+    // Match order: exact (host, share) -> shortname host + share -> mountPoint + share
     const targetShareLower = share.name.trim().toLowerCase();
     const targetHostLower = targetSmbHost.trim().toLowerCase();
     const targetHostBase = normalizeHostBase(targetSmbHost);
     const targetMountLower = targetMountPoint.trim().toLowerCase();
 
-    let liveMount =
+    const liveMount =
       smbMounts.find(
         (m) =>
           !matchedMountIds.has(m.mountId) &&
@@ -1171,6 +1326,30 @@ export function reconcileSharesWithNextcloud(params: {
     if (liveMount) {
       matchedMountIds.add(liveMount.mountId);
     }
+
+    // Share-specific canonical group map prioritizes exact casing from the matched Nextcloud mount and AD
+    const shareCanonicalGroups = new Map<string, string>(globalCanonicalGroups);
+    if (liveMount) {
+      for (const grp of liveMount.applicableGroups) {
+        registerCanonicalGroup(shareCanonicalGroups, grp, true);
+      }
+    }
+
+    const detectedGroups = extractDetectedGroupsFromShare(share, adGroups, {
+      canonicalGroupMap: shareCanonicalGroups,
+      workgroup,
+      realm,
+    });
+    const usingCustomGroups = Boolean(ov?.useCustomGroups);
+    const desiredGroups = usingCustomGroups
+      ? (ov?.groups || []).map((g) => {
+          const cleaned = cleanGroupDisplayName(g);
+          const canonical = shareCanonicalGroups.get(cleaned.toLowerCase());
+          return canonical && !hasUppercaseLetters(cleaned) && hasUppercaseLetters(canonical)
+            ? canonical
+            : cleaned;
+        }).filter(Boolean)
+      : [...detectedGroups];
 
     const driftReasons: string[] = [];
     let status: 'active' | 'out_of_sync' | 'not_synced' = 'not_synced';

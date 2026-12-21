@@ -50,13 +50,46 @@ function parseBool(value: string | undefined, fallback: boolean): boolean {
 
 function parseList(value: string | undefined): string[] {
   if (!value) return [];
-  const matches = value.match(/"[^"]+"|\S+/g) || [];
-  return matches.map((token) => token.replace(/^"|"$/g, '').trim()).filter(Boolean);
+  const tokens: string[] = [];
+  let current = '';
+  let inQuote = false;
+  let quoteChar = '';
+
+  const flush = () => {
+    const cleaned = current.trim();
+    if (cleaned) tokens.push(cleaned);
+    current = '';
+  };
+
+  for (let i = 0; i < value.length; i += 1) {
+    const ch = value[i];
+    if (inQuote) {
+      if (ch === quoteChar) {
+        inQuote = false;
+        quoteChar = '';
+      } else {
+        current += ch;
+      }
+      continue;
+    }
+    if (ch === '"' || ch === "'") {
+      inQuote = true;
+      quoteChar = ch;
+      continue;
+    }
+    if (ch === ',' || /\s/.test(ch)) {
+      flush();
+      continue;
+    }
+    current += ch;
+  }
+  flush();
+  return tokens;
 }
 
 export function formatPrincipalList(items: string[]): string {
   return items
-    .map((item) => (item.includes(' ') ? `"${item}"` : item))
+    .map((item) => (/[\s,]/.test(item) ? `"${item}"` : item))
     .join(' ');
 }
 

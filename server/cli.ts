@@ -752,14 +752,14 @@ async function fetchRawLiveDirectorySnapshot(ctx: LiveAdContext): Promise<RawLiv
           .filter((l) => l && l.toLowerCase() !== 'krbtgt');
       }
     } else if (ctx.role === 'member') {
-      if (resolveBinary('wbinfo')) {
-        const res = await runSafeCommand('wbinfo', ['-u'], { timeoutMs: 15000 });
+      if (resolveBinary('net')) {
+        const res = await runSafeCommand('net', ['ads', 'user', '-P'], { timeoutMs: 15000 });
         if (res.exitCode === 0) {
           rawUserNames = res.stdout.split(/\r?\n/).map((l) => l.trim()).filter(Boolean);
         }
       }
-      if (rawUserNames.length === 0 && resolveBinary('net')) {
-        const res = await runSafeCommand('net', ['ads', 'user', '-P'], { timeoutMs: 15000 });
+      if (rawUserNames.length === 0 && resolveBinary('wbinfo')) {
+        const res = await runSafeCommand('wbinfo', ['-u'], { timeoutMs: 15000 });
         if (res.exitCode === 0) {
           rawUserNames = res.stdout.split(/\r?\n/).map((l) => l.trim()).filter(Boolean);
         }
@@ -777,14 +777,14 @@ async function fetchRawLiveDirectorySnapshot(ctx: LiveAdContext): Promise<RawLiv
         rawGroupNames = res.stdout.split(/\r?\n/).map((l) => l.trim()).filter(Boolean);
       }
     } else if (ctx.role === 'member') {
-      if (resolveBinary('wbinfo')) {
-        const res = await runSafeCommand('wbinfo', ['-g'], { timeoutMs: 15000 });
+      if (resolveBinary('net')) {
+        const res = await runSafeCommand('net', ['ads', 'group', '-P'], { timeoutMs: 15000 });
         if (res.exitCode === 0) {
           rawGroupNames = res.stdout.split(/\r?\n/).map((l) => l.trim()).filter(Boolean);
         }
       }
-      if (rawGroupNames.length === 0 && resolveBinary('net')) {
-        const res = await runSafeCommand('net', ['ads', 'group', '-P'], { timeoutMs: 15000 });
+      if (rawGroupNames.length === 0 && resolveBinary('wbinfo')) {
+        const res = await runSafeCommand('wbinfo', ['-g'], { timeoutMs: 15000 });
         if (res.exitCode === 0) {
           rawGroupNames = res.stdout.split(/\r?\n/).map((l) => l.trim()).filter(Boolean);
         }
@@ -1025,12 +1025,13 @@ export async function readLiveAdGroups(ctx: LiveAdContext): Promise<import('../s
     const { shortName } = splitDomainPrincipal(raw);
     const rec = snapshot.groupRecords.get(shortName.toLowerCase());
     const first = (key: string): string => rec?.[key]?.[0] || '';
+    const canonicalName = first('samaccountname') || shortName;
     const posix = groupMap.get(raw.toLowerCase()) || groupMap.get(shortName.toLowerCase());
-    const dn = first('distinguishedname') || first('dn') || `CN=${shortName},CN=Users,${baseDn}`;
+    const dn = first('distinguishedname') || first('dn') || `CN=${canonicalName},CN=Users,${baseDn}`;
     const { parentDn } = parseDnParts(dn);
     const ouDn = parentDn || `CN=Users,${baseDn}`;
     const isCritical = first('iscriticalsystemobject').toLowerCase() === 'true';
-    const category = classifyAdGroupCategory(shortName, dn, { isCriticalSystemObject: isCritical });
+    const category = classifyAdGroupCategory(canonicalName, dn, { isCriticalSystemObject: isCritical });
     const { groupType, groupScope } = parseGroupTypeFlags(first('grouptype'));
 
     const members: string[] = [];
@@ -1042,7 +1043,7 @@ export async function readLiveAdGroups(ctx: LiveAdContext): Promise<import('../s
     for (const m of reverseMembersByGroupDn.get(dn.toLowerCase()) || []) {
       pushUniqueCi(members, seenMembers, m);
     }
-    for (const m of reverseMembersByGroupSam.get(shortName.toLowerCase()) || []) {
+    for (const m of reverseMembersByGroupSam.get(canonicalName.toLowerCase()) || []) {
       pushUniqueCi(members, seenMembers, m);
     }
     const rid = extractSidRid(first('objectsid'));
@@ -1057,10 +1058,10 @@ export async function readLiveAdGroups(ctx: LiveAdContext): Promise<import('../s
     members.sort((a, b) => a.localeCompare(b, undefined, { numeric: true, sensitivity: 'base' }));
 
     return {
-      id: `live-grp-${shortName.toLowerCase().replace(/[^a-z0-9_.-]/g, '-')}`,
+      id: `live-grp-${canonicalName.toLowerCase().replace(/[^a-z0-9_.-]/g, '-')}`,
       dn,
-      samAccountName: shortName,
-      displayName: first('displayname') || shortName,
+      samAccountName: canonicalName,
+      displayName: first('displayname') || canonicalName,
       description: first('description') || (ctx.role === 'member' ? 'Discovered via AD/winbind' : 'Active Directory group'),
       groupType,
       groupScope,
