@@ -406,6 +406,9 @@ export interface PeerServer {
   roleHint: SambaRole | null;
   realmHint: string | null;
   lastSeenAt: string | null;
+  apiAvailable?: boolean;
+  gpoApiAvailable?: boolean;
+  apiCheckedAt?: string | null;
   createdBy: string;
   createdAt: string;
   updatedAt: string;

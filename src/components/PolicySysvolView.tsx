@@ -131,9 +131,17 @@ export function PolicySysvolView({
   onOpenSettings?: () => void;
   onNotify: (msg: string) => void;
 }) {
-  const dcPeers = useMemo(() => peers.filter((p) => p.roleHint === 'ad_dc'), [peers]);
+  const dcPeers = useMemo(
+    () =>
+      peers.filter(
+        (p) => p.roleHint === 'ad_dc' && p.apiAvailable === true && p.gpoApiAvailable !== false
+      ),
+    [peers]
+  );
   const [selectedDcPeerId, setSelectedDcPeerId] = useState<string>(() =>
-    status.role === 'ad_dc' || isRemoteContext ? 'local' : peers.find((p) => p.roleHint === 'ad_dc')?.id || ''
+    status.role === 'ad_dc' || isRemoteContext
+      ? 'local'
+      : peers.find((p) => p.roleHint === 'ad_dc' && p.apiAvailable === true && p.gpoApiAvailable !== false)?.id || ''
   );
 
   useEffect(() => {

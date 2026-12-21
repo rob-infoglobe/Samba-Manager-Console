@@ -104,11 +104,23 @@ export function GroupPolicyView({
     user.capabilities.manageOus ||
     user.capabilities.editConfig;
 
-  const dcPeers = useMemo(() => peers.filter((p) => p.roleHint === 'ad_dc'), [peers]);
+  const [unavailableGpoPeerIds, setUnavailableGpoPeerIds] = useState<Set<string>>(() => new Set());
+  const dcPeers = useMemo(
+    () =>
+      peers.filter(
+        (p) =>
+          p.roleHint === 'ad_dc' &&
+          p.apiAvailable === true &&
+          p.gpoApiAvailable !== false &&
+          !unavailableGpoPeerIds.has(p.id)
+      ),
+    [peers, unavailableGpoPeerIds]
+  );
   const [selectedDcPeerId, setSelectedDcPeerId] = useState<string>(() =>
     status.role === 'ad_dc' || isRemoteContext
       ? 'local'
-      : peers.find((p) => p.roleHint === 'ad_dc')?.id || (status.role === 'member' ? 'local' : '')
+      : peers.find((p) => p.roleHint === 'ad_dc' && p.apiAvailable === true && p.gpoApiAvailable !== false)?.id ||
+        (status.role === 'member' ? 'local' : '')
   );
 
   useEffect(() => {
@@ -209,11 +221,31 @@ export function GroupPolicyView({
       setData(res);
       setError(null);
     } catch (err) {
+      if (err instanceof ApiError && (err.status === 404 || err.status === 502) && !isRemoteContext && selectedDcPeerId && selectedDcPeerId !== 'local') {
+        const failedPeer = dcPeers.find((p) => p.id === selectedDcPeerId);
+        setUnavailableGpoPeerIds((prev) => {
+          const next = new Set(prev);
+          next.add(selectedDcPeerId);
+          return next;
+        });
+        setSelectedDcPeerId(status.role === 'ad_dc' || status.role === 'member' ? 'local' : '');
+        setError(null);
+        if (failedPeer) {
+          onNotify(`${failedPeer.name} does not have the Group Policy API available and was removed from the selector.`);
+        }
+        return;
+      }
+      if (err instanceof ApiError && err.status === 404 && isRemoteContext) {
+        setError(
+          'This server does not have the Group Policy API installed. Return to your local server or select a Domain Controller with the console API enabled.'
+        );
+        return;
+      }
       setError(err instanceof Error ? err.message : 'Failed to load Group Policy Objects.');
     } finally {
       setLoading(false);
     }
-  }, [gpoFetch]);
+  }, [dcPeers, gpoFetch, isRemoteContext, onNotify, selectedDcPeerId, status.role]);
 
   useEffect(() => {
     if (effectiveDcAvailable) {

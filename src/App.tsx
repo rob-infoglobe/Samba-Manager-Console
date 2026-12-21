@@ -380,7 +380,9 @@ export default function App() {
   const isDomainActive = status.role === 'ad_dc' || status.role === 'member';
   const canAccessRemoteGpo =
     status.role === 'ad_dc' ||
-    (isDomainActive && (user.accountType === 'ad' || peers.some((p) => p.roleHint === 'ad_dc')));
+    (isDomainActive &&
+      (user.accountType === 'ad' ||
+        peers.some((p) => p.roleHint === 'ad_dc' && p.apiAvailable === true && p.gpoApiAvailable !== false)));
 
   return (
     <>

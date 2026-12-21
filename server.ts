@@ -6858,11 +6858,28 @@ async function peerHttpRequest(
 
 app.get('/api/peers', requireAuth, (req: AuthedRequest, res) => {
   const canAutoAuth = sessionCanAutoAuth(req.authToken);
-  const peers = store.get().peerServers.map((peer) => ({
-    ...peer,
-    session: getPeerSessionStatus(req.authToken, peer.id),
-    canAutoAuth,
-  }));
+  const { mode } = detectActiveMode();
+  const peers = store.get().peerServers.map((peer) => {
+    const apiAvailable =
+      mode === 'simulator'
+        ? peer.apiAvailable ?? true
+        : peer.apiAvailable === true
+          ? true
+          : peer.apiAvailable === false
+            ? false
+            : Boolean(peer.lastSeenAt);
+    const gpoApiAvailable =
+      mode === 'simulator'
+        ? peer.gpoApiAvailable ?? true
+        : apiAvailable && peer.gpoApiAvailable !== false;
+    return {
+      ...peer,
+      apiAvailable,
+      gpoApiAvailable,
+      session: getPeerSessionStatus(req.authToken, peer.id),
+      canAutoAuth,
+    };
+  });
   res.json({ peers, canManage: canManagePeers(req.auth!), canAutoAuth });
 });
 
@@ -6939,6 +6956,7 @@ app.post('/api/peers', requireAuth, (req: AuthedRequest, res) => {
     );
 
     const now = new Date().toISOString();
+    const isSim = detectActiveMode().mode === 'simulator';
     const peer: PeerServer = {
       id: `peer-${crypto.randomUUID().slice(0, 8)}`,
       name,
@@ -6950,6 +6968,9 @@ app.post('/api/peers', requireAuth, (req: AuthedRequest, res) => {
       roleHint,
       realmHint,
       lastSeenAt: null,
+      apiAvailable: isSim ? true : false,
+      gpoApiAvailable: isSim ? true : undefined,
+      apiCheckedAt: null,
       createdBy: req.auth!.username,
       createdAt: now,
       updatedAt: now,
@@ -7018,6 +7039,10 @@ app.put('/api/peers/:id', requireAuth, (req: AuthedRequest, res) => {
         `A peer server at ${peer.host}:${peer.port} is already registered.`
       );
       clearPeerSessionsForPeerId(peer.id);
+      peer.lastSeenAt = null;
+      peer.apiAvailable = detectActiveMode().mode === 'simulator';
+      peer.gpoApiAvailable = undefined;
+      peer.apiCheckedAt = null;
     }
     peer.updatedAt = new Date().toISOString();
     store.save();
@@ -7084,18 +7109,42 @@ app.post('/api/peers/:id/test', requireAuth, async (req: AuthedRequest, res) => 
       return;
     }
 
+    const checkedAt = new Date().toISOString();
     const resp = await peerHttpRequest(peer, '/api/system/status', { method: 'GET', timeoutMs: 6000 });
     if (resp.status >= 200 && resp.status < 300) {
-      const data = JSON.parse(resp.bodyText) as SystemStatus;
-      peer.lastSeenAt = new Date().toISOString();
+      let data: SystemStatus;
+      try {
+        data = JSON.parse(resp.bodyText) as SystemStatus;
+      } catch {
+        peer.apiAvailable = false;
+        peer.gpoApiAvailable = false;
+        peer.apiCheckedAt = checkedAt;
+        store.save();
+        res.status(502).json({ reachable: false, error: 'Peer did not return valid Samba Console API status JSON.' });
+        return;
+      }
+      peer.lastSeenAt = checkedAt;
+      peer.apiAvailable = true;
+      peer.apiCheckedAt = checkedAt;
       peer.roleHint = data.role;
       peer.realmHint = data.realm;
       store.save();
       res.json({ reachable: true, status: data, checkedAt: peer.lastSeenAt });
       return;
     }
+    peer.apiAvailable = false;
+    peer.gpoApiAvailable = false;
+    peer.apiCheckedAt = checkedAt;
+    store.save();
     res.status(502).json({ reachable: false, error: `Peer responded with HTTP ${resp.status}.` });
   } catch (err) {
+    const peer = store.get().peerServers.find((p) => p.id === req.params.id);
+    if (peer) {
+      peer.apiAvailable = false;
+      peer.gpoApiAvailable = false;
+      peer.apiCheckedAt = new Date().toISOString();
+      store.save();
+    }
     res.status(502).json({ reachable: false, error: err instanceof Error ? err.message : 'Unable to reach peer server.' });
   }
 });
@@ -7137,6 +7186,12 @@ app.post('/api/peers/:id/auth', requireAuth, async (req: AuthedRequest, res) => 
     });
     const parsed = resp.contentType.includes('application/json') ? JSON.parse(resp.bodyText || '{}') : {};
     if (resp.status < 200 || resp.status >= 300 || !parsed?.token) {
+      if (resp.status === 404) {
+        peer.apiAvailable = false;
+        peer.gpoApiAvailable = false;
+        peer.apiCheckedAt = new Date().toISOString();
+        store.save();
+      }
       res.status(resp.status === 403 ? 403 : 401).json({
         error: parsed?.error || 'Peer server rejected your credentials.',
       });
@@ -7145,6 +7200,8 @@ app.post('/api/peers/:id/auth', requireAuth, async (req: AuthedRequest, res) => 
 
     const checkedAt = new Date().toISOString();
     peer.lastSeenAt = checkedAt;
+    peer.apiAvailable = true;
+    peer.apiCheckedAt = checkedAt;
     store.save();
     peerSessions.set(peerSessionKey(req.authToken, peer.id), {
       token: String(parsed.token),
@@ -7469,8 +7526,30 @@ app.all('/api/peers/:id/proxy/*splat', requireAuth, async (req: AuthedRequest, r
       return;
     }
 
+    const isGpoPath = cleanedSubPath === 'ad/gpos' || cleanedSubPath.startsWith('ad/gpos/');
+    if (isGpoPath) {
+      const checkedAt = new Date().toISOString();
+      if (resp.status === 404) {
+        peer.gpoApiAvailable = false;
+        peer.apiCheckedAt = checkedAt;
+        store.save();
+      } else if (resp.status >= 200 && resp.status < 300) {
+        peer.gpoApiAvailable = true;
+        peer.apiAvailable = true;
+        peer.apiCheckedAt = checkedAt;
+        store.save();
+      }
+    }
+
     res.status(resp.status).type(resp.contentType).send(resp.bodyText);
   } catch (err) {
+    const peer = store.get().peerServers.find((p) => p.id === req.params.id);
+    if (peer) {
+      peer.apiAvailable = false;
+      peer.gpoApiAvailable = false;
+      peer.apiCheckedAt = new Date().toISOString();
+      store.save();
+    }
     res.status(502).json({ error: err instanceof Error ? err.message : 'Peer proxy request failed.' });
   }
 });
@@ -7851,8 +7930,12 @@ app.get('/api/system/updates/fleet', requireAuth, async (req: AuthedRequest, res
         }
 
         try {
+          const checkedAt = new Date().toISOString();
           const statusResp = await peerHttpRequest(peer, '/api/system/status', { method: 'GET', timeoutMs: 6000 });
           if (statusResp.status < 200 || statusResp.status >= 300) {
+            peer.apiAvailable = false;
+            peer.gpoApiAvailable = false;
+            peer.apiCheckedAt = checkedAt;
             return {
               serverId: peer.id,
               name: peer.name,
@@ -7872,7 +7955,9 @@ app.get('/api/system/updates/fleet', requireAuth, async (req: AuthedRequest, res
           const peerStatus = JSON.parse(statusResp.bodyText || '{}') as SystemStatus;
           peer.roleHint = peerStatus.role || peer.roleHint;
           peer.realmHint = peerStatus.realm || peer.realmHint;
-          peer.lastSeenAt = new Date().toISOString();
+          peer.lastSeenAt = checkedAt;
+          peer.apiAvailable = true;
+          peer.apiCheckedAt = checkedAt;
 
           const authRes = await ensurePeerSession(localToken, peer);
           let installState: FleetUpdateServerStatus['installState'] = 'idle';
@@ -7910,6 +7995,9 @@ app.get('/api/system/updates/fleet', requireAuth, async (req: AuthedRequest, res
             error: null,
           };
         } catch (err) {
+          peer.apiAvailable = false;
+          peer.gpoApiAvailable = false;
+          peer.apiCheckedAt = new Date().toISOString();
           return {
             serverId: peer.id,
             name: peer.name,
