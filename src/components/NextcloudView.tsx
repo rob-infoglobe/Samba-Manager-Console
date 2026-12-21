@@ -1,8 +1,11 @@
-import React, { useCallback, useEffect, useMemo, useState } from 'react';
+import React, { useCallback, useEffect, useMemo, useRef, useState } from 'react';
 import {
+  AlertCircle,
+  CheckCircle2,
   ChevronDown,
   ChevronRight,
   Cloud,
+  Loader2,
   Plus,
   RefreshCw,
   Settings,
@@ -15,13 +18,14 @@ import type {
   AuthUser,
   NextcloudExternalMount,
   NextcloudMountOptions,
+  NextcloudProgressEvent,
   NextcloudReconciledShare,
   NextcloudServer,
   NextcloudShareSyncItemResult,
   NextcloudSharesOverviewResponse,
 } from '../types.ts';
 import type { PeerWithSession } from './SettingsView.tsx';
-import { apiFetch, formatDateTime } from '../api.ts';
+import { apiFetch, apiFetchNdjsonStream, formatDateTime } from '../api.ts';
 import {
   Button,
   ConfirmModal,
@@ -36,6 +40,37 @@ import {
 import { TableSearchInput } from './TableControls.tsx';
 
 type SyncStatusFilter = 'all' | 'active' | 'out_of_sync' | 'not_synced';
+
+interface LiveProgressStep {
+  id: string;
+  timestamp: string;
+  message: string;
+  detail?: string;
+  status: 'info' | 'ok' | 'error';
+}
+
+interface LiveOperationProgress {
+  kind: 'refresh' | 'sync' | 'delete';
+  title: string;
+  startedAt: number;
+  currentMessage: string;
+  currentDetail?: string;
+  percent: number;
+  completed?: number;
+  total?: number;
+  steps: LiveProgressStep[];
+}
+
+function formatStepClock(iso: string): string {
+  const d = new Date(iso);
+  if (Number.isNaN(d.getTime())) return '';
+  return d.toLocaleTimeString('en-US', {
+    hour12: false,
+    hour: '2-digit',
+    minute: '2-digit',
+    second: '2-digit',
+  });
+}
 
 export function NextcloudView({
   user,
@@ -101,6 +136,31 @@ export function NextcloudView({
   });
   const [savingConfig, setSavingConfig] = useState(false);
 
+  // Live behind-the-scenes progress state
+  const [liveProgress, setLiveProgress] = useState<LiveOperationProgress | null>(null);
+  const [elapsedMs, setElapsedMs] = useState(0);
+  const progressLogRef = useRef<HTMLDivElement | null>(null);
+  const nextcloudServersRef = useRef(nextcloudServers);
+  nextcloudServersRef.current = nextcloudServers;
+
+  useEffect(() => {
+    if (!liveProgress) {
+      setElapsedMs(0);
+      return;
+    }
+    setElapsedMs(Math.max(0, Date.now() - liveProgress.startedAt));
+    const timer = window.setInterval(() => {
+      setElapsedMs(Math.max(0, Date.now() - liveProgress.startedAt));
+    }, 200);
+    return () => window.clearInterval(timer);
+  }, [liveProgress?.startedAt, Boolean(liveProgress)]);
+
+  useEffect(() => {
+    if (progressLogRef.current) {
+      progressLogRef.current.scrollTop = progressLogRef.current.scrollHeight;
+    }
+  }, [liveProgress?.steps.length]);
+
   useEffect(() => {
     if (nextcloudServers.length === 0) {
       setSelectedServerId('');
@@ -124,15 +184,68 @@ export function NextcloudView({
 
   const loadOverview = useCallback(async (serverId: string) => {
     if (!serverId) return;
+    const serverName =
+      nextcloudServersRef.current.find((s) => s.id === serverId)?.name || 'Nextcloud';
+    const startedAt = Date.now();
     setLoading(true);
     setError(null);
+    setLiveProgress({
+      kind: 'refresh',
+      title: `Refreshing shares for ${serverName}`,
+      startedAt,
+      currentMessage: 'Starting share discovery and Nextcloud SSH check...',
+      percent: 5,
+      steps: [],
+    });
+
+    let completedOverview: NextcloudSharesOverviewResponse | null = null;
+    let streamError: string | null = null;
+
     try {
-      const data = await apiFetch<NextcloudSharesOverviewResponse>(
-        `/api/nextcloud/servers/${encodeURIComponent(serverId)}/shares`
+      await apiFetchNdjsonStream<NextcloudProgressEvent>(
+        `/api/nextcloud/servers/${encodeURIComponent(serverId)}/shares?stream=1`,
+        { method: 'GET' },
+        (ev) => {
+          if (ev.type === 'progress') {
+            setLiveProgress((prev) =>
+              prev
+                ? {
+                    ...prev,
+                    currentMessage: ev.message,
+                    currentDetail: ev.detail,
+                    percent: typeof ev.percent === 'number' ? ev.percent : prev.percent,
+                    steps: [
+                      ...prev.steps,
+                      {
+                        id: `${ev.timestamp}-${prev.steps.length}`,
+                        timestamp: ev.timestamp,
+                        message: ev.message,
+                        detail: ev.detail,
+                        status: 'info',
+                      },
+                    ],
+                  }
+                : prev
+            );
+          } else if (ev.type === 'complete' && ev.overview) {
+            completedOverview = ev.overview;
+          } else if (ev.type === 'error') {
+            streamError = ev.error || ev.message || 'Unable to load Nextcloud share status.';
+          }
+        }
       );
-      setOverview(data);
+
+      if (streamError) {
+        throw new Error(streamError);
+      }
+      if (!completedOverview) {
+        throw new Error('Nextcloud server returned an incomplete response.');
+      }
+
+      const finalOverview: NextcloudSharesOverviewResponse = completedOverview;
+      setOverview(finalOverview);
       setSelectedKeys((prev) => {
-        const valid = new Set(data.shares.map((s) => s.shareKey));
+        const valid = new Set(finalOverview.shares.map((s) => s.shareKey));
         const next = new Set<string>();
         for (const k of prev) {
           if (valid.has(k)) next.add(k);
@@ -143,6 +256,7 @@ export function NextcloudView({
       setError(err instanceof Error ? err.message : 'Unable to load Nextcloud share status.');
     } finally {
       setLoading(false);
+      setLiveProgress((prev) => (prev?.kind === 'refresh' ? null : prev));
     }
   }, []);
 
@@ -219,31 +333,127 @@ export function NextcloudView({
     singleKey?: string
   ) => {
     if (!selectedServerId) return;
+    const shareKeys = explicitKeys ?? Array.from(selectedKeys);
+    const serverName =
+      nextcloudServers.find((s) => s.id === selectedServerId)?.name || 'Nextcloud';
+    const syncTitle =
+      mode === 'all'
+        ? `Syncing all Samba shares to ${serverName}`
+        : shareKeys.length === 1
+          ? `Syncing share to ${serverName}`
+          : `Syncing ${shareKeys.length} selected shares to ${serverName}`;
+
     setError(null);
+    setLastSyncResults(null);
     if (singleKey) setSyncingKey(singleKey);
     else setSyncing(true);
+
+    setLiveProgress({
+      kind: 'sync',
+      title: syncTitle,
+      startedAt: Date.now(),
+      currentMessage: 'Preparing synchronization and checking current Nextcloud mounts...',
+      percent: 4,
+      total: mode === 'selected' ? shareKeys.length : undefined,
+      completed: 0,
+      steps: [],
+    });
+
+    let completedPayload: {
+      results: NextcloudShareSyncItemResult[];
+      overview: NextcloudSharesOverviewResponse;
+    } | null = null;
+    let streamError: string | null = null;
+
     try {
-      const shareKeys = explicitKeys ?? Array.from(selectedKeys);
-      const res = await apiFetch<{
-        ok: boolean;
+      await apiFetchNdjsonStream<NextcloudProgressEvent>(
+        `/api/nextcloud/servers/${encodeURIComponent(selectedServerId)}/sync?stream=1`,
+        {
+          method: 'POST',
+          body: JSON.stringify({
+            mode,
+            shareKeys: mode === 'selected' ? shareKeys : undefined,
+            includeSystemShares: showSystemShares,
+          }),
+        },
+        (ev) => {
+          if (ev.type === 'progress') {
+            setLiveProgress((prev) =>
+              prev
+                ? {
+                    ...prev,
+                    currentMessage: ev.message,
+                    currentDetail: ev.detail,
+                    percent: typeof ev.percent === 'number' ? ev.percent : prev.percent,
+                    completed: ev.completed ?? prev.completed,
+                    total: ev.total ?? prev.total,
+                    steps: [
+                      ...prev.steps,
+                      {
+                        id: `${ev.timestamp}-${prev.steps.length}`,
+                        timestamp: ev.timestamp,
+                        message: ev.message,
+                        detail: ev.detail,
+                        status: 'info',
+                      },
+                    ],
+                  }
+                : prev
+            );
+          } else if (ev.type === 'item_result') {
+            const ok = ev.itemResult ? ev.itemResult.ok : true;
+            setLiveProgress((prev) =>
+              prev
+                ? {
+                    ...prev,
+                    currentMessage: ev.message,
+                    currentDetail: ev.detail,
+                    percent: typeof ev.percent === 'number' ? ev.percent : prev.percent,
+                    completed: ev.completed ?? prev.completed,
+                    total: ev.total ?? prev.total,
+                    steps: [
+                      ...prev.steps,
+                      {
+                        id: `${ev.timestamp}-${prev.steps.length}`,
+                        timestamp: ev.timestamp,
+                        message: ev.message,
+                        detail: ev.detail,
+                        status: ok ? 'ok' : 'error',
+                      },
+                    ],
+                  }
+                : prev
+            );
+          } else if (ev.type === 'complete' && ev.overview && ev.results) {
+            completedPayload = {
+              overview: ev.overview,
+              results: ev.results,
+            };
+          } else if (ev.type === 'error') {
+            streamError = ev.error || ev.message || 'Nextcloud synchronization failed.';
+          }
+        }
+      );
+
+      if (streamError) {
+        throw new Error(streamError);
+      }
+      if (!completedPayload) {
+        throw new Error('Synchronization stream ended before completing.');
+      }
+
+      const finalPayload: {
         results: NextcloudShareSyncItemResult[];
         overview: NextcloudSharesOverviewResponse;
-      }>(`/api/nextcloud/servers/${encodeURIComponent(selectedServerId)}/sync`, {
-        method: 'POST',
-        body: JSON.stringify({
-          mode,
-          shareKeys: mode === 'selected' ? shareKeys : undefined,
-          includeSystemShares: showSystemShares,
-        }),
-      });
-      setOverview(res.overview);
-      setLastSyncResults(res.results);
+      } = completedPayload;
+      setOverview(finalPayload.overview);
+      setLastSyncResults(finalPayload.results);
       if (mode === 'selected' && !singleKey) {
         setSelectedKeys(new Set());
       }
-      const created = res.results.filter((r) => r.action === 'created').length;
-      const updated = res.results.filter((r) => r.action === 'updated').length;
-      const failed = res.results.filter((r) => !r.ok).length;
+      const created = finalPayload.results.filter((r) => r.action === 'created').length;
+      const updated = finalPayload.results.filter((r) => r.action === 'updated').length;
+      const failed = finalPayload.results.filter((r) => !r.ok).length;
       const parts: string[] = [];
       if (created > 0) parts.push(`${created} created`);
       if (updated > 0) parts.push(`${updated} updated`);
@@ -255,31 +465,78 @@ export function NextcloudView({
     } finally {
       if (singleKey) setSyncingKey(null);
       else setSyncing(false);
+      setLiveProgress((prev) => (prev?.kind === 'sync' ? null : prev));
     }
   };
 
   const handleConfirmDeleteMount = async () => {
     if (!deleteTarget || !selectedServerId) return;
     const target = deleteTarget;
+    const serverName =
+      nextcloudServers.find((s) => s.id === selectedServerId)?.name || 'Nextcloud';
     setDeletingMount(true);
+    setDeleteTarget(null);
     setError(null);
+    setLiveProgress({
+      kind: 'delete',
+      title: `Removing "${target.label}" (Mount ID ${target.mountId}) from ${serverName}`,
+      startedAt: Date.now(),
+      currentMessage: `Connecting to ${serverName} over SSH...`,
+      percent: 15,
+      steps: [],
+    });
+
+    let completedOverview: NextcloudSharesOverviewResponse | null = null;
+    let streamError: string | null = null;
+
     try {
-      const res = await apiFetch<{
-        ok: boolean;
-        deletedMountId: number;
-        overview: NextcloudSharesOverviewResponse;
-      }>(
-        `/api/nextcloud/servers/${encodeURIComponent(selectedServerId)}/mounts/${target.mountId}`,
-        { method: 'DELETE' }
+      await apiFetchNdjsonStream<NextcloudProgressEvent>(
+        `/api/nextcloud/servers/${encodeURIComponent(selectedServerId)}/mounts/${target.mountId}?stream=1`,
+        { method: 'DELETE' },
+        (ev) => {
+          if (ev.type === 'progress') {
+            setLiveProgress((prev) =>
+              prev
+                ? {
+                    ...prev,
+                    currentMessage: ev.message,
+                    currentDetail: ev.detail,
+                    percent: typeof ev.percent === 'number' ? ev.percent : prev.percent,
+                    steps: [
+                      ...prev.steps,
+                      {
+                        id: `${ev.timestamp}-${prev.steps.length}`,
+                        timestamp: ev.timestamp,
+                        message: ev.message,
+                        detail: ev.detail,
+                        status: 'info',
+                      },
+                    ],
+                  }
+                : prev
+            );
+          } else if (ev.type === 'complete' && ev.overview) {
+            completedOverview = ev.overview;
+          } else if (ev.type === 'error') {
+            streamError = ev.error || ev.message || 'Failed to remove mount from Nextcloud.';
+          }
+        }
       );
-      setOverview(res.overview);
-      setDeleteTarget(null);
+
+      if (streamError) {
+        throw new Error(streamError);
+      }
+      if (!completedOverview) {
+        throw new Error('Delete stream ended before completing.');
+      }
+
+      setOverview(completedOverview);
       onNotify(`Removed "${target.label}" (Mount ID ${target.mountId}) from Nextcloud.`);
     } catch (err) {
       setError(err instanceof Error ? err.message : 'Failed to remove mount from Nextcloud.');
-      setDeleteTarget(null);
     } finally {
       setDeletingMount(false);
+      setLiveProgress((prev) => (prev?.kind === 'delete' ? null : prev));
     }
   };
 
@@ -506,17 +763,24 @@ export function NextcloudView({
             variant="secondary"
             size="sm"
             onClick={() => void loadOverview(selectedServerId)}
-            disabled={loading || syncing}
+            disabled={loading || syncing || Boolean(syncingKey) || deletingMount}
           >
             <RefreshCw className={`h-3.5 w-3.5 ${loading ? 'animate-spin' : ''}`} />
-            Refresh
+            {loading ? 'Refreshing...' : 'Refresh'}
           </Button>
           {canManageShares ? (
             <>
               <Button
                 variant="secondary"
                 size="sm"
-                disabled={syncing || !overview?.reachable || selectedKeys.size === 0}
+                disabled={
+                  loading ||
+                  syncing ||
+                  Boolean(syncingKey) ||
+                  deletingMount ||
+                  !overview?.reachable ||
+                  selectedKeys.size === 0
+                }
                 onClick={() => void handleSync('selected')}
               >
                 Sync Selected ({selectedKeys.size})
@@ -524,7 +788,15 @@ export function NextcloudView({
               <Button
                 variant="primary"
                 size="sm"
-                disabled={syncing || !overview?.reachable || !overview || overview.shares.length === 0}
+                disabled={
+                  loading ||
+                  syncing ||
+                  Boolean(syncingKey) ||
+                  deletingMount ||
+                  !overview?.reachable ||
+                  !overview ||
+                  overview.shares.length === 0
+                }
                 onClick={() => void handleSync('all')}
               >
                 <Cloud className="h-3.5 w-3.5" />
@@ -534,6 +806,92 @@ export function NextcloudView({
           ) : null}
         </div>
       </div>
+
+      {/* Live Behind-the-Scenes Progress Indicator */}
+      {liveProgress ? (
+        <section
+          aria-live="polite"
+          className="rounded-lg border border-[#BFDBFE] bg-white overflow-hidden"
+        >
+          <div className="flex flex-wrap items-center justify-between gap-2 border-b border-[#E2E8F0] bg-[#F8FAFC] px-5 py-3">
+            <div className="flex items-center gap-2.5 min-w-0">
+              <Loader2 className="h-4 w-4 text-[#0066CC] animate-spin shrink-0" />
+              <p className="text-xs font-semibold text-[#0F172A] truncate">
+                {liveProgress.title}
+              </p>
+            </div>
+            <div className="flex items-center gap-3 font-mono text-xs text-[#475569] tabular-nums shrink-0">
+              {typeof liveProgress.total === 'number' && liveProgress.total > 0 ? (
+                <span>
+                  {liveProgress.completed ?? 0} / {liveProgress.total} shares
+                </span>
+              ) : null}
+              <span className="font-semibold text-[#0066CC]">
+                {Math.max(0, Math.min(100, Math.round(liveProgress.percent)))}%
+              </span>
+              <span className="text-[#64748B]">{(elapsedMs / 1000).toFixed(1)}s</span>
+            </div>
+          </div>
+
+          <div className="h-1.5 w-full bg-[#E2E8F0] overflow-hidden">
+            <div
+              className="h-full bg-[#0066CC] transition-all duration-300 ease-out"
+              style={{
+                width: `${Math.max(5, Math.min(100, Math.round(liveProgress.percent)))}%`,
+              }}
+            />
+          </div>
+
+          <div className="px-5 py-3 bg-white border-b border-[#F1F5F9]">
+            <p className="text-xs font-medium text-[#0F172A]">{liveProgress.currentMessage}</p>
+            {liveProgress.currentDetail ? (
+              <p className="mt-0.5 font-mono text-[11px] text-[#64748B] truncate">
+                {liveProgress.currentDetail}
+              </p>
+            ) : null}
+          </div>
+
+          {liveProgress.steps.length > 0 ? (
+            <div
+              ref={progressLogRef}
+              className="max-h-44 overflow-y-auto divide-y divide-[#F1F5F9] bg-[#F9FAFB]/60 text-xs"
+            >
+              {liveProgress.steps.map((step) => (
+                <div key={step.id} className="flex items-start gap-2.5 px-5 py-2">
+                  {step.status === 'ok' ? (
+                    <CheckCircle2 className="h-3.5 w-3.5 text-[#15803D] mt-0.5 shrink-0" />
+                  ) : step.status === 'error' ? (
+                    <AlertCircle className="h-3.5 w-3.5 text-[#B91C1C] mt-0.5 shrink-0" />
+                  ) : (
+                    <span className="mt-1.5 h-1.5 w-1.5 rounded-full bg-[#94A3B8] shrink-0" />
+                  )}
+                  <div className="min-w-0 flex-1">
+                    <p
+                      className={
+                        step.status === 'error'
+                          ? 'text-[#B91C1C]'
+                          : step.status === 'ok'
+                            ? 'text-[#0F172A]'
+                            : 'text-[#475569]'
+                      }
+                    >
+                      {step.message}
+                    </p>
+                    {step.detail ? (
+                      <p className="mt-0.5 font-mono text-[11px] text-[#64748B] break-all">
+                        {step.detail}
+                      </p>
+                    ) : null}
+                  </div>
+                  <span className="font-mono text-[11px] text-[#94A3B8] tabular-nums shrink-0">
+                    {formatStepClock(step.timestamp)}
+                  </span>
+                </div>
+              ))}
+            </div>
+          ) : null}
+        </section>
+      ) : null}
 
       {error ? (
         <NoticeBanner tone="error" onDismiss={() => setError(null)}>
@@ -891,7 +1249,14 @@ export function NextcloudView({
                             <Button
                               variant={share.status === 'active' ? 'secondary' : 'primary'}
                               size="sm"
-                              disabled={isBusy || syncing || !overview?.reachable}
+                              disabled={
+                                isBusy ||
+                                loading ||
+                                syncing ||
+                                Boolean(syncingKey) ||
+                                deletingMount ||
+                                !overview?.reachable
+                              }
                               onClick={() =>
                                 void handleSync('selected', [share.shareKey], share.shareKey)
                               }
@@ -907,7 +1272,13 @@ export function NextcloudView({
                             <Button
                               variant="danger"
                               size="sm"
-                              disabled={deletingMount || !overview?.reachable}
+                              disabled={
+                                loading ||
+                                syncing ||
+                                Boolean(syncingKey) ||
+                                deletingMount ||
+                                !overview?.reachable
+                              }
                               onClick={() =>
                                 setDeleteTarget({
                                   mountId: share.mountId!,

@@ -975,3 +975,21 @@ export interface NextcloudSharesOverviewResponse {
   };
 }
 
+export interface NextcloudProgressEvent {
+  type: 'progress' | 'item_result' | 'complete' | 'error';
+  stage?: string;
+  message: string;
+  detail?: string;
+  completed?: number;
+  total?: number;
+  percent?: number;
+  timestamp: string;
+  itemResult?: NextcloudShareSyncItemResult;
+  overview?: NextcloudSharesOverviewResponse;
+  results?: NextcloudShareSyncItemResult[];
+  deletedMountId?: number;
+  ok?: boolean;
+  error?: string;
+}
+
+

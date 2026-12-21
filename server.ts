@@ -47,6 +47,7 @@ import type {
   FsBrowseEntry,
   FsBrowseResponse,
   AppUpdateSettings,
+  NextcloudProgressEvent,
   NextcloudServer,
   NextcloudShareOverride,
   NextcloudShareSyncItemResult,
@@ -7786,14 +7787,71 @@ function canManageNextcloud(user: AuthUser): boolean {
   return user.role === 'root' || user.capabilities.manageDomain || user.capabilities.editConfig;
 }
 
+function wantsNdjsonStream(req: Request): boolean {
+  const accept = String(req.headers.accept || '').toLowerCase();
+  return req.query.stream === '1' || req.query.stream === 'true' || accept.includes('application/x-ndjson');
+}
+
+function initNdjsonStream(res: Response): void {
+  res.status(200);
+  res.setHeader('Content-Type', 'application/x-ndjson; charset=utf-8');
+  res.setHeader('Cache-Control', 'no-store, no-cache, must-revalidate, proxy-revalidate');
+  res.setHeader('X-Accel-Buffering', 'no');
+  if (typeof res.flushHeaders === 'function') {
+    res.flushHeaders();
+  }
+}
+
+function writeNdjsonEvent(res: Response, event: NextcloudProgressEvent): void {
+  if (res.writableEnded) return;
+  res.write(`${JSON.stringify(event)}\n`);
+  const maybeFlush = (res as Response & { flush?: () => void }).flush;
+  if (typeof maybeFlush === 'function') {
+    maybeFlush.call(res);
+  }
+}
+
+type NextcloudOverviewProgressFn = (update: {
+  stage: string;
+  message: string;
+  detail?: string;
+  percent: number;
+}) => void;
+
 async function buildNextcloudOverviewForServer(
   ncServer: NextcloudServer,
-  localToken: string
+  localToken: string,
+  onProgress?: NextcloudOverviewProgressFn
 ): Promise<NextcloudSharesOverviewResponse> {
+  const peerCount = store.get().peerServers.length;
+  onProgress?.({
+    stage: 'discover_shares',
+    message:
+      peerCount > 0
+        ? `Discovering Samba shares on local server and ${peerCount} peer server${peerCount === 1 ? '' : 's'}...`
+        : 'Discovering Samba shares on local server...',
+    percent: 12,
+  });
+
   const fleet = await collectFleetShares(localToken);
   const system = fleet.system;
+  const okServers = fleet.servers.filter((s) => s.status === 'ok').length;
+  onProgress?.({
+    stage: 'shares_discovered',
+    message: `Discovered ${fleet.shares.length} Samba share${fleet.shares.length === 1 ? '' : 's'} across ${okServers} server${okServers === 1 ? '' : 's'}.`,
+    detail: fleet.servers.map((s) => `${s.name} (${s.shareCount})`).join(' · '),
+    percent: 34,
+  });
+
   const isLiveAd = system.mode === 'live' && system.role !== 'standalone';
   let adGroups: AdGroup[] = [];
+  if (isLiveAd) {
+    onProgress?.({
+      stage: 'load_ad_groups',
+      message: 'Loading Active Directory groups for share permission matching...',
+      percent: 45,
+    });
+  }
   try {
     adGroups = isLiveAd
       ? await readLiveAdGroups({
@@ -7807,12 +7865,28 @@ async function buildNextcloudOverviewForServer(
     adGroups = store.get().adGroups;
   }
 
+  onProgress?.({
+    stage: 'query_nextcloud',
+    message: `Connecting to ${ncServer.name} (${ncServer.sshHost}) over SSH...`,
+    detail: `docker exec -u www-data ${ncServer.containerName} php occ files_external:list --output=json`,
+    percent: 60,
+  });
+
   const listRes = await invokeNextcloudWrapper(ncServer, { action: 'list' }, system.mode, store);
   const liveMounts = listRes.ok && listRes.mounts ? listRes.mounts : [];
   if (listRes.hostKeyFingerprint && listRes.hostKeyFingerprint !== ncServer.hostKeyFingerprint) {
     ncServer.hostKeyFingerprint = listRes.hostKeyFingerprint;
     store.save();
   }
+
+  onProgress?.({
+    stage: 'reconcile',
+    message: listRes.ok
+      ? `Found ${liveMounts.length} Nextcloud external mount${liveMounts.length === 1 ? '' : 's'}; matching against Samba shares...`
+      : `Nextcloud SSH check failed (${listRes.error || 'unreachable'}).`,
+    detail: listRes.ok ? `SSH completed in ${listRes.durationMs}ms` : undefined,
+    percent: 88,
+  });
 
   const reconciled = reconcileSharesWithNextcloud({
     ncServer,
@@ -8218,6 +8292,7 @@ app.post('/api/nextcloud/servers/:id/test', requireAuth, async (req: AuthedReque
 });
 
 app.get('/api/nextcloud/servers/:id/shares', requireAuth, async (req: AuthedRequest, res) => {
+  const streaming = wantsNdjsonStream(req);
   try {
     const id = String(req.params.id || '').trim();
     if (!isValidNextcloudServerId(id)) {
@@ -8229,9 +8304,45 @@ app.get('/api/nextcloud/servers/:id/shares', requireAuth, async (req: AuthedRequ
       res.status(404).json({ error: 'Nextcloud server not found.' });
       return;
     }
+
+    if (streaming) {
+      initNdjsonStream(res);
+      const overview = await buildNextcloudOverviewForServer(server, req.authToken!, (u) => {
+        writeNdjsonEvent(res, {
+          type: 'progress',
+          stage: u.stage,
+          message: u.message,
+          detail: u.detail,
+          percent: u.percent,
+          timestamp: new Date().toISOString(),
+        });
+      });
+      writeNdjsonEvent(res, {
+        type: 'complete',
+        stage: 'done',
+        message: `Loaded ${overview.summary.total} share${overview.summary.total === 1 ? '' : 's'} (${overview.summary.active} active, ${overview.summary.outOfSync} out of sync).`,
+        percent: 100,
+        overview,
+        ok: true,
+        timestamp: new Date().toISOString(),
+      });
+      res.end();
+      return;
+    }
+
     const overview = await buildNextcloudOverviewForServer(server, req.authToken!);
     res.json(overview);
   } catch (err) {
+    if (streaming && res.headersSent) {
+      writeNdjsonEvent(res, {
+        type: 'error',
+        message: err instanceof Error ? err.message : 'Unable to load Nextcloud share status.',
+        error: err instanceof Error ? err.message : 'Unable to load Nextcloud share status.',
+        timestamp: new Date().toISOString(),
+      });
+      res.end();
+      return;
+    }
     sendError(res, err, 500);
   }
 });
@@ -8384,6 +8495,12 @@ app.post(
   requireAuth,
   requireCapability('manageShares'),
   async (req: AuthedRequest, res) => {
+    const streaming = wantsNdjsonStream(req);
+    const emit = (event: Omit<NextcloudProgressEvent, 'timestamp'>) => {
+      if (!streaming) return;
+      writeNdjsonEvent(res, { ...event, timestamp: new Date().toISOString() });
+    };
+
     try {
       const id = String(req.params.id || '').trim();
       if (!isValidNextcloudServerId(id)) {
@@ -8406,11 +8523,34 @@ app.post(
         Array.isArray(body.shareKeys) ? body.shareKeys.map((k) => String(k).trim()) : []
       );
 
-      const initialOverview = await buildNextcloudOverviewForServer(server, req.authToken!);
+      if (streaming) {
+        initNdjsonStream(res);
+      }
+
+      const initialOverview = await buildNextcloudOverviewForServer(
+        server,
+        req.authToken!,
+        streaming
+          ? (u) =>
+              emit({
+                type: 'progress',
+                stage: `preflight_${u.stage}`,
+                message: u.message,
+                detail: u.detail,
+                percent: Math.min(20, Math.round(u.percent * 0.2)),
+              })
+          : undefined
+      );
+
       if (!initialOverview.reachable) {
-        res.status(502).json({
-          error: initialOverview.connectionError || `Unable to reach Nextcloud server "${server.name}".`,
-        });
+        const errMsg =
+          initialOverview.connectionError || `Unable to reach Nextcloud server "${server.name}".`;
+        if (streaming) {
+          emit({ type: 'error', message: errMsg, error: errMsg });
+          res.end();
+        } else {
+          res.status(502).json({ error: errMsg });
+        }
         return;
       }
 
@@ -8422,17 +8562,39 @@ app.post(
           : initialOverview.shares.filter((s) => requestedKeys.has(s.shareKey));
 
       if (targets.length === 0) {
-        res.status(400).json({ error: 'No matching shares selected to synchronize.' });
+        const errMsg = 'No matching shares selected to synchronize.';
+        if (streaming) {
+          emit({ type: 'error', message: errMsg, error: errMsg });
+          res.end();
+        } else {
+          res.status(400).json({ error: errMsg });
+        }
         return;
       }
+
+      emit({
+        type: 'progress',
+        stage: 'sync_plan',
+        message: `Synchronizing ${targets.length} share${targets.length === 1 ? '' : 's'} with ${server.name}...`,
+        completed: 0,
+        total: targets.length,
+        percent: 22,
+      });
 
       const { mode } = detectActiveMode();
       const results: NextcloudShareSyncItemResult[] = [];
 
-      for (const item of targets) {
+      for (let idx = 0; idx < targets.length; idx += 1) {
+        const item = targets[idx];
         const started = Date.now();
+        const shareDisplay = item.targetRoot
+          ? `${item.shareName}/${item.targetRoot}`
+          : item.shareName;
+        const stepStartPct = 22 + Math.round((idx / targets.length) * 66);
+        const stepDonePct = 22 + Math.round(((idx + 1) / targets.length) * 66);
+
         if (item.status === 'active' && item.liveMount && syncMode === 'all') {
-          results.push({
+          const unchangedResult: NextcloudShareSyncItemResult = {
             shareKey: item.shareKey,
             shareName: item.shareName,
             targetMountPoint: item.targetMountPoint,
@@ -8443,6 +8605,16 @@ app.post(
             mountId: item.mountId,
             message: `Already up to date (Mount ID ${item.mountId})`,
             operations: [],
+          };
+          results.push(unchangedResult);
+          emit({
+            type: 'item_result',
+            stage: 'sync_item',
+            message: `Skipped "${shareDisplay}" — already up to date (Mount ID ${item.mountId})`,
+            completed: idx + 1,
+            total: targets.length,
+            percent: stepDonePct,
+            itemResult: unchangedResult,
           });
           continue;
         }
@@ -8459,6 +8631,25 @@ app.post(
                 item.liveMount.domain.trim().toLowerCase() !==
                   item.targetSmbDomain.trim().toLowerCase()))
         );
+
+        const targetPathPreview = `//${item.targetSmbHost}/${item.shareName}${item.targetRoot ? `/${item.targetRoot}` : ''}`;
+        const pendingDetails: string[] = [targetPathPreview];
+        if (configChanged) pendingDetails.push('updating SMB target');
+        if (addGroups.length > 0) pendingDetails.push(`+${addGroups.join(', ')}`);
+        if (removeGroups.length > 0) pendingDetails.push(`-${removeGroups.join(', ')}`);
+
+        emit({
+          type: 'progress',
+          stage: 'sync_item',
+          message:
+            item.mountId === null
+              ? `Creating Nextcloud mount "/${item.targetMountPoint}" for ${shareDisplay} (${idx + 1}/${targets.length})...`
+              : `Updating Mount ID ${item.mountId} ("/${item.targetMountPoint}") for ${shareDisplay} (${idx + 1}/${targets.length})...`,
+          detail: pendingDetails.join(' · '),
+          completed: idx,
+          total: targets.length,
+          percent: stepStartPct,
+        });
 
         const execRes = await invokeNextcloudWrapper(
           server,
@@ -8485,7 +8676,7 @@ app.post(
             ? 'created'
             : 'updated';
 
-        results.push({
+        const itemResult: NextcloudShareSyncItemResult = {
           shareKey: item.shareKey,
           shareName: item.shareName,
           targetMountPoint: item.targetMountPoint,
@@ -8500,6 +8691,20 @@ app.post(
               : `Updated Nextcloud mount (ID ${execRes.mountId ?? item.mountId})`
             : execRes.error || 'Sync failed.',
           operations: execRes.operations || [],
+        };
+        results.push(itemResult);
+
+        emit({
+          type: 'item_result',
+          stage: 'sync_item',
+          message: execRes.ok
+            ? `${actionLabel === 'created' ? 'Created' : 'Updated'} "/${item.targetMountPoint}" (${shareDisplay}) in ${Date.now() - started}ms`
+            : `Failed "${shareDisplay}": ${execRes.error || 'Sync failed.'}`,
+          detail: (execRes.operations || []).join(' · ') || undefined,
+          completed: idx + 1,
+          total: targets.length,
+          percent: stepDonePct,
+          itemResult,
         });
 
         const shareRef = item.targetRoot
@@ -8522,13 +8727,46 @@ app.post(
         });
       }
 
+      emit({
+        type: 'progress',
+        stage: 'verify_refresh',
+        message: `Refreshing mount list from ${server.name} to verify final state...`,
+        completed: targets.length,
+        total: targets.length,
+        percent: 92,
+      });
+
       const refreshedOverview = await buildNextcloudOverviewForServer(server, req.authToken!);
+      const allOk = results.every((r) => r.ok);
+
+      if (streaming) {
+        emit({
+          type: 'complete',
+          stage: 'done',
+          message: `Completed synchronization for ${results.length} share${results.length === 1 ? '' : 's'}.`,
+          completed: targets.length,
+          total: targets.length,
+          percent: 100,
+          ok: allOk,
+          results,
+          overview: refreshedOverview,
+        });
+        res.end();
+        return;
+      }
+
       res.json({
-        ok: results.every((r) => r.ok),
+        ok: allOk,
         results,
         overview: refreshedOverview,
       });
     } catch (err) {
+      if (streaming && res.headersSent) {
+        const errMsg = err instanceof Error ? err.message : 'Nextcloud synchronization failed.';
+        emit({ type: 'error', message: errMsg, error: errMsg });
+        res.end();
+        return;
+      }
       sendError(res, err, 500);
     }
   }
@@ -8539,6 +8777,12 @@ app.delete(
   requireAuth,
   requireCapability('manageShares'),
   async (req: AuthedRequest, res) => {
+    const streaming = wantsNdjsonStream(req);
+    const emit = (event: Omit<NextcloudProgressEvent, 'timestamp'>) => {
+      if (!streaming) return;
+      writeNdjsonEvent(res, { ...event, timestamp: new Date().toISOString() });
+    };
+
     try {
       const id = String(req.params.id || '').trim();
       const mountId = Number(req.params.mountId);
@@ -8554,6 +8798,17 @@ app.delete(
       if (!server) {
         res.status(404).json({ error: 'Nextcloud server not found.' });
         return;
+      }
+
+      if (streaming) {
+        initNdjsonStream(res);
+        emit({
+          type: 'progress',
+          stage: 'delete_mount',
+          message: `Connecting to ${server.name} (${server.sshHost}) to delete Mount ID ${mountId}...`,
+          detail: `php occ files_external:delete --yes ${mountId}`,
+          percent: 30,
+        });
       }
 
       const { mode } = detectActiveMode();
@@ -8580,7 +8835,13 @@ app.delete(
       });
 
       if (!execRes.ok) {
-        res.status(502).json({ error: execRes.error || `Failed to delete mount ID ${mountId}.` });
+        const errMsg = execRes.error || `Failed to delete mount ID ${mountId}.`;
+        if (streaming) {
+          emit({ type: 'error', message: errMsg, error: errMsg });
+          res.end();
+        } else {
+          res.status(502).json({ error: errMsg });
+        }
         return;
       }
 
@@ -8597,9 +8858,37 @@ app.delete(
         store.save();
       }
 
+      emit({
+        type: 'progress',
+        stage: 'verify_refresh',
+        message: `Removed Mount ID ${mountId}; refreshing mount list from ${server.name}...`,
+        percent: 75,
+      });
+
       const refreshedOverview = await buildNextcloudOverviewForServer(server, req.authToken!);
+
+      if (streaming) {
+        emit({
+          type: 'complete',
+          stage: 'done',
+          message: `Deleted Mount ID ${mountId} from ${server.name}.`,
+          percent: 100,
+          ok: true,
+          deletedMountId: mountId,
+          overview: refreshedOverview,
+        });
+        res.end();
+        return;
+      }
+
       res.json({ ok: true, deletedMountId: mountId, overview: refreshedOverview });
     } catch (err) {
+      if (streaming && res.headersSent) {
+        const errMsg = err instanceof Error ? err.message : 'Failed to remove mount from Nextcloud.';
+        emit({ type: 'error', message: errMsg, error: errMsg });
+        res.end();
+        return;
+      }
       sendError(res, err, 500);
     }
   }

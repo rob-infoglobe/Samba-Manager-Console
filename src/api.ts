@@ -159,6 +159,81 @@ export async function apiFetch<T>(url: string, options: RequestInit = {}): Promi
   return data as T;
 }
 
+export async function apiFetchNdjsonStream<T>(
+  url: string,
+  options: RequestInit = {},
+  onEvent: (event: T) => void
+): Promise<void> {
+  const effectiveUrl =
+    activePeer && url.startsWith('/api/') && !shouldStayLocal(url)
+      ? `/api/peers/${encodeURIComponent(activePeer.id)}/proxy/${url.slice('/api/'.length)}`
+      : url;
+
+  const headers = new Headers(options.headers || {});
+  if (options.body && !headers.has('Content-Type')) {
+    headers.set('Content-Type', 'application/json');
+  }
+  headers.set('Accept', 'application/x-ndjson');
+  if (memoryToken) {
+    headers.set('Authorization', `Bearer ${memoryToken}`);
+  }
+
+  const response = await fetch(effectiveUrl, { cache: 'no-store', ...options, headers });
+  const contentType = response.headers.get('content-type') || '';
+
+  if (!response.ok) {
+    const errData = contentType.includes('application/json') ? await response.json().catch(() => null) : null;
+    if (
+      response.status === 401 &&
+      memoryToken &&
+      !url.includes('/api/auth/login') &&
+      !url.includes('/api/auth/change-password')
+    ) {
+      memoryToken = null;
+      writeStoredToken(null);
+      if (onUnauthorizedHandler) onUnauthorizedHandler();
+    }
+    const message =
+      (errData && typeof errData.error === 'string' && errData.error) ||
+      `Request failed (${response.status})`;
+    throw new ApiError(message, response.status);
+  }
+
+  if (!response.body) {
+    const text = await response.text();
+    for (const line of text.split(/\r?\n/)) {
+      const trimmed = line.trim();
+      if (!trimmed) continue;
+      onEvent(JSON.parse(trimmed) as T);
+    }
+    return;
+  }
+
+  const reader = response.body.getReader();
+  const decoder = new TextDecoder();
+  let buffer = '';
+
+  while (true) {
+    const { value, done } = await reader.read();
+    if (done) break;
+    buffer += decoder.decode(value, { stream: true });
+    let newlineIdx = buffer.indexOf('\n');
+    while (newlineIdx >= 0) {
+      const line = buffer.slice(0, newlineIdx).trim();
+      buffer = buffer.slice(newlineIdx + 1);
+      if (line) {
+        onEvent(JSON.parse(line) as T);
+      }
+      newlineIdx = buffer.indexOf('\n');
+    }
+  }
+
+  const tail = (buffer + decoder.decode()).trim();
+  if (tail) {
+    onEvent(JSON.parse(tail) as T);
+  }
+}
+
 export function formatRoleLabel(role: string): string {
   if (role === 'ad_dc') return 'AD Domain Controller';
   if (role === 'member') return 'AD Member Server';
