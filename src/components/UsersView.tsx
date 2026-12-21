@@ -227,6 +227,23 @@ export function UsersView({
     );
   }, [sortedGroups, groupFilter]);
 
+  const groupedFilteredGroups = useMemo(() => {
+    const custom: AdGroup[] = [];
+    const defaultAd: AdGroup[] = [];
+    const builtIn: AdGroup[] = [];
+    for (const grp of filteredGroups) {
+      const cat = grp.category ?? (grp.builtIn ? 'builtin' : 'custom');
+      if (cat === 'default') defaultAd.push(grp);
+      else if (cat === 'builtin') builtIn.push(grp);
+      else custom.push(grp);
+    }
+    return [
+      { key: 'custom', title: 'Created Groups', items: custom },
+      { key: 'default', title: 'Default Active Directory Groups', items: defaultAd },
+      { key: 'builtin', title: 'Built-in Groups', items: builtIn },
+    ].filter((section) => section.items.length > 0);
+  }, [filteredGroups]);
+
   const formatGroupCategoryLabel = (grp: AdGroup | undefined): string => {
     if (!grp) return '';
     if (grp.category === 'default') return 'Default AD';
@@ -979,56 +996,67 @@ export function UsersView({
                       className={`${inputCls} text-xs py-1 max-w-[200px]`}
                     />
                   </div>
-                  <div className="rounded-md border border-[#E2E8F0] divide-y divide-[#E2E8F0] max-h-72 overflow-y-auto">
-                    {filteredGroups.length === 0 ? (
+                  <div className="rounded-md border border-[#E2E8F0] max-h-80 overflow-y-auto bg-white">
+                    {groupedFilteredGroups.length === 0 ? (
                       <p className="px-3.5 py-4 text-xs text-[#64748B] text-center">
                         No groups match your filter.
                       </p>
                     ) : (
-                      filteredGroups.map((grp) => {
-                        const checked = editing.memberOf.some(
-                          (m) => m.toLowerCase() === grp.samAccountName.toLowerCase()
-                        );
-                        const isPrimary = grp.samAccountName.toLowerCase() === editing.primaryGroup.toLowerCase();
-                        const catLabel = formatGroupCategoryLabel(grp);
-                        return (
-                          <label
-                            key={grp.id}
-                            className={`flex items-start gap-3 px-3.5 py-2.5 text-sm cursor-pointer ${
-                              checked ? 'bg-[#EBF4FF]/60 hover:bg-[#EBF4FF]' : 'hover:bg-[#F8FAFC]'
-                            }`}
-                          >
-                            <input
-                              type="checkbox"
-                              checked={checked}
-                              disabled={!canEdit || isPrimary}
-                              onChange={() => {
-                                const next = checked
-                                  ? editing.memberOf.filter(
-                                      (m) => m.toLowerCase() !== grp.samAccountName.toLowerCase()
-                                    )
-                                  : [...editing.memberOf, grp.samAccountName];
-                                setEditing({ ...editing, memberOf: next });
-                              }}
-                              className="mt-1 h-4 w-4 rounded border-[#CBD5E1] accent-[#0066CC]"
-                            />
-                            <div className="min-w-0 flex-1">
-                              <div className="flex items-center justify-between gap-2">
-                                <p className="font-medium text-[#0F172A] truncate">
-                                  {grp.samAccountName}
-                                  {isPrimary ? <span className="ml-2 text-xs text-[#64748B]">(primary)</span> : null}
-                                </p>
-                                <span className="text-[11px] text-[#64748B] whitespace-nowrap shrink-0">
-                                  {catLabel}
-                                </span>
-                              </div>
-                              <p className="text-xs text-[#64748B] truncate" title={grp.description ? undefined : grp.ouDn}>
-                                {grp.description || formatOuPath(grp.ouDn)}
-                              </p>
-                            </div>
-                          </label>
-                        );
-                      })
+                      groupedFilteredGroups.map((section, sectionIdx) => (
+                        <div
+                          key={section.key}
+                          className={sectionIdx > 0 ? 'border-t border-[#E2E8F0]' : undefined}
+                        >
+                          <div className="sticky top-0 z-10 flex items-center justify-between gap-2 border-b border-[#E2E8F0] bg-[#F9FAFB] px-3.5 py-2">
+                            <span className="text-[11px] font-semibold uppercase tracking-wider text-[#475569]">
+                              {section.title}
+                            </span>
+                            <span className="text-[11px] font-medium text-[#64748B] tabular-nums">
+                              {section.items.length}
+                            </span>
+                          </div>
+                          <div className="divide-y divide-[#E2E8F0]">
+                            {section.items.map((grp) => {
+                              const checked = editing.memberOf.some(
+                                (m) => m.toLowerCase() === grp.samAccountName.toLowerCase()
+                              );
+                              const isPrimary = grp.samAccountName.toLowerCase() === editing.primaryGroup.toLowerCase();
+                              return (
+                                <label
+                                  key={grp.id}
+                                  className={`flex items-start gap-3 px-3.5 py-2.5 text-sm cursor-pointer ${
+                                    checked ? 'bg-[#EBF4FF]/60 hover:bg-[#EBF4FF]' : 'hover:bg-[#F8FAFC]'
+                                  }`}
+                                >
+                                  <input
+                                    type="checkbox"
+                                    checked={checked}
+                                    disabled={!canEdit || isPrimary}
+                                    onChange={() => {
+                                      const next = checked
+                                        ? editing.memberOf.filter(
+                                            (m) => m.toLowerCase() !== grp.samAccountName.toLowerCase()
+                                          )
+                                        : [...editing.memberOf, grp.samAccountName];
+                                      setEditing({ ...editing, memberOf: next });
+                                    }}
+                                    className="mt-1 h-4 w-4 rounded border-[#CBD5E1] accent-[#0066CC]"
+                                  />
+                                  <div className="min-w-0 flex-1">
+                                    <p className="font-medium text-[#0F172A] truncate">
+                                      {grp.samAccountName}
+                                      {isPrimary ? <span className="ml-2 text-xs text-[#64748B]">(primary)</span> : null}
+                                    </p>
+                                    <p className="text-xs text-[#64748B] truncate" title={grp.description ? undefined : grp.ouDn}>
+                                      {grp.description || formatOuPath(grp.ouDn)}
+                                    </p>
+                                  </div>
+                                </label>
+                              );
+                            })}
+                          </div>
+                        </div>
+                      ))
                     )}
                   </div>
                 </div>

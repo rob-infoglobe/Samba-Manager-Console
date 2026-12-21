@@ -459,24 +459,56 @@ export function triggerSelfUpdate(options: {
   };
   writeLiveStatus(running);
 
-  // Small detached runner script that updates status JSON on completion/failure
-  // Uses strictly validated repo/ref/commitSha arguments passed via argv (no shell interpolation!)
-  const runnerCode = `
+  // Write standalone temp runner + copy of bootstrap.sh so overwriting /opt/samba-console/deploy
+  // during install-ubuntu.sh never corrupts the running script, and multiline scripts are never
+  // passed through systemd-run D-Bus argv.
+  const runId = `${Date.now()}-${Math.random().toString(36).slice(2, 8)}`;
+  const tmpRunner = `/tmp/samba-console-updater-${runId}.sh`;
+  const tmpBootstrap = `/tmp/samba-console-bootstrap-${runId}.sh`;
+
+  try {
+    fs.copyFileSync(bootstrapScript, tmpBootstrap);
+    fs.chmodSync(tmpBootstrap, 0o700);
+  } catch (err) {
+    const failed: AppUpdateInstallStatus = {
+      state: 'failed',
+      startedAt,
+      finishedAt: new Date().toISOString(),
+      targetRef: ref,
+      targetLabel,
+      message: `Unable to stage bootstrap.sh in /tmp: ${err instanceof Error ? err.message : 'copy failed'}`,
+      logTail: null,
+      mode: 'live',
+    };
+    writeLiveStatus(failed);
+    return failed;
+  }
+
+  const runnerScript = `#!/usr/bin/env bash
 set -euo pipefail
+export PATH="/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin"
 REPO="$1"
 REF="$2"
 COMMIT="$3"
 STATUS_FILE="$4"
 LOG_FILE="$5"
-BOOTSTRAP="$6"
+BOOTSTRAP_COPY="$6"
 STARTED_AT="$7"
 LABEL="$8"
+SELF_SCRIPT="$9"
+
+cleanup_updater() {
+  rm -f "$BOOTSTRAP_COPY" "$SELF_SCRIPT" 2>/dev/null || true
+}
+trap cleanup_updater EXIT
+
 mkdir -p "$(dirname "$STATUS_FILE")" "$(dirname "$LOG_FILE")"
 : > "$LOG_FILE"
+
 write_status() {
   local st="$1"
   local msg="$2"
-  node -e '
+  node --input-type=commonjs -e '
     const fs = require("fs");
     fs.writeFileSync(process.argv[1], JSON.stringify({
       state: process.argv[2],
@@ -489,42 +521,73 @@ write_status() {
     }, null, 2));
   ' "$STATUS_FILE" "$st" "$STARTED_AT" "$REF" "$LABEL" "$msg"
 }
+
+# Allow the HTTP response to flush before install-ubuntu.sh stops samba-console.service
+sleep 1
+
 ARGS=(--repo "$REPO" --ref "$REF" --non-interactive)
 if [[ -n "$COMMIT" ]]; then
   ARGS+=(--commit "$COMMIT")
 fi
-if bash "$BOOTSTRAP" "\${ARGS[@]}" >> "$LOG_FILE" 2>&1; then
+
+if bash "$BOOTSTRAP_COPY" "\${ARGS[@]}" >> "$LOG_FILE" 2>&1; then
   write_status "completed" "Successfully updated to $LABEL."
 else
-  write_status "failed" "Update failed. Review update logs on this host."
+  write_status "failed" "Update failed. Review update log details below."
 fi
-`.trim();
+`;
 
-  // Prefer systemd-run so the updater survives `systemctl restart samba-console`
+  try {
+    fs.writeFileSync(tmpRunner, runnerScript, { mode: 0o700 });
+  } catch (err) {
+    try { fs.unlinkSync(tmpBootstrap); } catch { /* ignore */ }
+    const failed: AppUpdateInstallStatus = {
+      state: 'failed',
+      startedAt,
+      finishedAt: new Date().toISOString(),
+      targetRef: ref,
+      targetLabel,
+      message: `Unable to write updater runner script: ${err instanceof Error ? err.message : 'write failed'}`,
+      logTail: null,
+      mode: 'live',
+    };
+    writeLiveStatus(failed);
+    return failed;
+  }
+
+  // Prefer systemd-run --no-block so the updater runs in its own cgroup and survives `systemctl restart samba-console`
   const hasSystemdRun = fs.existsSync('/usr/bin/systemd-run') || fs.existsSync('/bin/systemd-run');
   const systemdRunBin = fs.existsSync('/usr/bin/systemd-run') ? '/usr/bin/systemd-run' : '/bin/systemd-run';
 
-  const runnerArgs = [
-    '-c',
-    runnerCode,
-    'samba-console-updater',
+  const scriptArgs = [
+    tmpRunner,
     repo,
     ref,
     commitSha || '',
     UPDATE_STATUS_FILE,
     UPDATE_LOG_FILE,
-    bootstrapScript,
+    tmpBootstrap,
     startedAt,
     targetLabel,
+    tmpRunner,
   ];
 
   const child = hasSystemdRun
     ? spawn(
         systemdRunBin,
-        ['--unit', `samba-console-update-${Date.now()}`, '--collect', '/usr/bin/env', 'bash', ...runnerArgs],
+        [
+          '--unit',
+          `samba-console-update-${Date.now()}`,
+          '--collect',
+          '--no-block',
+          '--setenv=PATH=/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin',
+          '--',
+          '/bin/bash',
+          ...scriptArgs,
+        ],
         { detached: true, stdio: 'ignore' }
       )
-    : spawn('/usr/bin/env', ['bash', ...runnerArgs], { detached: true, stdio: 'ignore' });
+    : spawn('/bin/bash', scriptArgs, { detached: true, stdio: 'ignore', cwd: '/tmp' });
 
   child.unref();
   return running;

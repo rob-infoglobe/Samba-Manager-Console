@@ -33,6 +33,24 @@ import {
 
 export type PeerWithSession = PeerServer & { session: PeerSessionStatus; canAutoAuth?: boolean };
 
+type SettingsTab = 'peers' | 'network' | 'updates';
+const VALID_SETTINGS_TABS: ReadonlySet<SettingsTab> = new Set<SettingsTab>(['peers', 'network', 'updates']);
+
+function readSettingsTabFromUrl(): SettingsTab {
+  if (typeof window === 'undefined') return 'peers';
+  const raw = new URLSearchParams(window.location.search).get('tab')?.trim().toLowerCase();
+  return raw && VALID_SETTINGS_TABS.has(raw as SettingsTab) ? (raw as SettingsTab) : 'peers';
+}
+
+function writeSettingsTabToUrl(tab: SettingsTab): void {
+  if (typeof window === 'undefined') return;
+  const url = new URL(window.location.href);
+  if (url.searchParams.get('view') !== 'settings') return;
+  if (url.searchParams.get('tab') === tab) return;
+  url.searchParams.set('tab', tab);
+  window.history.replaceState(null, '', `${url.pathname}${url.search}${url.hash}`);
+}
+
 export function SettingsView({
   user,
   activePeerId,
@@ -48,7 +66,21 @@ export function SettingsView({
   onRequestPeerAuth: (peer: PeerWithSession) => void;
   onNotify: (msg: string) => void;
 }) {
-  const [tab, setTab] = useState<'peers' | 'network' | 'updates'>('peers');
+  const [tab, setTabState] = useState<SettingsTab>(() => readSettingsTabFromUrl());
+  const setTab = useCallback((next: SettingsTab) => {
+    setTabState(next);
+    writeSettingsTabToUrl(next);
+  }, []);
+
+  useEffect(() => {
+    writeSettingsTabToUrl(readSettingsTabFromUrl());
+    const onPopState = () => {
+      setTabState(readSettingsTabFromUrl());
+    };
+    window.addEventListener('popstate', onPopState);
+    return () => window.removeEventListener('popstate', onPopState);
+  }, []);
+
   const [peers, setPeers] = useState<PeerWithSession[]>([]);
   const [canManage, setCanManage] = useState(false);
   const [discovered, setDiscovered] = useState<DiscoveredPeer[] | null>(null);
@@ -1079,6 +1111,45 @@ export function SettingsView({
                     </table>
                   </div>
                 </div>
+
+                {fleetUpdates.latest.installStatus &&
+                (fleetUpdates.latest.installStatus.logTail ||
+                  fleetUpdates.latest.installStatus.state === 'failed' ||
+                  fleetUpdates.latest.installStatus.state === 'running') ? (
+                  <div className="rounded-md border border-[#E2E8F0] bg-white overflow-hidden">
+                    <div className="flex flex-wrap items-center justify-between gap-2 border-b border-[#E2E8F0] bg-[#F9FAFB] px-4 py-2.5 text-xs">
+                      <div className="flex items-center gap-2">
+                        <span className="font-semibold text-[#0F172A]">Local Update Output</span>
+                        <StatusText
+                          tone={
+                            fleetUpdates.latest.installStatus.state === 'failed'
+                              ? 'danger'
+                              : fleetUpdates.latest.installStatus.state === 'running'
+                                ? 'warn'
+                                : 'ok'
+                          }
+                        >
+                          {fleetUpdates.latest.installStatus.state}
+                        </StatusText>
+                      </div>
+                      {fleetUpdates.latest.isLiveHost ? (
+                        <span className="font-mono text-[11px] text-[#64748B]">
+                          /var/log/samba-console-update.log
+                        </span>
+                      ) : null}
+                    </div>
+                    {fleetUpdates.latest.installStatus.message ? (
+                      <p className="border-b border-[#E2E8F0] px-4 py-2 text-xs text-[#475569]">
+                        {fleetUpdates.latest.installStatus.message}
+                      </p>
+                    ) : null}
+                    {fleetUpdates.latest.installStatus.logTail ? (
+                      <pre className="max-h-64 overflow-auto bg-[#F8FAFC] p-4 font-mono text-[11px] leading-relaxed text-[#1E293B] whitespace-pre-wrap">
+                        {fleetUpdates.latest.installStatus.logTail}
+                      </pre>
+                    ) : null}
+                  </div>
+                ) : null}
               </>
             )}
           </div>

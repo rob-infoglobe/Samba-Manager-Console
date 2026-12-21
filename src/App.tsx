@@ -15,6 +15,7 @@ import type {
   ViewId,
 } from './types.ts';
 import {
+  ApiError,
   apiFetch,
   getAuthToken,
   setActivePeer,
@@ -41,16 +42,61 @@ import { ChangePasswordModal } from './components/ChangePasswordModal.tsx';
 import { PeerAuthModal } from './components/PeerAuthModal.tsx';
 import { NoticeBanner } from './components/UiPrimitives.tsx';
 
+const APP_TITLE_BASE = 'Samba & AD Console';
+
+const VALID_VIEWS: ReadonlySet<ViewId> = new Set<ViewId>([
+  'overview',
+  'domain',
+  'shares',
+  'users',
+  'groups',
+  'ous',
+  'gpo',
+  'policy',
+  'access',
+  'config',
+  'sessions',
+  'audit',
+  'settings',
+]);
+
+function readViewFromUrl(): ViewId {
+  if (typeof window === 'undefined') return 'overview';
+  const raw = new URLSearchParams(window.location.search).get('view')?.trim().toLowerCase();
+  if (raw && VALID_VIEWS.has(raw as ViewId)) {
+    return raw as ViewId;
+  }
+  return 'overview';
+}
+
+function writeViewToUrl(view: ViewId, replace = false): void {
+  if (typeof window === 'undefined') return;
+  const url = new URL(window.location.href);
+  const currentView = url.searchParams.get('view');
+  const hasStaleTab = view !== 'settings' && url.searchParams.has('tab');
+  if (currentView === view && !hasStaleTab) return;
+  url.searchParams.set('view', view);
+  if (view !== 'settings') {
+    url.searchParams.delete('tab');
+  }
+  const nextUrl = `${url.pathname}${url.search}${url.hash}`;
+  if (replace) {
+    window.history.replaceState(null, '', nextUrl);
+  } else {
+    window.history.pushState(null, '', nextUrl);
+  }
+}
+
 export default function App() {
   const [status, setStatus] = useState<SystemStatus | null>(null);
   const [localHostname, setLocalHostname] = useState('');
   const [user, setUser] = useState<AuthUser | null>(null);
   const [checkingSession, setCheckingSession] = useState(() => Boolean(getAuthToken()));
   const [overview, setOverview] = useState<OverviewPayload | null>(null);
-  const [activeView, setActiveView] = useState<ViewId>('overview');
+  const [activeView, setActiveView] = useState<ViewId>(() => readViewFromUrl());
   const [bootError, setBootError] = useState<string | null>(null);
   const [redetecting, setRedetecting] = useState(false);
-  const [toast, setToast] = useState<string | null>(null);
+  const [toast, setToast] = useState<{ tone: 'success' | 'error'; message: string } | null>(null);
 
   // User Settings (change password) & multi-server state
   const [passwordModalOpen, setPasswordModalOpen] = useState(false);
@@ -60,6 +106,10 @@ export default function App() {
     peersRef.current = peers;
   }, [peers]);
   const [activePeerState, setActivePeerState] = useState<PeerWithSession | null>(null);
+  const activePeerRef = useRef<PeerWithSession | null>(null);
+  useEffect(() => {
+    activePeerRef.current = activePeerState;
+  }, [activePeerState]);
   const [peerAuthPrompt, setPeerAuthPrompt] = useState<{
     open: boolean;
     peerId: string | null;
@@ -69,36 +119,69 @@ export default function App() {
     switchOnSuccess: boolean;
   }>({ open: false, peerId: null, peerName: '', peerRoleHint: null, error: null, switchOnSuccess: false });
 
-  const showToast = useCallback((msg: string) => {
-    setToast(msg);
+  const showToast = useCallback((message: string, tone: 'success' | 'error' = 'success') => {
+    setToast({ tone, message });
+  }, []);
+
+  const navigateView = useCallback((next: ViewId, options?: { replace?: boolean }) => {
+    setActiveView(next);
+    writeViewToUrl(next, Boolean(options?.replace));
   }, []);
 
   useEffect(() => {
+    writeViewToUrl(readViewFromUrl(), true);
+    const onPopState = () => {
+      setActiveView(readViewFromUrl());
+    };
+    window.addEventListener('popstate', onPopState);
+    return () => window.removeEventListener('popstate', onPopState);
+  }, []);
+
+  useEffect(() => {
+    const serverLabel = activePeerState
+      ? activePeerState.name || status?.hostname || ''
+      : status?.hostname || localHostname || '';
+    document.title = serverLabel ? `${APP_TITLE_BASE} — ${serverLabel}` : APP_TITLE_BASE;
+  }, [activePeerState, status?.hostname, localHostname]);
+
+  useEffect(() => {
     if (!toast) return;
-    const t = window.setTimeout(() => setToast(null), 4000);
+    const t = window.setTimeout(() => setToast(null), 5000);
     return () => window.clearTimeout(t);
   }, [toast]);
 
-  const loadStatus = useCallback(async () => {
+  const loadLocalStatus = useCallback(async () => {
     try {
       const data = await apiFetch<SystemStatus>('/api/system/status');
       setStatus(data);
-      if (!activePeerState) setLocalHostname(data.hostname);
+      setLocalHostname(data.hostname);
       setBootError(null);
     } catch (err) {
       setBootError(err instanceof Error ? err.message : 'Unable to reach Samba console backend.');
     }
-  }, [activePeerState]);
+  }, []);
 
   const loadOverview = useCallback(async () => {
     try {
       const data = await apiFetch<OverviewPayload>('/api/overview');
       setOverview(data);
       setStatus(data.system);
-    } catch {
-      // handled silently if logged out or waiting for peer re-auth
+      if (!activePeerRef.current) {
+        setLocalHostname(data.system.hostname);
+      }
+    } catch (err) {
+      const failedPeer = activePeerRef.current;
+      if (failedPeer) {
+        if (err instanceof ApiError && (err.needsPeerAuth || err.status === 401)) {
+          return;
+        }
+        setActivePeer(null);
+        setActivePeerState(null);
+        const msg = err instanceof Error ? err.message : 'Unable to reach peer server.';
+        showToast(`Could not switch to ${failedPeer.name}: ${msg}. Returned to local server.`, 'error');
+      }
     }
-  }, []);
+  }, [showToast]);
 
   const loadPeers = useCallback(async () => {
     try {
@@ -115,7 +198,7 @@ export default function App() {
       setActivePeerState(null);
       setUser(null);
       setOverview(null);
-      loadStatus();
+      loadLocalStatus();
     });
     setPeerAuthRequiredHandler(({ peerId, peerName, error }) => {
       const match = peersRef.current.find((p) => p.id === peerId);
@@ -128,12 +211,12 @@ export default function App() {
         switchOnSuccess: true,
       });
     });
-    loadStatus();
+    loadLocalStatus();
     return () => {
       setUnauthorizedHandler(null);
       setPeerAuthRequiredHandler(null);
     };
-  }, [loadStatus]);
+  }, [loadLocalStatus]);
 
   useEffect(() => {
     const token = getAuthToken();
@@ -203,7 +286,7 @@ export default function App() {
     setActivePeer(null);
     setActivePeerState(null);
     setUser(authedUser);
-    setActiveView('overview');
+    navigateView(readViewFromUrl(), { replace: true });
   };
 
   const handleLogout = async () => {
@@ -218,8 +301,8 @@ export default function App() {
     setAuthToken(null);
     setUser(null);
     setOverview(null);
-    setActiveView('overview');
-    await loadStatus();
+    navigateView('overview', { replace: true });
+    await loadLocalStatus();
   };
 
   const handleRedetect = async () => {
@@ -230,7 +313,7 @@ export default function App() {
       await loadOverview();
       showToast(`Re-detected Samba role: ${next.role === 'ad_dc' ? 'AD Domain Controller' : next.role === 'member' ? 'AD Member Server' : 'Standalone Server'}`);
     } catch (err) {
-      showToast(err instanceof Error ? err.message : 'Detection failed.');
+      showToast(err instanceof Error ? err.message : 'Detection failed.', 'error');
     } finally {
       setRedetecting(false);
     }
@@ -240,9 +323,9 @@ export default function App() {
     setStatus(next);
     loadOverview();
     if (next.role === 'standalone' && ['users', 'groups', 'ous', 'gpo', 'policy', 'access'].includes(activeView)) {
-      setActiveView('overview');
+      navigateView('overview', { replace: true });
     } else if (next.role !== 'ad_dc' && (activeView === 'gpo' || activeView === 'policy')) {
-      setActiveView('overview');
+      navigateView('overview', { replace: true });
     }
   };
 
@@ -251,12 +334,12 @@ export default function App() {
     setActivePeerState(peer);
     setOverview(null);
     if (peer) {
-      setActiveView('overview');
+      navigateView('overview');
       showToast(`Switched console context to ${peer.name}.`);
     } else {
       showToast(`Returned to local server ${localHostname || 'console'}.`);
     }
-  }, [localHostname, showToast]);
+  }, [localHostname, navigateView, showToast]);
 
   const requestPeerAuth = useCallback(
     async (
@@ -394,7 +477,7 @@ export default function App() {
         peers={peers}
         activePeer={activePeerState}
         onSelectPeer={handleSelectPeerById}
-        onSelectView={setActiveView}
+        onSelectView={navigateView}
         onRedetect={handleRedetect}
         redetecting={redetecting}
         onOpenUserSettings={() => setPasswordModalOpen(true)}
@@ -402,14 +485,14 @@ export default function App() {
       >
         {toast ? (
           <div className="mb-5">
-            <NoticeBanner tone="success" onDismiss={() => setToast(null)}>
-              {toast}
+            <NoticeBanner tone={toast.tone} onDismiss={() => setToast(null)}>
+              {toast.message}
             </NoticeBanner>
           </div>
         ) : null}
 
         {activeView === 'overview' && overview ? (
-          <OverviewView data={overview} user={user} onNavigate={setActiveView} />
+          <OverviewView data={overview} user={user} onNavigate={navigateView} />
         ) : activeView === 'domain' && (user.role === 'root' || user.capabilities.manageDomain) ? (
           <DomainSetupView
             status={status}
@@ -442,9 +525,9 @@ export default function App() {
             onRequestPeerAuth={(peer, err) =>
               void requestPeerAuth(peer, { switchOnSuccess: false, initialError: err || null })
             }
-            onOpenSettings={() => setActiveView('settings')}
+            onOpenSettings={() => navigateView('settings')}
             onNotify={showToast}
-            onOpenPolicyDefs={() => setActiveView('policy')}
+            onOpenPolicyDefs={() => navigateView('policy')}
           />
         ) : activeView === 'policy' && canAccessRemoteGpo ? (
           <PolicySysvolView
@@ -455,7 +538,7 @@ export default function App() {
             onRequestPeerAuth={(peer, err) =>
               void requestPeerAuth(peer, { switchOnSuccess: false, initialError: err || null })
             }
-            onOpenSettings={() => setActiveView('settings')}
+            onOpenSettings={() => navigateView('settings')}
             onNotify={showToast}
           />
         ) : activeView === 'access' && isDomainActive && (user.role === 'root' || user.capabilities.manageAccessControl) ? (
@@ -476,7 +559,7 @@ export default function App() {
             onNotify={showToast}
           />
         ) : overview ? (
-          <OverviewView data={overview} user={user} onNavigate={setActiveView} />
+          <OverviewView data={overview} user={user} onNavigate={navigateView} />
         ) : (
           <div className="rounded-lg border border-[#E2E8F0] bg-white p-8 text-sm text-[#64748B]">
             Loading workspace...

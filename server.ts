@@ -56,6 +56,7 @@ import {
   getConfiguredGithubRef,
   getConfiguredGithubRepo,
   isValidGithubRef,
+  isValidGithubRepo,
   parseAndValidateGithubUrl,
   readLocalAppVersion,
   readUpdateInstallStatus,
@@ -7282,15 +7283,14 @@ app.post('/api/peers/:id/logout', requireAuth, async (req: AuthedRequest, res) =
 // Strict server-side proxy: only forwards to registered peer IDs and safe /api/* paths
 const BLOCKED_PROXY_PREFIXES = ['/api/auth/setup-root', '/api/peers'];
 
-app.all('/api/peers/:id/proxy/*splat', requireAuth, async (req: AuthedRequest, res) => {
+app.all('/api/peers/:id/proxy/*', requireAuth, async (req: AuthedRequest, res) => {
   try {
     const peer = store.get().peerServers.find((p) => p.id === req.params.id);
     if (!peer) {
       res.status(404).json({ error: 'Peer server not found.' });
       return;
     }
-    const splatParam = (req.params as Record<string, string | string[]>).splat;
-    const rawSubPath = Array.isArray(splatParam) ? splatParam.join('/') : String(splatParam || '');
+    const rawSubPath = String((req.params as Record<string, string>)[0] || '');
     const cleanedSubPath = rawSubPath.replace(/^\/+/, '');
     if (!cleanedSubPath || cleanedSubPath.includes('..') || cleanedSubPath.includes('\\') || cleanedSubPath.includes('\0')) {
       res.status(400).json({ error: 'Invalid proxy path.' });
@@ -7830,6 +7830,12 @@ app.post('/api/system/updates/install', requireAuth, (req: AuthedRequest, res) =
     }
     const cfg = resolveUpdateSettings();
     const { mode } = detectActiveMode();
+    const rawRepo = typeof req.body?.repo === 'string' ? req.body.repo.trim() : '';
+    const effectiveRepo = rawRepo ? (isValidGithubRepo(rawRepo) ? rawRepo : '') : cfg.repo;
+    if (!effectiveRepo) {
+      res.status(400).json({ error: 'Invalid GitHub repository.' });
+      return;
+    }
     const ref = typeof req.body?.ref === 'string' ? req.body.ref.trim() : cfg.branch;
     if (ref && !isValidGithubRef(ref)) {
       res.status(400).json({ error: 'Invalid Git ref.' });
@@ -7838,7 +7844,7 @@ app.post('/api/system/updates/install', requireAuth, (req: AuthedRequest, res) =
     const commitSha = typeof req.body?.commitSha === 'string' ? req.body.commitSha.trim() : null;
     const targetLabel = typeof req.body?.targetLabel === 'string' ? cleanText(req.body.targetLabel, 64) : undefined;
     const status = triggerSelfUpdate({
-      repo: cfg.repo,
+      repo: effectiveRepo,
       ref,
       commitSha,
       targetLabel,
@@ -7851,7 +7857,7 @@ app.post('/api/system/updates/install', requireAuth, (req: AuthedRequest, res) =
         actorType: req.auth!.accountType,
         category: 'config',
         summary: `Initiated console update (${status.targetLabel || status.targetRef || 'latest'})`,
-        command: `deploy/bootstrap.sh --repo ${cfg.repo} --ref ${status.targetRef || cfg.branch} --non-interactive`,
+        command: `deploy/bootstrap.sh --repo ${effectiveRepo} --ref ${status.targetRef || cfg.branch} --non-interactive`,
         mode: status.mode,
         exitCode: status.state === 'failed' ? 1 : 0,
         durationMs: 25,
@@ -8074,6 +8080,7 @@ app.post('/api/system/updates/fleet/install', requireAuth, async (req: AuthedReq
           method: 'POST',
           bearerToken: authRes.session.token,
           body: JSON.stringify({
+            repo: cfg.repo,
             ref: targetRef,
             commitSha: latest.latestCommit,
             targetLabel: latest.latestVersion || targetRef,
@@ -8102,6 +8109,7 @@ app.post('/api/system/updates/fleet/install', requireAuth, async (req: AuthedReq
     // Trigger local server update LAST
     if (requestedIds.includes('local')) {
       const localStatus = triggerSelfUpdate({
+        repo: cfg.repo,
         ref: targetRef,
         commitSha: latest.latestCommit,
         targetLabel: latest.latestVersion || targetRef,
