@@ -815,8 +815,8 @@ export function SettingsView({
         </section>
       ) : tab === 'nextcloud' ? (
         <NextcloudSettingsPanel
-          onServersChanged={(list) => onNextcloudUpdated?.(list)}
-          onOpenNextcloudView={() => onOpenNextcloud?.()}
+          onServersChanged={onNextcloudUpdated}
+          onOpenNextcloudView={onOpenNextcloud}
           onNotify={onNotify}
         />
       ) : (

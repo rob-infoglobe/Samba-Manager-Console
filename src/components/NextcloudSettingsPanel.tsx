@@ -1,4 +1,4 @@
-import React, { useCallback, useEffect, useState } from 'react';
+import React, { useCallback, useEffect, useRef, useState } from 'react';
 import {
   Check,
   Copy,
@@ -42,8 +42,8 @@ export function NextcloudSettingsPanel({
   onOpenNextcloudView,
   onNotify,
 }: {
-  onServersChanged: (servers: NextcloudServer[]) => void;
-  onOpenNextcloudView: () => void;
+  onServersChanged?: (servers: NextcloudServer[]) => void;
+  onOpenNextcloudView?: () => void;
   onNotify: (msg: string) => void;
 }) {
   const [servers, setServers] = useState<NextcloudServer[]>([]);
@@ -78,8 +78,13 @@ export function NextcloudSettingsPanel({
   const [setupTestResult, setSetupTestResult] = useState<{ ok: boolean; message: string } | null>(null);
   const [deleteTarget, setDeleteTarget] = useState<NextcloudServer | null>(null);
 
-  const loadServers = useCallback(async () => {
-    setLoading(true);
+  const onServersChangedRef = useRef(onServersChanged);
+  useEffect(() => {
+    onServersChangedRef.current = onServersChanged;
+  }, [onServersChanged]);
+
+  const loadServers = useCallback(async (showSkeleton = false) => {
+    if (showSkeleton) setLoading(true);
     try {
       const data = await apiFetch<{
         servers: NextcloudServer[];
@@ -89,16 +94,16 @@ export function NextcloudSettingsPanel({
       setServers(data.servers);
       setCanManage(data.canManage);
       setDefaultDomainHint(data.defaultDomain || '');
-      onServersChanged(data.servers);
+      onServersChangedRef.current?.(data.servers);
     } catch (err) {
       setError(err instanceof Error ? err.message : 'Unable to load Nextcloud servers.');
     } finally {
       setLoading(false);
     }
-  }, [onServersChanged]);
+  }, []);
 
   useEffect(() => {
-    void loadServers();
+    void loadServers(true);
   }, [loadServers]);
 
   const copyText = async (text: string, id: string) => {
@@ -313,7 +318,7 @@ export function NextcloudSettingsPanel({
             </p>
           </div>
           <div className="flex flex-wrap items-center gap-2">
-            {servers.length > 0 ? (
+            {servers.length > 0 && onOpenNextcloudView ? (
               <Button variant="secondary" size="sm" onClick={onOpenNextcloudView}>
                 <ExternalLink className="h-3.5 w-3.5" />
                 Open Nextcloud Sync
