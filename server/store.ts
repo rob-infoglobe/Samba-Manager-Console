@@ -344,6 +344,7 @@ export class StateStore {
       },
     ];
 
+    const builtinContainer = `CN=Builtin,${baseDn}`;
     this.state.adGroups = [
       {
         id: 'grp-domain-admins',
@@ -357,6 +358,7 @@ export class StateStore {
         ouDn: usersContainer,
         members: ['Administrator'],
         builtIn: true,
+        category: 'default',
         createdAt: now,
       },
       {
@@ -371,20 +373,37 @@ export class StateStore {
         ouDn: usersContainer,
         members: ['Administrator', 'mchen', 'jpatel'],
         builtIn: true,
+        category: 'default',
+        createdAt: now,
+      },
+      {
+        id: 'grp-administrators',
+        dn: `CN=Administrators,${builtinContainer}`,
+        samAccountName: 'Administrators',
+        displayName: 'Administrators',
+        description: 'Administrators have complete and unrestricted access to the domain',
+        groupType: 'security',
+        groupScope: 'domain_local',
+        gidNumber: params.useRfc2307 ? '10544' : '',
+        ouDn: builtinContainer,
+        members: ['Administrator', 'Domain Admins'],
+        builtIn: true,
+        category: 'builtin',
         createdAt: now,
       },
       {
         id: 'grp-server-operators',
-        dn: `CN=Server Operators,${usersContainer}`,
+        dn: `CN=Server Operators,${builtinContainer}`,
         samAccountName: 'Server Operators',
         displayName: 'Server Operators',
         description: 'Members can administer domain servers and shares',
         groupType: 'security',
         groupScope: 'domain_local',
         gidNumber: params.useRfc2307 ? '10549' : '',
-        ouDn: usersContainer,
+        ouDn: builtinContainer,
         members: ['jpatel'],
         builtIn: true,
+        category: 'builtin',
         createdAt: now,
       },
       {
@@ -399,6 +418,7 @@ export class StateStore {
         ouDn: opsOu,
         members: ['Administrator', 'mchen'],
         builtIn: false,
+        category: 'custom',
         createdAt: now,
       },
       {
@@ -413,6 +433,7 @@ export class StateStore {
         ouDn: engOu,
         members: ['mchen'],
         builtIn: false,
+        category: 'custom',
         createdAt: now,
       },
     ];

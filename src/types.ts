@@ -151,6 +151,7 @@ export interface AdUser {
 
 export type AdGroupType = 'security' | 'distribution';
 export type AdGroupScope = 'global' | 'domain_local' | 'universal';
+export type AdGroupCategory = 'custom' | 'default' | 'builtin';
 
 export interface AdGroup {
   id: string;
@@ -164,6 +165,7 @@ export interface AdGroup {
   ouDn: string;
   members: string[];
   builtIn: boolean;
+  category?: AdGroupCategory;
   createdAt: string;
 }
 

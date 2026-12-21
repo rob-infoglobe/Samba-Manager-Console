@@ -380,6 +380,431 @@ function parseNetAdsKeyValues(output: string): Array<Record<string, string>> {
   return records;
 }
 
+function parseNetAdsMultiValues(output: string): Array<Record<string, string[]>> {
+  const records: Array<Record<string, string[]>> = [];
+  let current: Record<string, string[]> = {};
+  for (const rawLine of output.split(/\r?\n/)) {
+    const line = rawLine.trim();
+    if (!line) {
+      if (Object.keys(current).length > 0) {
+        records.push(current);
+        current = {};
+      }
+      continue;
+    }
+    if (/^(Got \d+ repl|Using short|Failed|WARNING:)/i.test(line)) continue;
+    const colonIdx = line.indexOf(':');
+    if (colonIdx > 0) {
+      const key = line.slice(0, colonIdx).trim().toLowerCase();
+      const val = line.slice(colonIdx + 1).trim();
+      if (!current[key]) current[key] = [];
+      current[key].push(val);
+    }
+  }
+  if (Object.keys(current).length > 0) {
+    records.push(current);
+  }
+  return records;
+}
+
+const BUILTIN_GROUP_NAMES = new Set([
+  'administrators',
+  'users',
+  'guests',
+  'print operators',
+  'backup operators',
+  'replicator',
+  'remote desktop users',
+  'network configuration operators',
+  'performance monitor users',
+  'performance log users',
+  'distributed com users',
+  'iis_iusrs',
+  'cryptographic operators',
+  'event log readers',
+  'certificate service dcom access',
+  'incoming forest trust builders',
+  'windows authorization access group',
+  'terminal server license servers',
+  'account operators',
+  'server operators',
+  'pre-windows 2000 compatible access',
+  'rds remote access servers',
+  'rds endpoint servers',
+  'rds management servers',
+  'hyper-v administrators',
+  'access control assistance operators',
+  'remote management users',
+  'storage replica administrators',
+  'device owners',
+  'system managed accounts group',
+]);
+
+const DEFAULT_AD_GROUP_NAMES = new Set([
+  'domain admins',
+  'domain users',
+  'domain guests',
+  'domain computers',
+  'domain controllers',
+  'enterprise admins',
+  'schema admins',
+  'group policy creator owners',
+  'cert publishers',
+  'ras and ias servers',
+  'allowed rodc password replication group',
+  'denied rodc password replication group',
+  'read-only domain controllers',
+  'enterprise read-only domain controllers',
+  'cloneable domain controllers',
+  'protected users',
+  'dnsadmins',
+  'dnsupdateproxy',
+  'key admins',
+  'enterprise key admins',
+]);
+
+const WELL_KNOWN_PRIMARY_GROUP_RIDS: Record<string, string> = {
+  '512': 'Domain Admins',
+  '513': 'Domain Users',
+  '514': 'Domain Guests',
+  '515': 'Domain Computers',
+  '516': 'Domain Controllers',
+  '521': 'Read-only Domain Controllers',
+};
+
+export function classifyAdGroupCategory(
+  samAccountName: string,
+  dn: string,
+  options?: { isCriticalSystemObject?: boolean; builtInFlag?: boolean }
+): import('../src/types.ts').AdGroupCategory {
+  const lowerSam = samAccountName.trim().toLowerCase();
+  const inBuiltinContainer = /(?:^|,)CN=Builtin,/i.test(dn || '');
+  if (inBuiltinContainer || BUILTIN_GROUP_NAMES.has(lowerSam)) {
+    return 'builtin';
+  }
+  if (DEFAULT_AD_GROUP_NAMES.has(lowerSam) || options?.isCriticalSystemObject) {
+    return 'default';
+  }
+  if (options?.builtInFlag) {
+    return 'builtin';
+  }
+  return 'custom';
+}
+
+function parseGroupTypeFlags(raw: string | undefined): {
+  groupType: import('../src/types.ts').AdGroupType;
+  groupScope: import('../src/types.ts').AdGroupScope;
+} {
+  if (!raw) return { groupType: 'security', groupScope: 'global' };
+  const parsed = Number.parseInt(raw, 10);
+  if (!Number.isFinite(parsed)) return { groupType: 'security', groupScope: 'global' };
+  const unsigned = parsed >>> 0;
+  const isSecurity = (unsigned & 0x80000000) !== 0;
+  let groupScope: import('../src/types.ts').AdGroupScope = 'global';
+  if ((unsigned & 0x00000004) !== 0) groupScope = 'domain_local';
+  else if ((unsigned & 0x00000008) !== 0) groupScope = 'universal';
+  else if ((unsigned & 0x00000002) !== 0) groupScope = 'global';
+  return {
+    groupType: isSecurity ? 'security' : 'distribution',
+    groupScope,
+  };
+}
+
+function extractSidRid(sid: string | undefined): string | null {
+  if (!sid) return null;
+  const trimmed = sid.trim();
+  const match = trimmed.match(/^S-\d+(?:-\d+)+-(\d+)$/);
+  return match ? match[1] : null;
+}
+
+function pushUniqueCi(list: string[], seen: Set<string>, value: string): void {
+  const cleaned = value.trim();
+  if (!cleaned) return;
+  const key = cleaned.toLowerCase();
+  if (seen.has(key)) return;
+  seen.add(key);
+  list.push(cleaned);
+}
+
+interface RawLiveDirectorySnapshot {
+  userRecords: Map<string, Record<string, string[]>>;
+  groupRecords: Map<string, Record<string, string[]>>;
+  computerRecords: Map<string, { sam: string; dn: string; primaryGroupId: string }>;
+  dnToSam: Map<string, string>;
+  ridToGroupSam: Map<string, string>;
+  rawUserNames: string[];
+  rawGroupNames: string[];
+}
+
+async function fetchRawLiveDirectorySnapshot(ctx: LiveAdContext): Promise<RawLiveDirectorySnapshot> {
+  const cacheKey = `dir-snapshot:${ctx.role}:${ctx.realm || ctx.workgroup}`;
+  const cached = getCached<RawLiveDirectorySnapshot>(cacheKey);
+  if (cached) return cached;
+
+  const userRecords = new Map<string, Record<string, string[]>>();
+  const groupRecords = new Map<string, Record<string, string[]>>();
+  const computerRecords = new Map<string, { sam: string; dn: string; primaryGroupId: string }>();
+  const dnToSam = new Map<string, string>();
+  const ridToGroupSam = new Map<string, string>();
+
+  const registerDn = (dn: string | undefined, sam: string | undefined) => {
+    if (!dn || !sam) return;
+    dnToSam.set(dn.trim().toLowerCase(), sam.trim());
+  };
+
+  if (ctx.role === 'ad_dc' && resolveBinary('ldbsearch')) {
+    const [uRes, gRes, cRes] = await Promise.all([
+      runSafeCommand(
+        'ldbsearch',
+        [
+          '-H',
+          '/var/lib/samba/private/sam.ldb',
+          '(&(objectCategory=person)(objectClass=user)(!(sAMAccountName=krbtgt)))',
+          'sAMAccountName',
+          'userPrincipalName',
+          'displayName',
+          'givenName',
+          'sn',
+          'mail',
+          'description',
+          'title',
+          'department',
+          'company',
+          'physicalDeliveryOfficeName',
+          'telephoneNumber',
+          'distinguishedName',
+          'uidNumber',
+          'gidNumber',
+          'loginShell',
+          'unixHomeDirectory',
+          'userAccountControl',
+          'memberOf',
+          'primaryGroupID',
+        ],
+        { timeoutMs: 20000 }
+      ),
+      runSafeCommand(
+        'ldbsearch',
+        [
+          '-H',
+          '/var/lib/samba/private/sam.ldb',
+          '(objectClass=group)',
+          'sAMAccountName',
+          'displayName',
+          'description',
+          'distinguishedName',
+          'gidNumber',
+          'member',
+          'groupType',
+          'objectSid',
+          'isCriticalSystemObject',
+        ],
+        { timeoutMs: 20000 }
+      ),
+      runSafeCommand(
+        'ldbsearch',
+        [
+          '-H',
+          '/var/lib/samba/private/sam.ldb',
+          '(objectClass=computer)',
+          'sAMAccountName',
+          'distinguishedName',
+          'primaryGroupID',
+        ],
+        { timeoutMs: 15000 }
+      ),
+    ]);
+
+    if (uRes.exitCode === 0) {
+      for (const rec of parseLdifRecords(uRes.stdout)) {
+        const sam = rec.samaccountname?.[0];
+        if (!sam) continue;
+        userRecords.set(sam.toLowerCase(), rec);
+        registerDn(rec.distinguishedname?.[0] || rec.dn?.[0], sam);
+      }
+    }
+    if (gRes.exitCode === 0) {
+      for (const rec of parseLdifRecords(gRes.stdout)) {
+        const sam = rec.samaccountname?.[0];
+        if (!sam) continue;
+        groupRecords.set(sam.toLowerCase(), rec);
+        registerDn(rec.distinguishedname?.[0] || rec.dn?.[0], sam);
+        const rid = extractSidRid(rec.objectsid?.[0]);
+        if (rid) ridToGroupSam.set(rid, sam);
+      }
+    }
+    if (cRes.exitCode === 0) {
+      for (const rec of parseLdifRecords(cRes.stdout)) {
+        const sam = rec.samaccountname?.[0];
+        const dn = rec.distinguishedname?.[0] || rec.dn?.[0] || '';
+        if (!sam) continue;
+        computerRecords.set(sam.toLowerCase(), {
+          sam,
+          dn,
+          primaryGroupId: rec.primarygroupid?.[0] || '',
+        });
+        registerDn(dn, sam);
+      }
+    }
+  } else if (ctx.role === 'member' && resolveBinary('net')) {
+    const [uRes, gRes, cRes] = await Promise.all([
+      runSafeCommand(
+        'net',
+        [
+          'ads',
+          'search',
+          '-P',
+          '(&(objectCategory=person)(objectClass=user)(!(sAMAccountName=krbtgt)))',
+          'sAMAccountName',
+          'userPrincipalName',
+          'displayName',
+          'givenName',
+          'sn',
+          'mail',
+          'description',
+          'title',
+          'department',
+          'company',
+          'distinguishedName',
+          'userAccountControl',
+          'memberOf',
+          'primaryGroupID',
+        ],
+        { timeoutMs: 20000 }
+      ),
+      runSafeCommand(
+        'net',
+        [
+          'ads',
+          'search',
+          '-P',
+          '(objectClass=group)',
+          'sAMAccountName',
+          'displayName',
+          'description',
+          'distinguishedName',
+          'gidNumber',
+          'member',
+          'groupType',
+          'objectSid',
+          'isCriticalSystemObject',
+        ],
+        { timeoutMs: 20000 }
+      ),
+      runSafeCommand(
+        'net',
+        [
+          'ads',
+          'search',
+          '-P',
+          '(objectClass=computer)',
+          'sAMAccountName',
+          'distinguishedName',
+          'primaryGroupID',
+        ],
+        { timeoutMs: 15000 }
+      ),
+    ]);
+
+    if (uRes.exitCode === 0 && uRes.stdout.trim()) {
+      for (const rec of parseNetAdsMultiValues(uRes.stdout)) {
+        const sam = rec.samaccountname?.[0];
+        if (!sam) continue;
+        userRecords.set(sam.toLowerCase(), rec);
+        registerDn(rec.distinguishedname?.[0], sam);
+      }
+    }
+    if (gRes.exitCode === 0 && gRes.stdout.trim()) {
+      for (const rec of parseNetAdsMultiValues(gRes.stdout)) {
+        const sam = rec.samaccountname?.[0];
+        if (!sam) continue;
+        groupRecords.set(sam.toLowerCase(), rec);
+        registerDn(rec.distinguishedname?.[0], sam);
+        const rid = extractSidRid(rec.objectsid?.[0]);
+        if (rid) ridToGroupSam.set(rid, sam);
+      }
+    }
+    if (cRes.exitCode === 0 && cRes.stdout.trim()) {
+      for (const rec of parseNetAdsMultiValues(cRes.stdout)) {
+        const sam = rec.samaccountname?.[0];
+        const dn = rec.distinguishedname?.[0] || '';
+        if (!sam) continue;
+        computerRecords.set(sam.toLowerCase(), {
+          sam,
+          dn,
+          primaryGroupId: rec.primarygroupid?.[0] || '',
+        });
+        registerDn(dn, sam);
+      }
+    }
+  }
+
+  let rawUserNames = Array.from(userRecords.values())
+    .map((r) => r.samaccountname?.[0] || '')
+    .filter(Boolean);
+  if (rawUserNames.length === 0) {
+    if (ctx.role === 'ad_dc' && resolveBinary('samba-tool')) {
+      const res = await runSafeCommand('samba-tool', ['user', 'list'], { timeoutMs: 15000 });
+      if (res.exitCode === 0) {
+        rawUserNames = res.stdout
+          .split(/\r?\n/)
+          .map((l) => l.trim())
+          .filter((l) => l && l.toLowerCase() !== 'krbtgt');
+      }
+    } else if (ctx.role === 'member') {
+      if (resolveBinary('wbinfo')) {
+        const res = await runSafeCommand('wbinfo', ['-u'], { timeoutMs: 15000 });
+        if (res.exitCode === 0) {
+          rawUserNames = res.stdout.split(/\r?\n/).map((l) => l.trim()).filter(Boolean);
+        }
+      }
+      if (rawUserNames.length === 0 && resolveBinary('net')) {
+        const res = await runSafeCommand('net', ['ads', 'user', '-P'], { timeoutMs: 15000 });
+        if (res.exitCode === 0) {
+          rawUserNames = res.stdout.split(/\r?\n/).map((l) => l.trim()).filter(Boolean);
+        }
+      }
+    }
+  }
+
+  let rawGroupNames = Array.from(groupRecords.values())
+    .map((r) => r.samaccountname?.[0] || '')
+    .filter(Boolean);
+  if (rawGroupNames.length === 0) {
+    if (ctx.role === 'ad_dc' && resolveBinary('samba-tool')) {
+      const res = await runSafeCommand('samba-tool', ['group', 'list'], { timeoutMs: 15000 });
+      if (res.exitCode === 0) {
+        rawGroupNames = res.stdout.split(/\r?\n/).map((l) => l.trim()).filter(Boolean);
+      }
+    } else if (ctx.role === 'member') {
+      if (resolveBinary('wbinfo')) {
+        const res = await runSafeCommand('wbinfo', ['-g'], { timeoutMs: 15000 });
+        if (res.exitCode === 0) {
+          rawGroupNames = res.stdout.split(/\r?\n/).map((l) => l.trim()).filter(Boolean);
+        }
+      }
+      if (rawGroupNames.length === 0 && resolveBinary('net')) {
+        const res = await runSafeCommand('net', ['ads', 'group', '-P'], { timeoutMs: 15000 });
+        if (res.exitCode === 0) {
+          rawGroupNames = res.stdout.split(/\r?\n/).map((l) => l.trim()).filter(Boolean);
+        }
+      }
+    }
+  }
+
+  const snapshot: RawLiveDirectorySnapshot = {
+    userRecords,
+    groupRecords,
+    computerRecords,
+    dnToSam,
+    ridToGroupSam,
+    rawUserNames: Array.from(new Set(rawUserNames)),
+    rawGroupNames: Array.from(new Set(rawGroupNames)),
+  };
+  setCached(cacheKey, snapshot);
+  return snapshot;
+}
+
 export async function readLiveAdUsers(ctx: LiveAdContext): Promise<import('../src/types.ts').AdUser[]> {
   const cacheKey = `users:${ctx.role}:${ctx.realm || ctx.workgroup}`;
   const cached = getCached<import('../src/types.ts').AdUser[]>(cacheKey);
@@ -387,103 +812,33 @@ export async function readLiveAdUsers(ctx: LiveAdContext): Promise<import('../sr
 
   const realmLower = (ctx.realm || ctx.workgroup || 'local').toLowerCase();
   const baseDn = ctx.baseDn || `DC=${realmLower.split('.').join(',DC=')}`;
+  const snapshot = await fetchRawLiveDirectorySnapshot(ctx);
 
-  // Try LDAP / LDB attribute search first so real DNs, OUs, emails, titles, and departments populate
-  const ldifBySam = new Map<string, Record<string, string>>();
-  if (ctx.role === 'ad_dc' && resolveBinary('ldbsearch')) {
-    const res = await runSafeCommand(
-      'ldbsearch',
-      [
-        '-H',
-        '/var/lib/samba/private/sam.ldb',
-        '(&(objectCategory=person)(objectClass=user)(!(isCriticalSystemObject=TRUE)))',
-        'sAMAccountName',
-        'userPrincipalName',
-        'displayName',
-        'givenName',
-        'sn',
-        'mail',
-        'description',
-        'title',
-        'department',
-        'company',
-        'physicalDeliveryOfficeName',
-        'telephoneNumber',
-        'distinguishedName',
-        'uidNumber',
-        'gidNumber',
-        'loginShell',
-        'unixHomeDirectory',
-        'userAccountControl',
-      ],
-      { timeoutMs: 20000 }
-    );
-    if (res.exitCode === 0) {
-      for (const rec of parseLdifRecords(res.stdout)) {
-        const sam = rec.samaccountname?.[0];
-        if (!sam) continue;
-        const flat: Record<string, string> = {};
-        for (const [k, v] of Object.entries(rec)) flat[k] = v[0] || '';
-        ldifBySam.set(sam.toLowerCase(), flat);
-      }
-    }
-  } else if (ctx.role === 'member' && resolveBinary('net')) {
-    const res = await runSafeCommand(
-      'net',
-      [
-        'ads',
-        'search',
-        '-P',
-        '(&(objectCategory=person)(objectClass=user))',
-        'sAMAccountName',
-        'userPrincipalName',
-        'displayName',
-        'givenName',
-        'sn',
-        'mail',
-        'description',
-        'title',
-        'department',
-        'company',
-        'distinguishedName',
-        'userAccountControl',
-      ],
-      { timeoutMs: 20000 }
-    );
-    if (res.exitCode === 0 && res.stdout.trim()) {
-      for (const rec of parseNetAdsKeyValues(res.stdout)) {
-        const sam = rec.samaccountname;
-        if (sam) ldifBySam.set(sam.toLowerCase(), rec);
+  if (snapshot.rawUserNames.length === 0) return [];
+  const uniqueNames = snapshot.rawUserNames;
+
+  // Build reverse index from group `member` DNs -> list of group sAMAccountNames
+  const reverseMemberOfByDn = new Map<string, string[]>();
+  const reverseMemberOfBySam = new Map<string, string[]>();
+  for (const rec of snapshot.groupRecords.values()) {
+    const groupSam = rec.samaccountname?.[0];
+    if (!groupSam) continue;
+    for (const memberDn of rec.member || []) {
+      const dnKey = memberDn.trim().toLowerCase();
+      if (!dnKey) continue;
+      const list = reverseMemberOfByDn.get(dnKey) || [];
+      if (!list.some((g) => g.toLowerCase() === groupSam.toLowerCase())) list.push(groupSam);
+      reverseMemberOfByDn.set(dnKey, list);
+
+      const resolvedSam = snapshot.dnToSam.get(dnKey) || parseDnParts(memberDn).name;
+      if (resolvedSam) {
+        const samKey = resolvedSam.toLowerCase();
+        const sList = reverseMemberOfBySam.get(samKey) || [];
+        if (!sList.some((g) => g.toLowerCase() === groupSam.toLowerCase())) sList.push(groupSam);
+        reverseMemberOfBySam.set(samKey, sList);
       }
     }
   }
-
-  let rawNames: string[] = Array.from(ldifBySam.values()).map((r) => r.samaccountname).filter(Boolean);
-
-  if (rawNames.length === 0) {
-    if (ctx.role === 'ad_dc' && resolveBinary('samba-tool')) {
-      const res = await runSafeCommand('samba-tool', ['user', 'list'], { timeoutMs: 15000 });
-      if (res.exitCode === 0) {
-        rawNames = res.stdout.split(/\r?\n/).map((l) => l.trim()).filter(Boolean);
-      }
-    } else if (ctx.role === 'member') {
-      if (resolveBinary('wbinfo')) {
-        const res = await runSafeCommand('wbinfo', ['-u'], { timeoutMs: 15000 });
-        if (res.exitCode === 0) {
-          rawNames = res.stdout.split(/\r?\n/).map((l) => l.trim()).filter(Boolean);
-        }
-      }
-      if (rawNames.length === 0 && resolveBinary('net')) {
-        const res = await runSafeCommand('net', ['ads', 'user', '-P'], { timeoutMs: 15000 });
-        if (res.exitCode === 0) {
-          rawNames = res.stdout.split(/\r?\n/).map((l) => l.trim()).filter(Boolean);
-        }
-      }
-    }
-  }
-
-  if (rawNames.length === 0) return [];
-  const uniqueNames = Array.from(new Set(rawNames));
 
   // Optionally enrich first 150 entries with POSIX attributes from getent passwd
   const passwdMap = new Map<string, { uid: string; gid: string; gecos: string; home: string; shell: string }>();
@@ -511,35 +866,57 @@ export async function readLiveAdUsers(ctx: LiveAdContext): Promise<import('../sr
 
   const users = uniqueNames.map((raw) => {
     const { shortName } = splitDomainPrincipal(raw);
-    const ldap = ldifBySam.get(shortName.toLowerCase());
+    const rec = snapshot.userRecords.get(shortName.toLowerCase());
+    const first = (key: string): string => rec?.[key]?.[0] || '';
     const posix = passwdMap.get(raw.toLowerCase()) || passwdMap.get(shortName.toLowerCase());
-    const dn = ldap?.distinguishedname || `CN=${shortName},CN=Users,${baseDn}`;
+    const dn = first('distinguishedname') || first('dn') || `CN=${shortName},CN=Users,${baseDn}`;
     const { parentDn } = parseDnParts(dn);
     const ouDn = parentDn || `CN=Users,${baseDn}`;
-    const uac = Number(ldap?.useraccountcontrol || '0');
+    const uac = Number(first('useraccountcontrol') || '0');
     const disabledByUac = (uac & 0x0002) !== 0;
     const pwdNeverExpires = (uac & 0x10000) !== 0;
     const displayName =
-      ldap?.displayname ||
-      [ldap?.givenname, ldap?.sn].filter(Boolean).join(' ') ||
+      first('displayname') ||
+      [first('givenname'), first('sn')].filter(Boolean).join(' ') ||
       (posix?.gecos || shortName).split(',')[0].trim() ||
       shortName;
+
+    const primaryGroupId = first('primarygroupid') || '513';
+    const primaryGroup =
+      snapshot.ridToGroupSam.get(primaryGroupId) ||
+      WELL_KNOWN_PRIMARY_GROUP_RIDS[primaryGroupId] ||
+      'Domain Users';
+
+    const memberOf: string[] = [];
+    const seenGroups = new Set<string>();
+    pushUniqueCi(memberOf, seenGroups, primaryGroup);
+    for (const grpDn of rec?.memberof || []) {
+      const resolved = snapshot.dnToSam.get(grpDn.trim().toLowerCase()) || parseDnParts(grpDn).name;
+      if (resolved) pushUniqueCi(memberOf, seenGroups, resolved);
+    }
+    for (const grpName of reverseMemberOfByDn.get(dn.toLowerCase()) || []) {
+      pushUniqueCi(memberOf, seenGroups, grpName);
+    }
+    for (const grpName of reverseMemberOfBySam.get(shortName.toLowerCase()) || []) {
+      pushUniqueCi(memberOf, seenGroups, grpName);
+    }
+    memberOf.sort((a, b) => a.localeCompare(b, undefined, { numeric: true, sensitivity: 'base' }));
 
     return {
       id: `live-user-${shortName.toLowerCase().replace(/[^a-z0-9_.-]/g, '-')}`,
       dn,
       samAccountName: shortName,
-      userPrincipalName: ldap?.userprincipalname || `${shortName}@${realmLower}`,
-      firstName: ldap?.givenname || '',
-      lastName: ldap?.sn || '',
+      userPrincipalName: first('userprincipalname') || `${shortName}@${realmLower}`,
+      firstName: first('givenname'),
+      lastName: first('sn'),
       displayName,
-      email: ldap?.mail || '',
-      description: ldap?.description || (ctx.role === 'member' ? 'Discovered via AD/winbind' : 'Active Directory user'),
-      title: ldap?.title || '',
-      department: ldap?.department || '',
-      company: ldap?.company || ctx.workgroup,
-      office: ldap?.physicaldeliveryofficename || '',
-      telephoneNumber: ldap?.telephonenumber || '',
+      email: first('mail'),
+      description: first('description') || (ctx.role === 'member' ? 'Discovered via AD/winbind' : 'Active Directory user'),
+      title: first('title'),
+      department: first('department'),
+      company: first('company') || ctx.workgroup,
+      office: first('physicaldeliveryofficename'),
+      telephoneNumber: first('telephonenumber'),
       mobile: '',
       streetAddress: '',
       city: '',
@@ -550,10 +927,10 @@ export async function readLiveAdUsers(ctx: LiveAdContext): Promise<import('../sr
       scriptPath: '',
       homeDrive: '',
       homeDirectory: '',
-      uidNumber: ldap?.uidnumber || posix?.uid || '',
-      gidNumber: ldap?.gidnumber || posix?.gid || '',
-      loginShell: ldap?.loginshell || posix?.shell || '',
-      unixHomeDirectory: ldap?.unixhomedirectory || posix?.home || '',
+      uidNumber: first('uidnumber') || posix?.uid || '',
+      gidNumber: first('gidnumber') || posix?.gid || '',
+      loginShell: first('loginshell') || posix?.shell || '',
+      unixHomeDirectory: first('unixhomedirectory') || posix?.home || '',
       enabled: !disabledByUac,
       lockedOut: false,
       mustChangePassword: false,
@@ -561,8 +938,8 @@ export async function readLiveAdUsers(ctx: LiveAdContext): Promise<import('../sr
       passwordNeverExpires: pwdNeverExpires,
       accountExpires: '',
       ouDn,
-      primaryGroup: 'Domain Users',
-      memberOf: [],
+      primaryGroup,
+      memberOf,
       lastLogon: null,
       createdAt: '',
     };
@@ -579,63 +956,48 @@ export async function readLiveAdGroups(ctx: LiveAdContext): Promise<import('../s
 
   const realmLower = (ctx.realm || ctx.workgroup || 'local').toLowerCase();
   const baseDn = ctx.baseDn || `DC=${realmLower.split('.').join(',DC=')}`;
+  const snapshot = await fetchRawLiveDirectorySnapshot(ctx);
 
-  const ldifBySam = new Map<string, Record<string, string>>();
-  if (ctx.role === 'ad_dc' && resolveBinary('ldbsearch')) {
-    const res = await runSafeCommand(
-      'ldbsearch',
-      ['-H', '/var/lib/samba/private/sam.ldb', '(objectClass=group)', 'sAMAccountName', 'displayName', 'description', 'distinguishedName', 'gidNumber'],
-      { timeoutMs: 20000 }
-    );
-    if (res.exitCode === 0) {
-      for (const rec of parseLdifRecords(res.stdout)) {
-        const sam = rec.samaccountname?.[0];
-        if (!sam) continue;
-        const flat: Record<string, string> = {};
-        for (const [k, v] of Object.entries(rec)) flat[k] = v[0] || '';
-        ldifBySam.set(sam.toLowerCase(), flat);
-      }
+  if (snapshot.rawGroupNames.length === 0) return [];
+  const uniqueNames = snapshot.rawGroupNames;
+
+  // Build reverse index from user `memberOf` DNs -> list of user sAMAccountNames
+  const reverseMembersByGroupDn = new Map<string, string[]>();
+  const reverseMembersByGroupSam = new Map<string, string[]>();
+  const primaryMembersByRid = new Map<string, string[]>();
+
+  for (const rec of snapshot.userRecords.values()) {
+    const userSam = rec.samaccountname?.[0];
+    if (!userSam) continue;
+    const pgId = rec.primarygroupid?.[0] || '';
+    if (pgId) {
+      const list = primaryMembersByRid.get(pgId) || [];
+      if (!list.some((m) => m.toLowerCase() === userSam.toLowerCase())) list.push(userSam);
+      primaryMembersByRid.set(pgId, list);
     }
-  } else if (ctx.role === 'member' && resolveBinary('net')) {
-    const res = await runSafeCommand(
-      'net',
-      ['ads', 'search', '-P', '(objectClass=group)', 'sAMAccountName', 'description', 'distinguishedName'],
-      { timeoutMs: 20000 }
-    );
-    if (res.exitCode === 0 && res.stdout.trim()) {
-      for (const rec of parseNetAdsKeyValues(res.stdout)) {
-        const sam = rec.samaccountname;
-        if (sam) ldifBySam.set(sam.toLowerCase(), rec);
-      }
-    }
-  }
+    for (const grpDn of rec.memberof || []) {
+      const dnKey = grpDn.trim().toLowerCase();
+      if (!dnKey) continue;
+      const list = reverseMembersByGroupDn.get(dnKey) || [];
+      if (!list.some((m) => m.toLowerCase() === userSam.toLowerCase())) list.push(userSam);
+      reverseMembersByGroupDn.set(dnKey, list);
 
-  let rawNames: string[] = Array.from(ldifBySam.values()).map((r) => r.samaccountname).filter(Boolean);
-
-  if (rawNames.length === 0) {
-    if (ctx.role === 'ad_dc' && resolveBinary('samba-tool')) {
-      const res = await runSafeCommand('samba-tool', ['group', 'list'], { timeoutMs: 15000 });
-      if (res.exitCode === 0) {
-        rawNames = res.stdout.split(/\r?\n/).map((l) => l.trim()).filter(Boolean);
-      }
-    } else if (ctx.role === 'member') {
-      if (resolveBinary('wbinfo')) {
-        const res = await runSafeCommand('wbinfo', ['-g'], { timeoutMs: 15000 });
-        if (res.exitCode === 0) {
-          rawNames = res.stdout.split(/\r?\n/).map((l) => l.trim()).filter(Boolean);
-        }
-      }
-      if (rawNames.length === 0 && resolveBinary('net')) {
-        const res = await runSafeCommand('net', ['ads', 'group', '-P'], { timeoutMs: 15000 });
-        if (res.exitCode === 0) {
-          rawNames = res.stdout.split(/\r?\n/).map((l) => l.trim()).filter(Boolean);
-        }
+      const resolvedGroupSam = snapshot.dnToSam.get(dnKey) || parseDnParts(grpDn).name;
+      if (resolvedGroupSam) {
+        const gKey = resolvedGroupSam.toLowerCase();
+        const gList = reverseMembersByGroupSam.get(gKey) || [];
+        if (!gList.some((m) => m.toLowerCase() === userSam.toLowerCase())) gList.push(userSam);
+        reverseMembersByGroupSam.set(gKey, gList);
       }
     }
   }
 
-  if (rawNames.length === 0) return [];
-  const uniqueNames = Array.from(new Set(rawNames));
+  for (const comp of snapshot.computerRecords.values()) {
+    if (!comp.primaryGroupId) continue;
+    const list = primaryMembersByRid.get(comp.primaryGroupId) || [];
+    if (!list.some((m) => m.toLowerCase() === comp.sam.toLowerCase())) list.push(comp.sam);
+    primaryMembersByRid.set(comp.primaryGroupId, list);
+  }
 
   const groupMap = new Map<string, { gid: string; members: string[] }>();
   if (resolveBinary('getent') && uniqueNames.length > 0) {
@@ -659,38 +1021,54 @@ export async function readLiveAdGroups(ctx: LiveAdContext): Promise<import('../s
     }
   }
 
-  const builtInSet = new Set([
-    'domain admins',
-    'domain users',
-    'domain computers',
-    'domain controllers',
-    'enterprise admins',
-    'schema admins',
-    'server operators',
-    'account operators',
-    'backup operators',
-    'administrators',
-  ]);
-
   const groups = uniqueNames.map((raw) => {
     const { shortName } = splitDomainPrincipal(raw);
-    const ldap = ldifBySam.get(shortName.toLowerCase());
+    const rec = snapshot.groupRecords.get(shortName.toLowerCase());
+    const first = (key: string): string => rec?.[key]?.[0] || '';
     const posix = groupMap.get(raw.toLowerCase()) || groupMap.get(shortName.toLowerCase());
-    const dn = ldap?.distinguishedname || `CN=${shortName},CN=Users,${baseDn}`;
+    const dn = first('distinguishedname') || first('dn') || `CN=${shortName},CN=Users,${baseDn}`;
     const { parentDn } = parseDnParts(dn);
     const ouDn = parentDn || `CN=Users,${baseDn}`;
+    const isCritical = first('iscriticalsystemobject').toLowerCase() === 'true';
+    const category = classifyAdGroupCategory(shortName, dn, { isCriticalSystemObject: isCritical });
+    const { groupType, groupScope } = parseGroupTypeFlags(first('grouptype'));
+
+    const members: string[] = [];
+    const seenMembers = new Set<string>();
+    for (const memberDn of rec?.member || []) {
+      const resolved = snapshot.dnToSam.get(memberDn.trim().toLowerCase()) || parseDnParts(memberDn).name;
+      if (resolved) pushUniqueCi(members, seenMembers, resolved);
+    }
+    for (const m of reverseMembersByGroupDn.get(dn.toLowerCase()) || []) {
+      pushUniqueCi(members, seenMembers, m);
+    }
+    for (const m of reverseMembersByGroupSam.get(shortName.toLowerCase()) || []) {
+      pushUniqueCi(members, seenMembers, m);
+    }
+    const rid = extractSidRid(first('objectsid'));
+    if (rid) {
+      for (const m of primaryMembersByRid.get(rid) || []) {
+        pushUniqueCi(members, seenMembers, m);
+      }
+    }
+    for (const m of posix?.members || []) {
+      pushUniqueCi(members, seenMembers, m);
+    }
+    members.sort((a, b) => a.localeCompare(b, undefined, { numeric: true, sensitivity: 'base' }));
+
     return {
       id: `live-grp-${shortName.toLowerCase().replace(/[^a-z0-9_.-]/g, '-')}`,
       dn,
       samAccountName: shortName,
-      displayName: ldap?.displayname || shortName,
-      description: ldap?.description || (ctx.role === 'member' ? 'Discovered via AD/winbind' : 'Active Directory group'),
-      groupType: 'security' as const,
-      groupScope: 'global' as const,
-      gidNumber: ldap?.gidnumber || posix?.gid || '',
+      displayName: first('displayname') || shortName,
+      description: first('description') || (ctx.role === 'member' ? 'Discovered via AD/winbind' : 'Active Directory group'),
+      groupType,
+      groupScope,
+      gidNumber: first('gidnumber') || posix?.gid || '',
       ouDn,
-      members: posix?.members || [],
-      builtIn: builtInSet.has(shortName.toLowerCase()),
+      members,
+      builtIn: category !== 'custom',
+      category,
       createdAt: '',
     };
   });

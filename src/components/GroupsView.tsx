@@ -1,6 +1,6 @@
 import { useCallback, useEffect, useMemo, useState, type RefObject } from 'react';
-import { Plus, Trash2 } from 'lucide-react';
-import type { AdGroup, AdGroupScope, AdGroupType, AdUser, AuthUser, OrganizationalUnit } from '../types.ts';
+import { Plus, Trash2, X } from 'lucide-react';
+import type { AdGroup, AdGroupCategory, AdGroupScope, AdGroupType, AdUser, AuthUser, OrganizationalUnit } from '../types.ts';
 import { apiFetch } from '../api.ts';
 import {
   Button,
@@ -34,6 +34,7 @@ export function GroupsView({
   const [users, setUsers] = useState<AdUser[]>([]);
   const [ous, setOus] = useState<OrganizationalUnit[]>([]);
   const [query, setQuery] = useState('');
+  const [memberFilter, setMemberFilter] = useState('');
   const { sortKey, sortDir, toggleSort } = useSortState('samAccountName', 'asc');
 
   // Created (custom) groups state
@@ -43,6 +44,14 @@ export function GroupsView({
   const [customHasMore, setCustomHasMore] = useState(false);
   const [customLoading, setCustomLoading] = useState(true);
   const [customLoadingMore, setCustomLoadingMore] = useState(false);
+
+  // Default Active Directory groups state
+  const [defaultGroups, setDefaultGroups] = useState<AdGroup[]>([]);
+  const [defaultTotal, setDefaultTotal] = useState(0);
+  const [defaultOffset, setDefaultOffset] = useState(0);
+  const [defaultHasMore, setDefaultHasMore] = useState(false);
+  const [defaultLoading, setDefaultLoading] = useState(true);
+  const [defaultLoadingMore, setDefaultLoadingMore] = useState(false);
 
   // Built-in groups state
   const [builtinGroups, setBuiltinGroups] = useState<AdGroup[]>([]);
@@ -60,10 +69,13 @@ export function GroupsView({
   const [busy, setBusy] = useState(false);
 
   const fetchCategoryPage = useCallback(
-    async (category: 'custom' | 'builtin', offset: number, append: boolean) => {
+    async (category: AdGroupCategory, offset: number, append: boolean) => {
       if (category === 'custom') {
         if (append) setCustomLoadingMore(true);
         else setCustomLoading(true);
+      } else if (category === 'default') {
+        if (append) setDefaultLoadingMore(true);
+        else setDefaultLoading(true);
       } else {
         if (append) setBuiltinLoadingMore(true);
         else setBuiltinLoading(true);
@@ -88,6 +100,11 @@ export function GroupsView({
           setCustomTotal(gRes.total);
           if (!append) setCustomOffset(gRes.offset);
           setCustomHasMore(gRes.hasMore);
+        } else if (category === 'default') {
+          setDefaultGroups((prev) => (append ? [...prev, ...gRes.groups] : gRes.groups));
+          setDefaultTotal(gRes.total);
+          if (!append) setDefaultOffset(gRes.offset);
+          setDefaultHasMore(gRes.hasMore);
         } else {
           setBuiltinGroups((prev) => (append ? [...prev, ...gRes.groups] : gRes.groups));
           setBuiltinTotal(gRes.total);
@@ -100,6 +117,9 @@ export function GroupsView({
         if (category === 'custom') {
           if (append) setCustomLoadingMore(false);
           else setCustomLoading(false);
+        } else if (category === 'default') {
+          if (append) setDefaultLoadingMore(false);
+          else setDefaultLoading(false);
         } else {
           if (append) setBuiltinLoadingMore(false);
           else setBuiltinLoading(false);
@@ -125,6 +145,7 @@ export function GroupsView({
   const load = useCallback(async () => {
     await Promise.all([
       fetchCategoryPage('custom', 0, false),
+      fetchCategoryPage('default', 0, false),
       fetchCategoryPage('builtin', 0, false),
       loadMeta(),
     ]);
@@ -138,6 +159,7 @@ export function GroupsView({
     const handle = window.setTimeout(() => {
       void Promise.all([
         fetchCategoryPage('custom', 0, false),
+        fetchCategoryPage('default', 0, false),
         fetchCategoryPage('builtin', 0, false),
       ]);
     }, query ? 180 : 0);
@@ -149,12 +171,18 @@ export function GroupsView({
     void fetchCategoryPage('custom', customOffset + customGroups.length, true);
   }, [customLoadingMore, customLoading, customHasMore, fetchCategoryPage, customOffset, customGroups.length]);
 
+  const handleLoadMoreDefault = useCallback(() => {
+    if (defaultLoadingMore || defaultLoading || !defaultHasMore) return;
+    void fetchCategoryPage('default', defaultOffset + defaultGroups.length, true);
+  }, [defaultLoadingMore, defaultLoading, defaultHasMore, fetchCategoryPage, defaultOffset, defaultGroups.length]);
+
   const handleLoadMoreBuiltin = useCallback(() => {
     if (builtinLoadingMore || builtinLoading || !builtinHasMore) return;
     void fetchCategoryPage('builtin', builtinOffset + builtinGroups.length, true);
   }, [builtinLoadingMore, builtinLoading, builtinHasMore, fetchCategoryPage, builtinOffset, builtinGroups.length]);
 
   const customSentinelRef = useScrollSentinel(handleLoadMoreCustom, customHasMore && !customLoadingMore && !customLoading);
+  const defaultSentinelRef = useScrollSentinel(handleLoadMoreDefault, defaultHasMore && !defaultLoadingMore && !defaultLoading);
   const builtinSentinelRef = useScrollSentinel(handleLoadMoreBuiltin, builtinHasMore && !builtinLoadingMore && !builtinLoading);
 
   const ouOptions = useMemo(() => {
@@ -197,8 +225,10 @@ export function GroupsView({
       ouDn: baseDn ? `CN=Users,${baseDn}` : '',
       members: [],
       builtIn: false,
+      category: 'custom',
       createdAt: '',
     });
+    setMemberFilter('');
     setIsNew(true);
     setError(null);
     setDrawerOpen(true);
@@ -206,10 +236,28 @@ export function GroupsView({
 
   const openEdit = (grp: AdGroup) => {
     setEditing(JSON.parse(JSON.stringify(grp)) as AdGroup);
+    setMemberFilter('');
     setIsNew(false);
     setError(null);
     setDrawerOpen(true);
   };
+
+  const usersBySamLower = useMemo(() => {
+    const map = new Map<string, AdUser>();
+    for (const u of users) map.set(u.samAccountName.toLowerCase(), u);
+    return map;
+  }, [users]);
+
+  const filteredMemberUsers = useMemo(() => {
+    const q = memberFilter.trim().toLowerCase();
+    if (!q) return sortedUsers;
+    return sortedUsers.filter(
+      (u) =>
+        u.displayName.toLowerCase().includes(q) ||
+        u.samAccountName.toLowerCase().includes(q) ||
+        u.userPrincipalName.toLowerCase().includes(q)
+    );
+  }, [sortedUsers, memberFilter]);
 
   const handleSave = async () => {
     if (!editing) return;
@@ -426,8 +474,24 @@ export function GroupsView({
         })}
 
         {renderGroupSection({
+          title: 'Default Active Directory Groups',
+          description: 'Standard domain-level groups created when Active Directory is provisioned (Domain Admins, Domain Users, Domain Computers, etc.).',
+          items: defaultGroups,
+          total: defaultTotal,
+          offset: defaultOffset,
+          hasMore: defaultHasMore,
+          isLoading: defaultLoading,
+          isLoadingMore: defaultLoadingMore,
+          emptyTitle: 'No matching default AD groups',
+          emptyDescription: 'Clear or adjust your search filter to view default Active Directory groups.',
+          onLoadMore: handleLoadMoreDefault,
+          onGoToPage: (page) => void fetchCategoryPage('default', Math.max(0, (page - 1) * PAGE_SIZE), false),
+          sentinelRef: defaultSentinelRef,
+        })}
+
+        {renderGroupSection({
           title: 'Built-in Groups',
-          description: 'Default Active Directory system and domain privilege groups.',
+          description: 'Domain-local system privilege groups inside the Builtin container (Administrators, Server Operators, Backup Operators, etc.).',
           items: builtinGroups,
           total: builtinTotal,
           offset: builtinOffset,
@@ -530,37 +594,112 @@ export function GroupsView({
                 disabled={!canEdit}
               />
             </Field>
-            <div className="pt-2">
-              <p className="text-[13px] font-medium text-[#0F172A] mb-2">
-                Members ({editing.members.length})
+            <div className="pt-2 space-y-3">
+              <p className="text-[13px] font-medium text-[#0F172A]">
+                Current Members ({editing.members.length})
               </p>
-              <div className="rounded-md border border-[#E2E8F0] divide-y divide-[#E2E8F0] max-h-64 overflow-y-auto">
-                {sortedUsers.map((u) => {
-                  const checked = editing.members.some(
-                    (m) => m.toLowerCase() === u.samAccountName.toLowerCase()
-                  );
-                  return (
-                    <label
-                      key={u.id}
-                      className="flex items-center gap-3 px-3.5 py-2 text-sm hover:bg-[#F8FAFC] cursor-pointer"
-                    >
-                      <input
-                        type="checkbox"
-                        checked={checked}
-                        disabled={!canEdit}
-                        onChange={() => {
-                          const next = checked
-                            ? editing.members.filter((m) => m.toLowerCase() !== u.samAccountName.toLowerCase())
-                            : [...editing.members, u.samAccountName];
-                          setEditing({ ...editing, members: next });
-                        }}
-                        className="h-4 w-4 accent-[#0066CC]"
-                      />
-                      <span className="font-medium text-[#0F172A]">{u.displayName}</span>
-                      <span className="font-mono text-xs text-[#64748B]">{u.samAccountName}</span>
-                    </label>
-                  );
-                })}
+              {editing.members.length === 0 ? (
+                <p className="rounded-md border border-dashed border-[#CBD5E1] bg-[#F8FAFC] px-3.5 py-2.5 text-xs text-[#64748B]">
+                  No members currently assigned to this group.
+                </p>
+              ) : (
+                <div className="rounded-md border border-[#E2E8F0] divide-y divide-[#E2E8F0] max-h-48 overflow-y-auto bg-[#F8FAFC]">
+                  {[...editing.members]
+                    .sort((a, b) => a.localeCompare(b, undefined, { numeric: true, sensitivity: 'base' }))
+                    .map((memberName) => {
+                      const matchedUser = usersBySamLower.get(memberName.toLowerCase());
+                      return (
+                        <div
+                          key={memberName}
+                          className="flex items-center justify-between gap-3 px-3.5 py-2 text-sm"
+                        >
+                          <div className="min-w-0">
+                            <span className="font-medium text-[#0F172A]">
+                              {matchedUser?.displayName || memberName}
+                            </span>
+                            {matchedUser ? (
+                              <span className="ml-2 font-mono text-xs text-[#64748B]">
+                                {matchedUser.samAccountName}
+                              </span>
+                            ) : (
+                              <span className="ml-2 text-xs text-[#64748B]">
+                                (group / computer / system account)
+                              </span>
+                            )}
+                          </div>
+                          {canEdit ? (
+                            <button
+                              type="button"
+                              onClick={() =>
+                                setEditing({
+                                  ...editing,
+                                  members: editing.members.filter(
+                                    (m) => m.toLowerCase() !== memberName.toLowerCase()
+                                  ),
+                                })
+                              }
+                              className="inline-flex items-center gap-1 rounded px-2 py-0.5 text-xs text-[#B91C1C] hover:bg-[#FEE2E2]/60 cursor-pointer shrink-0"
+                              aria-label={`Remove ${memberName}`}
+                            >
+                              <X className="h-3 w-3" />
+                              Remove
+                            </button>
+                          ) : null}
+                        </div>
+                      );
+                    })}
+                </div>
+              )}
+
+              <div className="space-y-2 pt-1">
+                <div className="flex flex-wrap items-center justify-between gap-2">
+                  <p className="text-[13px] font-medium text-[#0F172A]">
+                    Add or Remove Users
+                  </p>
+                  <input
+                    type="text"
+                    value={memberFilter}
+                    onChange={(e) => setMemberFilter(e.target.value)}
+                    placeholder="Filter users..."
+                    className={`${inputCls} text-xs py-1 max-w-[200px]`}
+                  />
+                </div>
+                <div className="rounded-md border border-[#E2E8F0] divide-y divide-[#E2E8F0] max-h-60 overflow-y-auto">
+                  {filteredMemberUsers.length === 0 ? (
+                    <p className="px-3.5 py-4 text-xs text-[#64748B] text-center">
+                      No users match your filter.
+                    </p>
+                  ) : (
+                    filteredMemberUsers.map((u) => {
+                      const checked = editing.members.some(
+                        (m) => m.toLowerCase() === u.samAccountName.toLowerCase()
+                      );
+                      return (
+                        <label
+                          key={u.id}
+                          className={`flex items-center gap-3 px-3.5 py-2 text-sm cursor-pointer ${
+                            checked ? 'bg-[#EBF4FF]/60 hover:bg-[#EBF4FF]' : 'hover:bg-[#F8FAFC]'
+                          }`}
+                        >
+                          <input
+                            type="checkbox"
+                            checked={checked}
+                            disabled={!canEdit}
+                            onChange={() => {
+                              const next = checked
+                                ? editing.members.filter((m) => m.toLowerCase() !== u.samAccountName.toLowerCase())
+                                : [...editing.members, u.samAccountName];
+                              setEditing({ ...editing, members: next });
+                            }}
+                            className="h-4 w-4 accent-[#0066CC]"
+                          />
+                          <span className="font-medium text-[#0F172A]">{u.displayName}</span>
+                          <span className="font-mono text-xs text-[#64748B]">{u.samAccountName}</span>
+                        </label>
+                      );
+                    })
+                  )}
+                </div>
               </div>
             </div>
           </div>

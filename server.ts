@@ -85,6 +85,7 @@ import {
   authenticateLiveUnixUser,
   changeLiveAdPassword,
   changeLiveUnixPassword,
+  classifyAdGroupCategory,
   clearLiveAdCache,
   isLiveUnixAuthAvailable,
   SAMBA_CONSOLE_GROUP,
@@ -2632,6 +2633,78 @@ app.post('/api/ad/users', requireAuth, requireCapability('manageUsers'), async (
 
 app.put('/api/ad/users/:id', requireAuth, requireCapability('manageUsers'), async (req: AuthedRequest, res) => {
   try {
+    const system = await inspectSystemStatus();
+    const isLiveAd = system.mode === 'live' && system.role !== 'standalone';
+    if (isLiveAd) {
+      assertValid(
+        system.role === 'ad_dc',
+        'Updating Active Directory user memberships directly requires running on an AD Domain Controller.'
+      );
+      const liveCtx = {
+        role: system.role,
+        realm: system.realm,
+        workgroup: system.workgroup,
+        baseDn: system.baseDn,
+      };
+      const liveUsers = await readLiveAdUsers(liveCtx);
+      const liveUser = liveUsers.find((u) => u.id === req.params.id);
+      assertValid(Boolean(liveUser), 'AD user not found.');
+      if (!liveUser) return;
+
+      const commandsRun: string[] = [];
+      if (Array.isArray(req.body.memberOf)) {
+        const desired = cleanStringList(req.body.memberOf, 120);
+        const primaryLower = (liveUser.primaryGroup || 'Domain Users').toLowerCase();
+        const currentSet = new Set(liveUser.memberOf.map((g) => g.toLowerCase()));
+        const desiredSet = new Set(desired.map((g) => g.toLowerCase()));
+        const currentByLower = new Map(liveUser.memberOf.map((g) => [g.toLowerCase(), g]));
+        const desiredByLower = new Map(desired.map((g) => [g.toLowerCase(), g]));
+
+        const toAdd = Array.from(desiredSet)
+          .filter((k) => !currentSet.has(k) && k !== primaryLower)
+          .map((k) => desiredByLower.get(k)!);
+        const toRemove = Array.from(currentSet)
+          .filter((k) => !desiredSet.has(k) && k !== primaryLower)
+          .map((k) => currentByLower.get(k)!);
+
+        for (const grpName of toAdd) {
+          const r = await runSafeCommand('samba-tool', ['group', 'addmembers', grpName, liveUser.samAccountName]);
+          commandsRun.push(r.command);
+          if (r.exitCode !== 0) {
+            res.status(500).json({ error: r.stderr || `Failed to add ${liveUser.samAccountName} to "${grpName}".` });
+            return;
+          }
+        }
+        for (const grpName of toRemove) {
+          const r = await runSafeCommand('samba-tool', ['group', 'removemembers', grpName, liveUser.samAccountName]);
+          commandsRun.push(r.command);
+          if (r.exitCode !== 0) {
+            res.status(500).json({ error: r.stderr || `Failed to remove ${liveUser.samAccountName} from "${grpName}".` });
+            return;
+          }
+        }
+        clearLiveAdCache();
+      }
+
+      const refreshedUsers = await readLiveAdUsers(liveCtx);
+      const updatedUser = refreshedUsers.find((u) => u.id === liveUser.id) || liveUser;
+      const audit = store.appendAudit(
+        createAuditEntry({
+          actor: req.auth!.username,
+          actorType: req.auth!.accountType,
+          category: 'user',
+          summary: `Updated AD user ${liveUser.samAccountName} group memberships`,
+          command: commandsRun.join(' && ') || `samba-tool user show ${liveUser.samAccountName}`,
+          mode: system.mode,
+          exitCode: 0,
+          durationMs: 48,
+          stdout: `Updated group memberships for ${liveUser.dn}.`,
+        })
+      );
+      res.json({ user: updatedUser, audit });
+      return;
+    }
+
     const state = store.get();
     const { mode } = detectActiveMode();
     const user = state.adUsers.find((u) => u.id === req.params.id);
@@ -2921,7 +2994,7 @@ app.delete('/api/ad/users/:id', requireAuth, requireCapability('manageUsers'), a
 app.get('/api/ad/groups', requireAuth, async (req, res) => {
   const system = await inspectSystemStatus();
   const isLiveAd = system.mode === 'live' && system.role !== 'standalone';
-  const allGroups = isLiveAd
+  const rawGroups = isLiveAd
     ? await readLiveAdGroups({
         role: system.role,
         realm: system.realm,
@@ -2929,14 +3002,23 @@ app.get('/api/ad/groups', requireAuth, async (req, res) => {
         baseDn: system.baseDn,
       })
     : store.get().adGroups;
+  const allGroups = rawGroups.map((g) => {
+    const category = g.category || classifyAdGroupCategory(g.samAccountName, g.dn, { builtInFlag: g.builtIn });
+    return {
+      ...g,
+      category,
+      builtIn: category !== 'custom',
+    };
+  });
   const source = isLiveAd ? (system.role === 'member' ? 'net-ads' : 'ldbsearch') : 'simulator';
   const query = parseListQuery(req);
   const ouFilter = typeof req.query.ouDn === 'string' ? req.query.ouDn.trim().toLowerCase() : '';
   const categoryFilter = typeof req.query.category === 'string' ? req.query.category.trim().toLowerCase() : '';
   const scoped = allGroups.filter((g) => {
     if (ouFilter && g.ouDn.toLowerCase() !== ouFilter) return false;
-    if (categoryFilter === 'builtin' && !g.builtIn) return false;
-    if (categoryFilter === 'custom' && g.builtIn) return false;
+    if (categoryFilter === 'custom' && g.category !== 'custom') return false;
+    if (categoryFilter === 'default' && g.category !== 'default') return false;
+    if (categoryFilter === 'builtin' && g.category !== 'builtin') return false;
     return true;
   });
   const paged = applyListQuery(
@@ -3002,6 +3084,7 @@ app.post('/api/ad/groups', requireAuth, requireCapability('manageGroups'), async
       ouDn,
       members: cleanStringList(req.body?.members, 100),
       builtIn: false,
+      category: 'custom',
       createdAt: new Date().toISOString(),
     };
 
@@ -3046,8 +3129,89 @@ app.post('/api/ad/groups', requireAuth, requireCapability('manageGroups'), async
   }
 });
 
-app.put('/api/ad/groups/:id', requireAuth, requireCapability('manageGroups'), (req: AuthedRequest, res) => {
+app.put('/api/ad/groups/:id', requireAuth, requireCapability('manageGroups'), async (req: AuthedRequest, res) => {
   try {
+    const system = await inspectSystemStatus();
+    const isLiveAd = system.mode === 'live' && system.role !== 'standalone';
+    if (isLiveAd) {
+      assertValid(
+        system.role === 'ad_dc',
+        'Updating Active Directory group memberships directly requires running on an AD Domain Controller.'
+      );
+      const liveCtx = {
+        role: system.role,
+        realm: system.realm,
+        workgroup: system.workgroup,
+        baseDn: system.baseDn,
+      };
+      const liveGroups = await readLiveAdGroups(liveCtx);
+      const liveGroup = liveGroups.find((g) => g.id === req.params.id);
+      assertValid(Boolean(liveGroup), 'AD group not found.');
+      if (!liveGroup) return;
+
+      const commandsRun: string[] = [];
+      if (Array.isArray(req.body.members)) {
+        const nextMembers = cleanStringList(req.body.members, 500);
+        const currentSet = new Set(liveGroup.members.map((m) => m.toLowerCase()));
+        const nextSet = new Set(nextMembers.map((m) => m.toLowerCase()));
+        const currentByLower = new Map(liveGroup.members.map((m) => [m.toLowerCase(), m]));
+        const nextByLower = new Map(nextMembers.map((m) => [m.toLowerCase(), m]));
+
+        const toAdd = Array.from(nextSet)
+          .filter((k) => !currentSet.has(k))
+          .map((k) => nextByLower.get(k)!);
+        const toRemove = Array.from(currentSet)
+          .filter((k) => !nextSet.has(k))
+          .map((k) => currentByLower.get(k)!);
+
+        if (toAdd.length > 0) {
+          const r = await runSafeCommand('samba-tool', [
+            'group',
+            'addmembers',
+            liveGroup.samAccountName,
+            toAdd.join(','),
+          ]);
+          commandsRun.push(r.command);
+          if (r.exitCode !== 0) {
+            res.status(500).json({ error: r.stderr || `Failed to add members to "${liveGroup.samAccountName}".` });
+            return;
+          }
+        }
+        if (toRemove.length > 0) {
+          const r = await runSafeCommand('samba-tool', [
+            'group',
+            'removemembers',
+            liveGroup.samAccountName,
+            toRemove.join(','),
+          ]);
+          commandsRun.push(r.command);
+          if (r.exitCode !== 0) {
+            res.status(500).json({ error: r.stderr || `Failed to remove members from "${liveGroup.samAccountName}".` });
+            return;
+          }
+        }
+        clearLiveAdCache();
+      }
+
+      const refreshedGroups = await readLiveAdGroups(liveCtx);
+      const updatedGroup = refreshedGroups.find((g) => g.id === liveGroup.id) || liveGroup;
+      const audit = store.appendAudit(
+        createAuditEntry({
+          actor: req.auth!.username,
+          actorType: req.auth!.accountType,
+          category: 'group',
+          summary: `Updated AD group ${liveGroup.samAccountName} (${updatedGroup.members.length} members)`,
+          command: commandsRun.join(' && ') || `samba-tool group listmembers ${liveGroup.samAccountName}`,
+          mode: system.mode,
+          exitCode: 0,
+          durationMs: 36,
+          stdout: `Updated group ${liveGroup.samAccountName}.`,
+        })
+      );
+      res.json({ group: updatedGroup, audit });
+      return;
+    }
+
     const state = store.get();
     const { mode } = detectActiveMode();
     const group = state.adGroups.find((g) => g.id === req.params.id);
