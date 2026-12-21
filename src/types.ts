@@ -453,6 +453,24 @@ export interface FleetSharesResponse {
   servers: FleetShareServerStatus[];
 }
 
+export interface FsBrowseEntry {
+  name: string;
+  path: string;
+  isSymlink: boolean;
+  readable: boolean;
+  writable: boolean;
+  modifiedAt: string | null;
+}
+
+export interface FsBrowseResponse {
+  currentPath: string;
+  parentPath: string | null;
+  allowedRoots: string[];
+  mode: ServerMode;
+  canCreate: boolean;
+  entries: FsBrowseEntry[];
+}
+
 export interface AppUpdateInstallStatus {
   state: 'idle' | 'running' | 'completed' | 'failed';
   startedAt: string | null;

@@ -1,8 +1,9 @@
 import React, { useCallback, useEffect, useMemo, useState } from 'react';
-import { Plus, RefreshCw, Trash2 } from 'lucide-react';
+import { FolderOpen, Plus, RefreshCw, Trash2 } from 'lucide-react';
 import type { AuthUser, FleetShareEntry, FleetShareServerStatus, FleetSharesResponse, SmbShare } from '../types.ts';
 import type { PeerWithSession } from './SettingsView.tsx';
 import { ApiError, apiFetch, apiFetchForPeer } from '../api.ts';
+import { FolderBrowserModal } from './FolderBrowserModal.tsx';
 import {
   Button,
   CommandPreview,
@@ -122,6 +123,32 @@ export function SharesView({
   const [error, setError] = useState<string | null>(null);
   const [busy, setBusy] = useState(false);
   const [deleteTarget, setDeleteTarget] = useState<{ share: SmbShare; serverId: string; serverName: string } | null>(null);
+  const [browseOpen, setBrowseOpen] = useState(false);
+
+  const browseFetchFn = useCallback(
+    <T,>(url: string, opts?: RequestInit) =>
+      unifiedAvailable ? apiFetchForPeer<T>(targetServerId, url, opts) : apiFetch<T>(url, opts),
+    [unifiedAvailable, targetServerId]
+  );
+
+  const handleBrowsePeerAuth = useCallback(
+    (msg: string) => {
+      const peer = peers.find((p) => p.id === targetServerId);
+      if (peer && onRequestPeerAuth) {
+        setBrowseOpen(false);
+        onRequestPeerAuth(peer, msg);
+      }
+    },
+    [peers, targetServerId, onRequestPeerAuth]
+  );
+
+  const handleBrowseSelect = useCallback((selectedPath: string) => {
+    setEditing((prev) => (prev ? { ...prev, path: selectedPath } : prev));
+  }, []);
+
+  const handleBrowseClose = useCallback(() => {
+    setBrowseOpen(false);
+  }, []);
 
   useEffect(() => {
     if (!unifiedAvailable) {
@@ -311,6 +338,7 @@ export function SharesView({
         });
         onNotify(`Updated SMB share [${editing.name}]${unifiedAvailable ? ` on ${serverLabel}` : ''}`);
       }
+      setBrowseOpen(false);
       setDrawerOpen(false);
       await load();
     } catch (err) {
@@ -570,10 +598,19 @@ export function SharesView({
             ? `${serverLabelById.get(targetServerId) || targetServerId} · ${editing?.path || ''}`
             : editing?.path
         }
-        onClose={() => setDrawerOpen(false)}
+        onClose={() => {
+          setBrowseOpen(false);
+          setDrawerOpen(false);
+        }}
         footer={
           <>
-            <Button variant="secondary" onClick={() => setDrawerOpen(false)}>
+            <Button
+              variant="secondary"
+              onClick={() => {
+                setBrowseOpen(false);
+                setDrawerOpen(false);
+              }}
+            >
               Cancel
             </Button>
             {canEdit ? (
@@ -650,26 +687,39 @@ export function SharesView({
                       placeholder="finance"
                     />
                   </Field>
-                  <Field label="Filesystem Path" required>
+                  <Field label="Description / Comment">
+                    <input
+                      type="text"
+                      value={editing.comment}
+                      onChange={(e) => setEditing({ ...editing, comment: e.target.value })}
+                      className={inputCls}
+                      disabled={!canEdit}
+                      placeholder="Department shared workspace"
+                    />
+                  </Field>
+                </div>
+                <Field label="Filesystem Path" required>
+                  <div className="flex items-center gap-2">
                     <input
                       type="text"
                       value={editing.path}
                       onChange={(e) => setEditing({ ...editing, path: e.target.value })}
-                      className={monoInputCls}
+                      className={`${monoInputCls} flex-1 min-w-0`}
                       disabled={!canEdit}
                       placeholder="/srv/samba/finance"
                     />
-                  </Field>
-                </div>
-                <Field label="Description / Comment">
-                  <input
-                    type="text"
-                    value={editing.comment}
-                    onChange={(e) => setEditing({ ...editing, comment: e.target.value })}
-                    className={inputCls}
-                    disabled={!canEdit}
-                    placeholder="Department shared workspace"
-                  />
+                    <Button
+                      type="button"
+                      variant="secondary"
+                      size="sm"
+                      disabled={!canEdit}
+                      onClick={() => setBrowseOpen(true)}
+                      className="shrink-0 whitespace-nowrap"
+                    >
+                      <FolderOpen className="h-3.5 w-3.5" />
+                      Browse...
+                    </Button>
+                  </div>
                 </Field>
                 <div className="divide-y divide-[#E2E8F0] border-t border-b border-[#E2E8F0]">
                   <ToggleSwitch
@@ -847,6 +897,21 @@ export function SharesView({
         onConfirm={handleDelete}
         onCancel={() => setDeleteTarget(null)}
         busy={busy}
+      />
+
+      <FolderBrowserModal
+        open={browseOpen && drawerOpen}
+        serverLabel={
+          unifiedAvailable
+            ? serverLabelById.get(targetServerId) || targetServerId
+            : localHostname
+        }
+        initialPath={editing?.path || ''}
+        canCreate={canEdit}
+        fetchFn={browseFetchFn}
+        onPeerAuthRequired={handleBrowsePeerAuth}
+        onSelect={handleBrowseSelect}
+        onClose={handleBrowseClose}
       />
     </div>
   );

@@ -44,6 +44,8 @@ import type {
   FleetSharesResponse,
   FleetUpdateResult,
   FleetUpdateServerStatus,
+  FsBrowseEntry,
+  FsBrowseResponse,
 } from './src/types.ts';
 import {
   checkGithubForUpdates,
@@ -1942,6 +1944,505 @@ app.delete('/api/shares/:name', requireAuth, requireCapability('manageShares'), 
     sendError(res, err);
   }
 });
+
+// Safe Filesystem Directory Browser (for SMB Share path selection & creation)
+class FsRouteError extends Error {
+  statusCode: number;
+  constructor(message: string, statusCode = 400) {
+    super(message);
+    this.statusCode = statusCode;
+  }
+}
+
+const BLOCKED_FS_PREFIXES = [
+  '/proc',
+  '/sys',
+  '/dev',
+  '/run',
+  '/boot',
+  '/root',
+  '/etc',
+  '/usr',
+  '/bin',
+  '/sbin',
+  '/lib',
+  '/lib64',
+  '/snap',
+  '/lost+found',
+];
+
+const CANDIDATE_FS_ROOTS = [
+  '/srv/samba',
+  '/srv',
+  '/mnt',
+  '/media',
+  '/data',
+  '/home',
+  '/tank',
+  '/shares',
+  '/exports',
+];
+
+const SIM_DEFAULT_DIRECTORIES = [
+  '/srv/samba',
+  '/srv/samba/public',
+  '/srv/samba/finance',
+  '/srv/samba/hr',
+  '/srv/samba/engineering',
+  '/mnt/storage',
+  '/mnt/backups',
+  '/data/shares',
+];
+
+const NEW_DIR_NAME_RE = /^[A-Za-z0-9._ -]{1,128}$/;
+
+function isBlockedFsPath(p: string): boolean {
+  const normalized = path.posix.normalize(p);
+  return BLOCKED_FS_PREFIXES.some(
+    (prefix) => normalized === prefix || normalized.startsWith(`${prefix}/`)
+  );
+}
+
+function normalizeSafeAbsPath(raw: unknown): string {
+  if (typeof raw !== 'string') {
+    throw new FsRouteError('Directory path must be a string.', 400);
+  }
+  const trimmed = raw.trim();
+  if (!trimmed) {
+    throw new FsRouteError('Directory path is required.', 400);
+  }
+  if (trimmed.includes('\0') || trimmed.includes('\\')) {
+    throw new FsRouteError('Directory path contains invalid characters.', 400);
+  }
+  if (!trimmed.startsWith('/')) {
+    throw new FsRouteError('Directory path must be an absolute path starting with "/".', 400);
+  }
+  const segments = trimmed.split('/');
+  if (segments.some((seg) => seg === '..')) {
+    throw new FsRouteError('Parent directory traversal ("..") is not allowed.', 400);
+  }
+  const normalized = path.posix.normalize(trimmed);
+  if (normalized.length > 1 && normalized.endsWith('/')) {
+    return normalized.slice(0, -1);
+  }
+  return normalized;
+}
+
+function isValidNewDirName(raw: unknown): string {
+  if (typeof raw !== 'string') {
+    throw new FsRouteError('Folder name must be a string.', 400);
+  }
+  const trimmed = raw.trim();
+  if (!trimmed || trimmed === '.' || trimmed === '..') {
+    throw new FsRouteError('Enter a valid folder name.', 400);
+  }
+  if (trimmed.includes('/') || trimmed.includes('\\') || trimmed.includes('\0')) {
+    throw new FsRouteError('Folder name cannot contain slashes or null characters.', 400);
+  }
+  if (!NEW_DIR_NAME_RE.test(trimmed)) {
+    throw new FsRouteError(
+      'Folder name may only contain letters, numbers, spaces, dots, hyphens, and underscores (max 128 characters).',
+      400
+    );
+  }
+  return trimmed;
+}
+
+function addAncestors(set: Set<string>, dirPath: string): void {
+  let curr = path.posix.normalize(dirPath);
+  if (curr.length > 1 && curr.endsWith('/')) curr = curr.slice(0, -1);
+  while (curr && curr !== '/' && !isBlockedFsPath(curr)) {
+    set.add(curr);
+    const parent = path.posix.dirname(curr);
+    if (parent === curr) break;
+    curr = parent;
+  }
+}
+
+function ensureSimDirectories(): string[] {
+  const state = store.get();
+  const dirSet = new Set<string>(state.simDirectories || []);
+  let mutated = !state.simDirectories;
+
+  for (const seed of SIM_DEFAULT_DIRECTORIES) {
+    const before = dirSet.size;
+    addAncestors(dirSet, seed);
+    if (dirSet.size !== before) mutated = true;
+  }
+  try {
+    const shares = detectConfigFromSmbConf(getActiveSmbConf()).shares;
+    for (const share of shares) {
+      if (share.path && share.path.startsWith('/') && !isBlockedFsPath(share.path)) {
+        const before = dirSet.size;
+        addAncestors(dirSet, share.path);
+        if (dirSet.size !== before) mutated = true;
+      }
+    }
+  } catch {
+    // Ignore parse issues while seeding simulator directories
+  }
+
+  const sorted = Array.from(dirSet).sort((a, b) => a.localeCompare(b));
+  if (mutated) {
+    state.simDirectories = sorted;
+    store.save();
+  }
+  return sorted;
+}
+
+function getAllowedRoots(mode: ServerMode): string[] {
+  const roots: string[] = [];
+  const seen = new Set<string>();
+  const addRoot = (candidate: string) => {
+    const norm = path.posix.normalize(candidate).replace(/\/+$/, '') || '/';
+    if (norm === '/' || isBlockedFsPath(norm) || seen.has(norm)) return;
+    seen.add(norm);
+    roots.push(norm);
+  };
+
+  if (mode === 'simulator') {
+    const dirs = ensureSimDirectories();
+    const dirSet = new Set(dirs);
+    for (const candidate of CANDIDATE_FS_ROOTS) {
+      if (dirSet.has(candidate)) addRoot(candidate);
+    }
+    try {
+      const shares = detectConfigFromSmbConf(getActiveSmbConf()).shares;
+      for (const share of shares) {
+        if (share.path && share.path.startsWith('/')) {
+          addRoot(path.posix.dirname(share.path));
+        }
+      }
+    } catch {
+      // Ignore
+    }
+    if (roots.length === 0) addRoot('/srv/samba');
+    return roots;
+  }
+
+  for (const candidate of CANDIDATE_FS_ROOTS) {
+    try {
+      const real = fs.realpathSync(candidate);
+      if (!isBlockedFsPath(real) && fs.statSync(real).isDirectory()) {
+        addRoot(real);
+      }
+    } catch {
+      // Skip roots that do not exist or are inaccessible
+    }
+  }
+  try {
+    const shares = detectConfigFromSmbConf(getActiveSmbConf()).shares;
+    for (const share of shares) {
+      if (!share.path || !share.path.startsWith('/')) continue;
+      const parent = path.posix.dirname(share.path);
+      try {
+        const real = fs.realpathSync(parent);
+        if (!isBlockedFsPath(real) && fs.statSync(real).isDirectory()) {
+          addRoot(real);
+        }
+      } catch {
+        // Skip inaccessible share parents
+      }
+    }
+  } catch {
+    // Ignore
+  }
+  return roots;
+}
+
+function canAccessFs(targetPath: string, modeBit: number): boolean {
+  try {
+    fs.accessSync(targetPath, modeBit);
+    return true;
+  } catch {
+    return false;
+  }
+}
+
+function browseFilesystemDirectories(
+  requestedPath: string | undefined,
+  mode: ServerMode,
+  userCanCreate: boolean
+): FsBrowseResponse {
+  const allowedRoots = getAllowedRoots(mode);
+  const fallbackRoot = allowedRoots[0] || (mode === 'simulator' ? '/srv/samba' : '/');
+
+  if (mode === 'simulator') {
+    const dirs = ensureSimDirectories();
+    const dirSet = new Set(dirs);
+    let current = fallbackRoot;
+    if (requestedPath && requestedPath.trim()) {
+      const candidate = normalizeSafeAbsPath(requestedPath);
+      if (isBlockedFsPath(candidate)) {
+        throw new FsRouteError('Browsing system directories is not allowed.', 403);
+      }
+      if (candidate === '/' || dirSet.has(candidate)) {
+        current = candidate;
+      } else {
+        // Walk up to nearest existing parent directory
+        let probe = candidate;
+        let found: string | null = null;
+        while (probe && probe !== '/') {
+          probe = path.posix.dirname(probe);
+          if (probe === '/' || (!isBlockedFsPath(probe) && dirSet.has(probe))) {
+            found = probe;
+            break;
+          }
+        }
+        current = found || fallbackRoot;
+      }
+    }
+
+    const entries: FsBrowseEntry[] = [];
+    const seenNames = new Set<string>();
+    for (const dir of dirs) {
+      const parent = path.posix.dirname(dir);
+      if (parent === current && !isBlockedFsPath(dir)) {
+        const name = path.posix.basename(dir);
+        if (!seenNames.has(name)) {
+          seenNames.add(name);
+          entries.push({
+            name,
+            path: dir,
+            isSymlink: false,
+            readable: true,
+            writable: true,
+            modifiedAt: null,
+          });
+        }
+      }
+    }
+    entries.sort((a, b) => a.name.localeCompare(b.name, undefined, { numeric: true, sensitivity: 'base' }));
+
+    const parentPath = current === '/' ? null : path.posix.dirname(current);
+    return {
+      currentPath: current,
+      parentPath,
+      allowedRoots,
+      mode,
+      canCreate: userCanCreate && current !== '/',
+      entries,
+    };
+  }
+
+  // Live host filesystem browsing
+  let target = fallbackRoot;
+  if (requestedPath && requestedPath.trim()) {
+    const candidate = normalizeSafeAbsPath(requestedPath);
+    if (isBlockedFsPath(candidate)) {
+      throw new FsRouteError('Browsing system directories is not allowed.', 403);
+    }
+    let probe = candidate;
+    let resolved: string | null = null;
+    while (true) {
+      try {
+        const real = fs.realpathSync(probe);
+        if (isBlockedFsPath(real)) {
+          throw new FsRouteError('Browsing system directories is not allowed.', 403);
+        }
+        const stat = fs.statSync(real);
+        if (stat.isDirectory()) {
+          resolved = real;
+          break;
+        }
+      } catch (err) {
+        if (err instanceof FsRouteError) throw err;
+      }
+      if (probe === '/') break;
+      const next = path.posix.dirname(probe);
+      if (next === probe) break;
+      probe = next;
+    }
+    target = resolved || fallbackRoot;
+  }
+
+  let dirEntries: fs.Dirent[];
+  try {
+    dirEntries = fs.readdirSync(target, { withFileTypes: true });
+  } catch (err) {
+    const code = (err as NodeJS.ErrnoException)?.code;
+    if (code === 'EACCES' || code === 'EPERM') {
+      throw new FsRouteError(`Permission denied reading "${target}".`, 403);
+    }
+    throw new FsRouteError(`Unable to read directory "${target}".`, 400);
+  }
+
+  const entries: FsBrowseEntry[] = [];
+  for (const dirent of dirEntries) {
+    const childName = dirent.name;
+    if (!childName || childName === '.' || childName === '..') continue;
+    const childPath = target === '/' ? `/${childName}` : `${target}/${childName}`;
+    if (isBlockedFsPath(childPath)) continue;
+
+    let isDir = dirent.isDirectory();
+    const isSymlink = dirent.isSymbolicLink();
+    let stat: fs.Stats | null = null;
+    let realChild = childPath;
+
+    if (isSymlink) {
+      try {
+        realChild = fs.realpathSync(childPath);
+        if (isBlockedFsPath(realChild)) continue;
+        stat = fs.statSync(realChild);
+        isDir = stat.isDirectory();
+      } catch {
+        // Broken or unreadable symlink
+        continue;
+      }
+    } else if (isDir) {
+      try {
+        stat = fs.statSync(childPath);
+      } catch {
+        stat = null;
+      }
+    }
+
+    if (!isDir) continue;
+    entries.push({
+      name: childName,
+      path: childPath,
+      isSymlink,
+      readable: canAccessFs(realChild, fs.constants.R_OK | fs.constants.X_OK),
+      writable: canAccessFs(realChild, fs.constants.W_OK | fs.constants.X_OK),
+      modifiedAt: stat ? stat.mtime.toISOString() : null,
+    });
+  }
+
+  entries.sort((a, b) => a.name.localeCompare(b.name, undefined, { numeric: true, sensitivity: 'base' }));
+
+  const parentPath = target === '/' ? null : path.posix.dirname(target);
+  const canCreate = userCanCreate && target !== '/' && canAccessFs(target, fs.constants.W_OK | fs.constants.X_OK);
+  return {
+    currentPath: target,
+    parentPath,
+    allowedRoots,
+    mode,
+    canCreate,
+    entries,
+  };
+}
+
+function createFilesystemDirectory(
+  parentPathRaw: unknown,
+  nameRaw: unknown,
+  mode: ServerMode
+): { path: string; name: string; created: boolean } {
+  const parentPath = normalizeSafeAbsPath(parentPathRaw);
+  const name = isValidNewDirName(nameRaw);
+
+  if (parentPath === '/') {
+    throw new FsRouteError('Creating folders directly inside "/" is not allowed.', 403);
+  }
+  if (isBlockedFsPath(parentPath)) {
+    throw new FsRouteError('Creating folders inside system directories is not allowed.', 403);
+  }
+
+  if (mode === 'simulator') {
+    const dirs = ensureSimDirectories();
+    if (!dirs.includes(parentPath)) {
+      throw new FsRouteError(`Parent directory "${parentPath}" does not exist.`, 404);
+    }
+    const target = path.posix.join(parentPath, name);
+    if (!target.startsWith(`${parentPath}/`) || path.posix.dirname(target) !== parentPath) {
+      throw new FsRouteError('Invalid destination folder path.', 400);
+    }
+    if (isBlockedFsPath(target)) {
+      throw new FsRouteError('Creating folders inside system directories is not allowed.', 403);
+    }
+    if (dirs.includes(target)) {
+      throw new FsRouteError(`Folder "${name}" already exists in "${parentPath}".`, 409);
+    }
+    const state = store.get();
+    state.simDirectories = [...dirs, target].sort((a, b) => a.localeCompare(b));
+    store.save();
+    return { path: target, name, created: true };
+  }
+
+  let realParent: string;
+  try {
+    realParent = fs.realpathSync(parentPath);
+  } catch {
+    throw new FsRouteError(`Parent directory "${parentPath}" does not exist or is inaccessible.`, 404);
+  }
+  if (realParent === '/' || isBlockedFsPath(realParent)) {
+    throw new FsRouteError('Creating folders in this directory is not allowed.', 403);
+  }
+  let parentStat: fs.Stats;
+  try {
+    parentStat = fs.statSync(realParent);
+  } catch {
+    throw new FsRouteError(`Unable to inspect parent directory "${parentPath}".`, 400);
+  }
+  if (!parentStat.isDirectory()) {
+    throw new FsRouteError(`"${parentPath}" is not a directory.`, 400);
+  }
+
+  const target = path.resolve(realParent, name);
+  if (!target.startsWith(`${realParent}${path.sep}`) || path.dirname(target) !== realParent) {
+    throw new FsRouteError('Invalid destination folder path.', 400);
+  }
+  if (isBlockedFsPath(target)) {
+    throw new FsRouteError('Creating folders inside system directories is not allowed.', 403);
+  }
+
+  try {
+    fs.mkdirSync(target, { mode: 0o775 });
+  } catch (err) {
+    const code = (err as NodeJS.ErrnoException)?.code;
+    if (code === 'EEXIST') {
+      throw new FsRouteError(`Folder "${name}" already exists in "${realParent}".`, 409);
+    }
+    if (code === 'EACCES' || code === 'EPERM') {
+      throw new FsRouteError(`Permission denied creating "${name}" in "${realParent}".`, 403);
+    }
+    throw new FsRouteError(`Failed to create folder "${name}".`, 500);
+  }
+  return { path: target, name, created: true };
+}
+
+app.get('/api/filesystem/browse', requireAuth, (req: AuthedRequest, res) => {
+  try {
+    const { mode } = detectActiveMode();
+    const userCanCreate = req.auth!.role === 'root' || req.auth!.capabilities.manageShares;
+    const requestedPath = typeof req.query.path === 'string' ? req.query.path : undefined;
+    const result = browseFilesystemDirectories(requestedPath, mode, userCanCreate);
+    res.json(result);
+  } catch (err) {
+    if (err instanceof FsRouteError) {
+      res.status(err.statusCode).json({ error: err.message });
+      return;
+    }
+    sendError(res, err);
+  }
+});
+
+app.post('/api/filesystem/mkdir', requireAuth, requireCapability('manageShares'), (req: AuthedRequest, res) => {
+  try {
+    const { mode } = detectActiveMode();
+    const created = createFilesystemDirectory(req.body?.parentPath, req.body?.name, mode);
+    const audit = store.appendAudit(
+      createAuditEntry({
+        actor: req.auth!.username,
+        actorType: req.auth!.accountType,
+        category: 'share',
+        summary: `Created directory ${created.path}`,
+        command: `mkdir -m 0775 ${created.path}`,
+        mode,
+        exitCode: 0,
+        durationMs: 12,
+        stdout: `Created directory ${created.path}.`,
+      })
+    );
+    res.status(201).json({ ...created, audit });
+  } catch (err) {
+    if (err instanceof FsRouteError) {
+      res.status(err.statusCode).json({ error: err.message });
+      return;
+    }
+    sendError(res, err);
+  }
+});
+
 
 // Active Directory Users
 app.get('/api/ad/users', requireAuth, async (req, res) => {
@@ -6275,6 +6776,51 @@ app.all('/api/peers/:id/proxy/*splat', requireAuth, async (req: AuthedRequest, r
           store.get().smbConf = removeShareFromSmbConf(currentConf, shareName);
           store.save();
           res.json({ ok: true });
+        }
+        return;
+      }
+      if (cleanedSubPath === 'filesystem/browse' && req.method === 'GET') {
+        const userCanCreate = req.auth!.role === 'root' || req.auth!.capabilities.manageShares;
+        const requestedPath = typeof req.query.path === 'string' ? req.query.path : undefined;
+        try {
+          res.json(browseFilesystemDirectories(requestedPath, 'simulator', userCanCreate));
+        } catch (err) {
+          if (err instanceof FsRouteError) {
+            res.status(err.statusCode).json({ error: err.message });
+            return;
+          }
+          sendError(res, err);
+        }
+        return;
+      }
+      if (cleanedSubPath === 'filesystem/mkdir' && req.method === 'POST') {
+        const canManageShares = req.auth!.role === 'root' || req.auth!.capabilities.manageShares;
+        if (!canManageShares) {
+          res.status(403).json({ error: 'You do not have permission to create directories.' });
+          return;
+        }
+        try {
+          const created = createFilesystemDirectory(req.body?.parentPath, req.body?.name, 'simulator');
+          const audit = store.appendAudit(
+            createAuditEntry({
+              actor: req.auth!.username,
+              actorType: req.auth!.accountType,
+              category: 'share',
+              summary: `Created directory ${created.path} on ${peer.name}`,
+              command: `mkdir -m 0775 ${created.path}`,
+              mode: 'simulator',
+              exitCode: 0,
+              durationMs: 14,
+              stdout: `Created directory ${created.path} on ${peer.name}.`,
+            })
+          );
+          res.status(201).json({ ...created, audit });
+        } catch (err) {
+          if (err instanceof FsRouteError) {
+            res.status(err.statusCode).json({ error: err.message });
+            return;
+          }
+          sendError(res, err);
         }
         return;
       }

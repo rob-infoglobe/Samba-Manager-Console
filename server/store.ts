@@ -78,6 +78,7 @@ export interface PersistedState {
   simGpos?: GpoObject[];
   simGpoBlockedContainers?: string[];
   simGpoSettings?: Record<string, GpoSettingsDocument>;
+  simDirectories?: string[];
 }
 
 const DATA_DIR = path.resolve(process.cwd(), 'data');
