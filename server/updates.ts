@@ -1,0 +1,483 @@
+import { spawn } from 'node:child_process';
+import fs from 'node:fs';
+import https from 'node:https';
+import path from 'node:path';
+import type { AppUpdateCheckResult, AppUpdateInstallStatus } from '../src/types.ts';
+
+export const DEFAULT_GITHUB_REPO = 'rob-infoglobe/Samba-Manager-Console';
+export const DEFAULT_GITHUB_REF = 'main';
+
+const REPO_RE = /^[A-Za-z0-9._-]+\/[A-Za-z0-9._-]+$/;
+const REF_RE = /^[A-Za-z0-9._/-]{1,64}$/;
+const SHA_RE = /^[0-9a-f]{7,40}$/i;
+
+const UPDATE_STATUS_FILE = process.env.SAMBA_UPDATE_STATUS_FILE || '/var/lib/samba-console/update-status.json';
+const UPDATE_LOG_FILE = process.env.SAMBA_UPDATE_LOG_FILE || '/var/log/samba-console-update.log';
+const DEPLOY_COMMIT_FILE = path.resolve(process.cwd(), '.deploy-commit');
+const DEPLOY_META_FILE = path.resolve(process.cwd(), '.deploy-meta.json');
+
+interface CachedCheck {
+  key: string;
+  expiresAt: number;
+  value: AppUpdateCheckResult;
+}
+
+let cachedCheck: CachedCheck | null = null;
+let simulatedInstallStatus: AppUpdateInstallStatus = {
+  state: 'idle',
+  startedAt: null,
+  finishedAt: null,
+  targetRef: null,
+  targetLabel: null,
+  message: null,
+  logTail: null,
+  mode: 'simulator',
+};
+
+export function getConfiguredGithubRepo(): string {
+  const raw = (process.env.GITHUB_REPO || '').trim();
+  if (raw && REPO_RE.test(raw)) return raw;
+  return DEFAULT_GITHUB_REPO;
+}
+
+export function getConfiguredGithubRef(): string {
+  const raw = (process.env.GITHUB_REF || '').trim();
+  if (raw && REF_RE.test(raw) && !raw.includes('..') && !raw.startsWith('/')) return raw;
+  return DEFAULT_GITHUB_REF;
+}
+
+export function isValidGithubRef(ref: string): boolean {
+  return REF_RE.test(ref) && !ref.includes('..') && !ref.startsWith('/') && !ref.endsWith('/');
+}
+
+export function readLocalAppVersion(): { version: string; commitSha: string | null; installedAt: string | null } {
+  let version = '0.0.0';
+  try {
+    const pkgRaw = fs.readFileSync(path.resolve(process.cwd(), 'package.json'), 'utf8');
+    const pkg = JSON.parse(pkgRaw) as { version?: string };
+    if (typeof pkg.version === 'string' && pkg.version.trim()) {
+      version = pkg.version.trim();
+    }
+  } catch {
+    // ignore missing package.json
+  }
+
+  let commitSha: string | null = null;
+  let installedAt: string | null = null;
+
+  try {
+    if (fs.existsSync(DEPLOY_META_FILE)) {
+      const meta = JSON.parse(fs.readFileSync(DEPLOY_META_FILE, 'utf8')) as {
+        commit?: string;
+        installedAt?: string;
+      };
+      if (meta.commit && SHA_RE.test(meta.commit.trim())) {
+        commitSha = meta.commit.trim().toLowerCase();
+      }
+      if (typeof meta.installedAt === 'string' && meta.installedAt.trim()) {
+        installedAt = meta.installedAt.trim();
+      }
+    }
+  } catch {
+    // ignore malformed deploy meta
+  }
+
+  if (!commitSha) {
+    try {
+      if (fs.existsSync(DEPLOY_COMMIT_FILE)) {
+        const raw = fs.readFileSync(DEPLOY_COMMIT_FILE, 'utf8').trim();
+        if (SHA_RE.test(raw)) commitSha = raw.toLowerCase();
+      }
+    } catch {
+      // ignore
+    }
+  }
+
+  if (!commitSha) {
+    try {
+      const gitHeadPath = path.resolve(process.cwd(), '.git/HEAD');
+      if (fs.existsSync(gitHeadPath)) {
+        const headContent = fs.readFileSync(gitHeadPath, 'utf8').trim();
+        if (SHA_RE.test(headContent)) {
+          commitSha = headContent.toLowerCase();
+        } else if (headContent.startsWith('ref: ')) {
+          const refRel = headContent.slice(5).trim();
+          const refPath = path.resolve(process.cwd(), '.git', refRel);
+          if (refPath.startsWith(path.resolve(process.cwd(), '.git') + path.sep) && fs.existsSync(refPath)) {
+            const refSha = fs.readFileSync(refPath, 'utf8').trim();
+            if (SHA_RE.test(refSha)) commitSha = refSha.toLowerCase();
+          }
+        }
+      }
+    } catch {
+      // ignore git read errors
+    }
+  }
+
+  return { version, commitSha, installedAt };
+}
+
+function compareSemver(a: string, b: string): number {
+  const norm = (s: string) =>
+    s
+      .trim()
+      .replace(/^v/i, '')
+      .split('-')[0]
+      .split('.')
+      .map((p) => {
+        const n = parseInt(p, 10);
+        return Number.isFinite(n) ? n : 0;
+      });
+  const pa = norm(a);
+  const pb = norm(b);
+  const len = Math.max(pa.length, pb.length, 3);
+  for (let i = 0; i < len; i += 1) {
+    const da = pa[i] || 0;
+    const db = pb[i] || 0;
+    if (da > db) return 1;
+    if (da < db) return -1;
+  }
+  return 0;
+}
+
+function fetchGithubJson<T>(apiPath: string, timeoutMs = 8000): Promise<{ status: number; data: T | null }> {
+  return new Promise((resolve, reject) => {
+    // Strictly pinned to api.github.com over HTTPS (prevents SSRF)
+    const req = https.request(
+      {
+        hostname: 'api.github.com',
+        port: 443,
+        path: apiPath,
+        method: 'GET',
+        timeout: timeoutMs,
+        headers: {
+          Accept: 'application/vnd.github+json',
+          'User-Agent': 'Samba-Manager-Console',
+          'X-GitHub-Api-Version': '2022-11-28',
+        },
+      },
+      (resp) => {
+        const chunks: Buffer[] = [];
+        let total = 0;
+        resp.on('data', (chunk: Buffer) => {
+          total += chunk.length;
+          if (total > 2 * 1024 * 1024) {
+            req.destroy(new Error('GitHub API response exceeded size limit.'));
+            return;
+          }
+          chunks.push(chunk);
+        });
+        resp.on('end', () => {
+          const text = Buffer.concat(chunks).toString('utf8');
+          const status = resp.statusCode || 502;
+          try {
+            const data = text ? (JSON.parse(text) as T) : null;
+            resolve({ status, data });
+          } catch {
+            resolve({ status, data: null });
+          }
+        });
+      }
+    );
+    req.on('timeout', () => req.destroy(new Error('GitHub update check timed out.')));
+    req.on('error', reject);
+    req.end();
+  });
+}
+
+function isLiveInstallHost(): boolean {
+  try {
+    return (
+      process.platform === 'linux' &&
+      fs.existsSync('/opt/samba-console') &&
+      fs.existsSync('/etc/systemd/system/samba-console.service')
+    );
+  } catch {
+    return false;
+  }
+}
+
+export async function checkGithubForUpdates(options: { force?: boolean; ref?: string } = {}): Promise<AppUpdateCheckResult> {
+  const repo = getConfiguredGithubRepo();
+  const ref = options.ref && isValidGithubRef(options.ref) ? options.ref : getConfiguredGithubRef();
+  const cacheKey = `${repo}@${ref}`;
+  const now = Date.now();
+  if (!options.force && cachedCheck && cachedCheck.key === cacheKey && cachedCheck.expiresAt > now) {
+    return cachedCheck.value;
+  }
+
+  const local = readLocalAppVersion();
+  const liveHost = isLiveInstallHost();
+  const checkedAt = new Date().toISOString();
+
+  const base: AppUpdateCheckResult = {
+    repo,
+    ref,
+    currentVersion: local.version,
+    currentCommit: local.commitSha,
+    installedAt: local.installedAt,
+    latestVersion: null,
+    latestCommit: null,
+    latestPublishedAt: null,
+    releaseNotes: null,
+    releaseUrl: `https://github.com/${repo}`,
+    updateAvailable: false,
+    source: 'commit',
+    checkedAt,
+    isLiveHost: liveHost,
+    installStatus: readUpdateInstallStatus(),
+  };
+
+  try {
+    // 1. Prefer formal GitHub Release if one is published
+    const releaseResp = await fetchGithubJson<{
+      tag_name?: string;
+      name?: string;
+      body?: string;
+      html_url?: string;
+      published_at?: string;
+      target_commitish?: string;
+    }>(`/repos/${repo}/releases/latest`);
+
+    if (releaseResp.status === 200 && releaseResp.data?.tag_name) {
+      const latestTag = releaseResp.data.tag_name.trim();
+      const cmp = compareSemver(latestTag, local.version);
+      const result: AppUpdateCheckResult = {
+        ...base,
+        source: 'release',
+        latestVersion: latestTag,
+        latestPublishedAt: releaseResp.data.published_at || null,
+        releaseNotes: typeof releaseResp.data.body === 'string' ? releaseResp.data.body.slice(0, 2000) : null,
+        releaseUrl:
+          typeof releaseResp.data.html_url === 'string' && releaseResp.data.html_url.startsWith('https://github.com/')
+            ? releaseResp.data.html_url
+            : `https://github.com/${repo}/releases/latest`,
+        updateAvailable: cmp > 0,
+      };
+      cachedCheck = { key: cacheKey, expiresAt: now + 60_000, value: result };
+      return result;
+    }
+
+    // 2. Fall back to latest commit on the configured branch/ref
+    const commitResp = await fetchGithubJson<{
+      sha?: string;
+      html_url?: string;
+      commit?: {
+        message?: string;
+        committer?: { date?: string };
+      };
+    }>(`/repos/${repo}/commits/${encodeURIComponent(ref)}`);
+
+    if (commitResp.status === 200 && commitResp.data?.sha) {
+      const latestSha = commitResp.data.sha.trim().toLowerCase();
+      const shortLatest = latestSha.slice(0, 7);
+      const localMatches =
+        Boolean(local.commitSha) &&
+        (latestSha.startsWith(local.commitSha!) || local.commitSha!.startsWith(shortLatest));
+      const msg = commitResp.data.commit?.message || '';
+      const result: AppUpdateCheckResult = {
+        ...base,
+        source: 'commit',
+        latestCommit: latestSha,
+        latestVersion: shortLatest,
+        latestPublishedAt: commitResp.data.commit?.committer?.date || null,
+        releaseNotes: msg ? msg.slice(0, 1200) : null,
+        releaseUrl:
+          typeof commitResp.data.html_url === 'string' && commitResp.data.html_url.startsWith('https://github.com/')
+            ? commitResp.data.html_url
+            : `https://github.com/${repo}/commits/${ref}`,
+        updateAvailable: local.commitSha ? !localMatches : true,
+      };
+      cachedCheck = { key: cacheKey, expiresAt: now + 60_000, value: result };
+      return result;
+    }
+
+    const errResult: AppUpdateCheckResult = {
+      ...base,
+      error: `GitHub API returned HTTP ${commitResp.status || releaseResp.status}.`,
+    };
+    return errResult;
+  } catch (err) {
+    return {
+      ...base,
+      error: err instanceof Error ? err.message : 'Unable to reach GitHub API.',
+    };
+  }
+}
+
+export function readUpdateInstallStatus(): AppUpdateInstallStatus {
+  if (!isLiveInstallHost()) {
+    return simulatedInstallStatus;
+  }
+  try {
+    let status: AppUpdateInstallStatus = {
+      state: 'idle',
+      startedAt: null,
+      finishedAt: null,
+      targetRef: null,
+      targetLabel: null,
+      message: null,
+      logTail: null,
+      mode: 'live',
+    };
+    if (fs.existsSync(UPDATE_STATUS_FILE)) {
+      const parsed = JSON.parse(fs.readFileSync(UPDATE_STATUS_FILE, 'utf8')) as Partial<AppUpdateInstallStatus>;
+      status = {
+        ...status,
+        ...parsed,
+        mode: 'live',
+      };
+    }
+    if (fs.existsSync(UPDATE_LOG_FILE)) {
+      const raw = fs.readFileSync(UPDATE_LOG_FILE, 'utf8');
+      const lines = raw.split(/\r?\n/);
+      status.logTail = lines.slice(-25).join('\n').trim() || null;
+    }
+    return status;
+  } catch {
+    return {
+      state: 'idle',
+      startedAt: null,
+      finishedAt: null,
+      targetRef: null,
+      targetLabel: null,
+      message: null,
+      logTail: null,
+      mode: 'live',
+    };
+  }
+}
+
+function writeLiveStatus(status: AppUpdateInstallStatus): void {
+  try {
+    fs.mkdirSync(path.dirname(UPDATE_STATUS_FILE), { recursive: true });
+    fs.writeFileSync(UPDATE_STATUS_FILE, JSON.stringify(status, null, 2), { mode: 0o600 });
+  } catch {
+    // ignore
+  }
+}
+
+export function triggerSelfUpdate(options: {
+  ref?: string;
+  targetLabel?: string;
+  commitSha?: string | null;
+  forceLiveMode: boolean;
+}): AppUpdateInstallStatus {
+  const repo = getConfiguredGithubRepo();
+  const ref = options.ref && isValidGithubRef(options.ref) ? options.ref : getConfiguredGithubRef();
+  const commitSha = options.commitSha && SHA_RE.test(options.commitSha) ? options.commitSha.toLowerCase() : null;
+  const startedAt = new Date().toISOString();
+  const targetLabel = options.targetLabel || commitSha?.slice(0, 7) || ref;
+
+  if (!options.forceLiveMode || !isLiveInstallHost()) {
+    simulatedInstallStatus = {
+      state: 'completed',
+      startedAt,
+      finishedAt: new Date().toISOString(),
+      targetRef: ref,
+      targetLabel,
+      message: `Simulator dry-run: would run deploy/bootstrap.sh --repo ${repo} --ref ${ref} --non-interactive.`,
+      logTail: `[simulator] Downloaded ${repo} (${ref})\n[simulator] Verified build and restarted samba-console.service`,
+      mode: 'simulator',
+    };
+    return simulatedInstallStatus;
+  }
+
+  const bootstrapScript = path.resolve(process.cwd(), 'deploy/bootstrap.sh');
+  if (!fs.existsSync(bootstrapScript)) {
+    const failed: AppUpdateInstallStatus = {
+      state: 'failed',
+      startedAt,
+      finishedAt: new Date().toISOString(),
+      targetRef: ref,
+      targetLabel,
+      message: 'deploy/bootstrap.sh was not found on this host.',
+      logTail: null,
+      mode: 'live',
+    };
+    writeLiveStatus(failed);
+    return failed;
+  }
+
+  const running: AppUpdateInstallStatus = {
+    state: 'running',
+    startedAt,
+    finishedAt: null,
+    targetRef: ref,
+    targetLabel,
+    message: `Installing update ${targetLabel} from ${repo}... Service will restart automatically when complete.`,
+    logTail: null,
+    mode: 'live',
+  };
+  writeLiveStatus(running);
+
+  // Small detached runner script that updates status JSON on completion/failure
+  // Uses strictly validated repo/ref/commitSha arguments passed via argv (no shell interpolation!)
+  const runnerCode = `
+set -euo pipefail
+REPO="$1"
+REF="$2"
+COMMIT="$3"
+STATUS_FILE="$4"
+LOG_FILE="$5"
+BOOTSTRAP="$6"
+STARTED_AT="$7"
+LABEL="$8"
+mkdir -p "$(dirname "$STATUS_FILE")" "$(dirname "$LOG_FILE")"
+: > "$LOG_FILE"
+write_status() {
+  local st="$1"
+  local msg="$2"
+  node -e '
+    const fs = require("fs");
+    fs.writeFileSync(process.argv[1], JSON.stringify({
+      state: process.argv[2],
+      startedAt: process.argv[3],
+      finishedAt: process.argv[2] === "running" ? null : new Date().toISOString(),
+      targetRef: process.argv[4],
+      targetLabel: process.argv[5],
+      message: process.argv[6],
+      mode: "live"
+    }, null, 2));
+  ' "$STATUS_FILE" "$st" "$STARTED_AT" "$REF" "$LABEL" "$msg"
+}
+ARGS=(--repo "$REPO" --ref "$REF" --non-interactive)
+if [[ -n "$COMMIT" ]]; then
+  ARGS+=(--commit "$COMMIT")
+fi
+if bash "$BOOTSTRAP" "\${ARGS[@]}" >> "$LOG_FILE" 2>&1; then
+  write_status "completed" "Successfully updated to $LABEL."
+else
+  write_status "failed" "Update failed. Review update logs on this host."
+fi
+`.trim();
+
+  // Prefer systemd-run so the updater survives `systemctl restart samba-console`
+  const hasSystemdRun = fs.existsSync('/usr/bin/systemd-run') || fs.existsSync('/bin/systemd-run');
+  const systemdRunBin = fs.existsSync('/usr/bin/systemd-run') ? '/usr/bin/systemd-run' : '/bin/systemd-run';
+
+  const runnerArgs = [
+    '-c',
+    runnerCode,
+    'samba-console-updater',
+    repo,
+    ref,
+    commitSha || '',
+    UPDATE_STATUS_FILE,
+    UPDATE_LOG_FILE,
+    bootstrapScript,
+    startedAt,
+    targetLabel,
+  ];
+
+  const child = hasSystemdRun
+    ? spawn(
+        systemdRunBin,
+        ['--unit', `samba-console-update-${Date.now()}`, '--collect', '/usr/bin/env', 'bash', ...runnerArgs],
+        { detached: true, stdio: 'ignore' }
+      )
+    : spawn('/usr/bin/env', ['bash', ...runnerArgs], { detached: true, stdio: 'ignore' });
+
+  child.unref();
+  return running;
+}

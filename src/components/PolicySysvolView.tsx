@@ -20,7 +20,8 @@ import type {
   SysvolPeerDc,
   SysvolSyncRun,
 } from '../types.ts';
-import { apiFetch, formatBytes, formatDateTime, formatRelativeTime } from '../api.ts';
+import type { PeerWithSession } from './SettingsView.tsx';
+import { ApiError, apiFetch, apiFetchForPeer, formatBytes, formatDateTime, formatRelativeTime } from '../api.ts';
 import { Button, Field, inputCls, NoticeBanner } from './UiPrimitives.tsx';
 import {
   SortableHeader,
@@ -116,12 +117,59 @@ const SYSVOL_STATUS_LABEL: Record<SysvolDiffStatus, { label: string; className: 
 export function PolicySysvolView({
   status,
   user,
+  peers = [],
+  isRemoteContext = false,
+  onRequestPeerAuth,
+  onOpenSettings,
   onNotify,
 }: {
   status: SystemStatus;
   user: AuthUser;
+  peers?: PeerWithSession[];
+  isRemoteContext?: boolean;
+  onRequestPeerAuth?: (peer: PeerWithSession, error?: string | null) => void;
+  onOpenSettings?: () => void;
   onNotify: (msg: string) => void;
 }) {
+  const dcPeers = useMemo(() => peers.filter((p) => p.roleHint === 'ad_dc'), [peers]);
+  const [selectedDcPeerId, setSelectedDcPeerId] = useState<string>(() =>
+    status.role === 'ad_dc' || isRemoteContext ? 'local' : peers.find((p) => p.roleHint === 'ad_dc')?.id || ''
+  );
+
+  useEffect(() => {
+    if (status.role === 'ad_dc' || isRemoteContext) {
+      if (!selectedDcPeerId) setSelectedDcPeerId('local');
+      return;
+    }
+    if (!selectedDcPeerId || (selectedDcPeerId !== 'local' && !dcPeers.some((p) => p.id === selectedDcPeerId))) {
+      setSelectedDcPeerId(dcPeers[0]?.id || '');
+    }
+  }, [dcPeers, isRemoteContext, selectedDcPeerId, status.role]);
+
+  const effectiveDcAvailable = status.role === 'ad_dc' || isRemoteContext || Boolean(selectedDcPeerId);
+  const activeRemoteDc =
+    !isRemoteContext && selectedDcPeerId && selectedDcPeerId !== 'local'
+      ? dcPeers.find((p) => p.id === selectedDcPeerId) || null
+      : null;
+
+  const policyFetch = useCallback(
+    async <T,>(url: string, options?: RequestInit): Promise<T> => {
+      if (isRemoteContext || !selectedDcPeerId || selectedDcPeerId === 'local') {
+        return apiFetch<T>(url, options);
+      }
+      try {
+        return await apiFetchForPeer<T>(selectedDcPeerId, url, options);
+      } catch (err) {
+        if (err instanceof ApiError && err.needsPeerAuth && onRequestPeerAuth) {
+          const peer = peers.find((p) => p.id === selectedDcPeerId);
+          if (peer) onRequestPeerAuth(peer, err.message);
+        }
+        throw err;
+      }
+    },
+    [isRemoteContext, onRequestPeerAuth, peers, selectedDcPeerId]
+  );
+
   const [tab, setTab] = useState<'admx' | 'sysvol'>('admx');
   const canManagePolicy = user.role === 'root' || user.capabilities.manageDomain || user.capabilities.editConfig;
   const canSyncSysvol = user.role === 'root' || user.capabilities.manageDomain;
@@ -161,16 +209,16 @@ export function PolicySysvolView({
 
   const loadAdmxHistory = useCallback(async () => {
     try {
-      const data = await apiFetch<AdmxHistoryResponse>('/api/policy/admx/history');
+      const data = await policyFetch<AdmxHistoryResponse>('/api/policy/admx/history');
       setHistory(data);
     } catch (err) {
       setAdmxError(err instanceof Error ? err.message : 'Failed to load ADMX history.');
     }
-  }, []);
+  }, [policyFetch]);
 
   const loadSysvolPeers = useCallback(async () => {
     try {
-      const data = await apiFetch<SysvolPeersResponse>('/api/policy/sysvol/peers');
+      const data = await policyFetch<SysvolPeersResponse>('/api/policy/sysvol/peers');
       setSysvolInfo(data);
       const firstRemote = data.peers.find((p) => !p.isLocal);
       if (firstRemote) {
@@ -179,12 +227,13 @@ export function PolicySysvolView({
     } catch (err) {
       setSysvolError(err instanceof Error ? err.message : 'Failed to load peer DCs.');
     }
-  }, []);
+  }, [policyFetch]);
 
   useEffect(() => {
-    loadAdmxHistory();
-    loadSysvolPeers();
-  }, [loadAdmxHistory, loadSysvolPeers]);
+    if (!effectiveDcAvailable) return;
+    void loadAdmxHistory();
+    void loadSysvolPeers();
+  }, [effectiveDcAvailable, loadAdmxHistory, loadSysvolPeers]);
 
   const previewLanguageItems = useMemo(() => {
     const list = preview?.items || [];
@@ -320,7 +369,7 @@ export function PolicySysvolView({
     }
     setFetchingPreview(true);
     try {
-      const data = await apiFetch<AdmxPreviewResult>('/api/policy/admx/preview', {
+      const data = await policyFetch<AdmxPreviewResult>('/api/policy/admx/preview', {
         method: 'POST',
         body: JSON.stringify({ sourceUrl, language: effectiveRequestLang }),
       });
@@ -338,7 +387,7 @@ export function PolicySysvolView({
     setAdmxError(null);
     setImporting(true);
     try {
-      const res = await apiFetch<{ record: AdmxBackupRecord }>('/api/policy/admx/import', {
+      const res = await policyFetch<{ record: AdmxBackupRecord }>('/api/policy/admx/import', {
         method: 'POST',
         body: JSON.stringify({
           previewId: preview.previewId,
@@ -362,7 +411,7 @@ export function PolicySysvolView({
     setAdmxError(null);
     setRestoringId(backupId);
     try {
-      await apiFetch(`/api/policy/admx/restore/${encodeURIComponent(backupId)}`, { method: 'POST' });
+      await policyFetch(`/api/policy/admx/restore/${encodeURIComponent(backupId)}`, { method: 'POST' });
       onNotify(`Restored ADMX backup ${backupId}.`);
       await loadAdmxHistory();
     } catch (err) {
@@ -383,7 +432,7 @@ export function PolicySysvolView({
     setSysvolError(null);
     setScanningDiff(true);
     try {
-      const data = await apiFetch<SysvolDiffResponse>('/api/policy/sysvol/diff', {
+      const data = await policyFetch<SysvolDiffResponse>('/api/policy/sysvol/diff', {
         method: 'POST',
         body: JSON.stringify({ peerDc: effectivePeer }),
       });
@@ -435,7 +484,7 @@ export function PolicySysvolView({
         relativePath: item.relativePath,
         action: actionsMap[item.relativePath] || item.defaultAction,
       }));
-      const res = await apiFetch<{ run: SysvolSyncRun; errors: string[] }>('/api/policy/sysvol/sync', {
+      const res = await policyFetch<{ run: SysvolSyncRun; errors: string[] }>('/api/policy/sysvol/sync', {
         method: 'POST',
         body: JSON.stringify({
           peerDc: diff.peerDc,
@@ -457,27 +506,53 @@ export function PolicySysvolView({
     }
   };
 
-  if (status.role !== 'ad_dc') {
+  if (!effectiveDcAvailable) {
     return (
       <div className="space-y-4">
         <div>
-          <h1 className="text-xl font-semibold text-[#0F172A]">Group Policy & SYSVOL</h1>
+          <h1 className="text-xl font-semibold text-[#0F172A]">Group Policy &amp; SYSVOL</h1>
           <p className="mt-1 text-sm text-[#64748B]">Manage ADMX policy definitions and DC-to-DC SYSVOL synchronization.</p>
         </div>
-        <NoticeBanner tone="warning" title="Domain Controller role required">
-          ADMX PolicyDefinitions importing and SYSVOL replication are only available on Samba Active Directory Domain Controllers.
+        <NoticeBanner tone="warning" title="Connect a Domain Controller API">
+          Register or discover a Samba AD Domain Controller running this console API in Settings to manage ADMX templates and SYSVOL remotely.
         </NoticeBanner>
+        {onOpenSettings ? (
+          <Button variant="primary" size="sm" onClick={onOpenSettings}>
+            Open Settings &amp; Peer Servers
+          </Button>
+        ) : null}
       </div>
     );
   }
 
   return (
     <div className="space-y-6">
-      <div>
-        <h1 className="text-xl font-semibold text-[#0F172A]">Group Policy & SYSVOL</h1>
-        <p className="mt-1 text-sm text-[#64748B]">
-          Import Microsoft ADMX policy templates and synchronize SYSVOL across Domain Controllers over SMB.
-        </p>
+      <div className="flex flex-wrap items-start justify-between gap-4">
+        <div>
+          <h1 className="text-xl font-semibold text-[#0F172A]">Group Policy &amp; SYSVOL</h1>
+          <p className="mt-1 text-sm text-[#64748B]">
+            {activeRemoteDc
+              ? `Managing ADMX templates and SYSVOL remotely via ${activeRemoteDc.name} (${activeRemoteDc.host}).`
+              : 'Import Microsoft ADMX policy templates and synchronize SYSVOL across Domain Controllers over SMB.'}
+          </p>
+        </div>
+        {!isRemoteContext && dcPeers.length > 0 ? (
+          <select
+            aria-label="Target Domain Controller for Policy & SYSVOL"
+            value={selectedDcPeerId}
+            onChange={(e) => setSelectedDcPeerId(e.target.value)}
+            className="rounded-md border border-[#CBD5E1] bg-white px-2.5 py-1.5 text-xs text-[#0F172A]"
+          >
+            {status.role === 'ad_dc' ? (
+              <option value="local">Local DC: {status.hostname}</option>
+            ) : null}
+            {dcPeers.map((dc) => (
+              <option key={dc.id} value={dc.id}>
+                DC: {dc.name} ({dc.host})
+              </option>
+            ))}
+          </select>
+        ) : null}
       </div>
 
       {/* Tabs */}

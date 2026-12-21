@@ -1,4 +1,4 @@
-import React, { useState } from 'react';
+import React, { useEffect, useRef, useState } from 'react';
 import { KeyRound, Server, ShieldCheck } from 'lucide-react';
 import type { AuthUser, SystemStatus } from '../types.ts';
 import { apiFetch, formatRoleLabel } from '../api.ts';
@@ -11,12 +11,22 @@ export function LoginView({
   status: SystemStatus;
   onAuthenticated: (token: string, user: AuthUser) => void;
 }) {
-  const [accountType, setAccountType] = useState<'unix' | 'ad'>('unix');
-  const [username, setUsername] = useState('root');
+  const isDomainServer = status.role === 'ad_dc' || status.role === 'member';
+  const defaultAd = status.adLoginAvailable && isDomainServer;
+  const userTouchedRef = useRef(false);
+  const [accountType, setAccountType] = useState<'unix' | 'ad'>(defaultAd ? 'ad' : 'unix');
+  const [username, setUsername] = useState(defaultAd ? '' : 'root');
   const [password, setPassword] = useState('');
   const [confirmPassword, setConfirmPassword] = useState('');
   const [error, setError] = useState<string | null>(null);
   const [busy, setBusy] = useState(false);
+
+  useEffect(() => {
+    if (userTouchedRef.current) return;
+    const shouldUseAd = status.adLoginAvailable && (status.role === 'ad_dc' || status.role === 'member');
+    setAccountType(shouldUseAd ? 'ad' : 'unix');
+    setUsername(shouldUseAd ? '' : 'root');
+  }, [status.adLoginAvailable, status.role]);
 
   const showBootstrap = status.rootSetupRequired && !status.envAdminConfigured;
 
@@ -70,9 +80,20 @@ export function LoginView({
               Directory &amp; File Server Administration
             </h1>
             <p className="mt-3 text-sm text-[#475569] leading-relaxed">
-              Sign in with <span className="font-mono text-[#0F172A]">root</span> or a Unix user in the{' '}
-              <span className="font-mono text-[#0F172A]">samba-console</span> group to configure Samba roles, Active
-              Directory domains, shares, and delegated web access policies.
+              {defaultAd ? (
+                <>
+                  Sign in with your <span className="font-mono text-[#0F172A]">{status.workgroup}</span> Active
+                  Directory account for unified share and Group Policy management, or use Unix{' '}
+                  <span className="font-mono text-[#0F172A]">root</span> /{' '}
+                  <span className="font-mono text-[#0F172A]">samba-console</span> access.
+                </>
+              ) : (
+                <>
+                  Sign in with <span className="font-mono text-[#0F172A]">root</span> or a Unix user in the{' '}
+                  <span className="font-mono text-[#0F172A]">samba-console</span> group to configure Samba roles,
+                  Active Directory domains, shares, and delegated web access policies.
+                </>
+              )}
             </p>
           </div>
 
@@ -165,36 +186,25 @@ export function LoginView({
 
               {status.adLoginAvailable ? (
                 <div className="flex items-center gap-1 rounded-md bg-[#F1F5F9] p-1">
-                  <button
-                    type="button"
-                    onClick={() => {
-                      setAccountType('unix');
-                      setUsername('root');
-                      setError(null);
-                    }}
-                    className={`flex-1 rounded px-3 py-1.5 text-xs font-medium whitespace-nowrap transition-colors cursor-pointer ${
-                      accountType === 'unix'
-                        ? 'bg-white text-[#0F172A] shadow-sm'
-                        : 'text-[#475569] hover:text-[#0F172A]'
-                    }`}
-                  >
-                    Unix System User
-                  </button>
-                  <button
-                    type="button"
-                    onClick={() => {
-                      setAccountType('ad');
-                      setUsername('');
-                      setError(null);
-                    }}
-                    className={`flex-1 rounded px-3 py-1.5 text-xs font-medium whitespace-nowrap transition-colors cursor-pointer ${
-                      accountType === 'ad'
-                        ? 'bg-white text-[#0F172A] shadow-sm'
-                        : 'text-[#475569] hover:text-[#0F172A]'
-                    }`}
-                  >
-                    Active Directory User
-                  </button>
+                  {(isDomainServer ? (['ad', 'unix'] as const) : (['unix', 'ad'] as const)).map((type) => (
+                    <button
+                      key={type}
+                      type="button"
+                      onClick={() => {
+                        userTouchedRef.current = true;
+                        setAccountType(type);
+                        setUsername(type === 'unix' ? 'root' : '');
+                        setError(null);
+                      }}
+                      className={`flex-1 rounded px-3 py-1.5 text-xs font-medium whitespace-nowrap transition-colors cursor-pointer ${
+                        accountType === type
+                          ? 'bg-white text-[#0F172A] shadow-sm'
+                          : 'text-[#475569] hover:text-[#0F172A]'
+                      }`}
+                    >
+                      {type === 'ad' ? 'Active Directory User' : 'Unix System User'}
+                    </button>
+                  ))}
                 </div>
               ) : null}
 

@@ -1,6 +1,6 @@
 import React, { useEffect, useState } from 'react';
 import { Lock, X } from 'lucide-react';
-import type { AuthUser, PeerSessionStatus } from '../types.ts';
+import type { AuthUser, PeerSessionStatus, SambaRole } from '../types.ts';
 import { apiFetch } from '../api.ts';
 import { Button, Field, inputCls, NoticeBanner } from './UiPrimitives.tsx';
 
@@ -8,6 +8,7 @@ export function PeerAuthModal({
   open,
   peerId,
   peerName,
+  peerRoleHint,
   initialError,
   localUser,
   onClose,
@@ -16,25 +17,36 @@ export function PeerAuthModal({
   open: boolean;
   peerId: string | null;
   peerName: string;
+  peerRoleHint?: SambaRole | null;
   initialError?: string | null;
   localUser: AuthUser;
   onClose: () => void;
   onAuthenticated: (peerId: string, session: PeerSessionStatus) => void;
 }) {
-  const [accountType, setAccountType] = useState<'unix' | 'ad'>(localUser.accountType);
-  const [username, setUsername] = useState(localUser.username);
+  const defaultAccountType: 'unix' | 'ad' =
+    localUser.accountType === 'ad' || peerRoleHint === 'ad_dc' || peerRoleHint === 'member'
+      ? 'ad'
+      : 'unix';
+  const [accountType, setAccountType] = useState<'unix' | 'ad'>(defaultAccountType);
+  const [username, setUsername] = useState(
+    defaultAccountType === localUser.accountType ? localUser.username : ''
+  );
   const [password, setPassword] = useState('');
   const [submitting, setSubmitting] = useState(false);
   const [error, setError] = useState<string | null>(initialError || null);
 
   useEffect(() => {
     if (open) {
-      setAccountType(localUser.accountType);
-      setUsername(localUser.username);
+      const nextType: 'unix' | 'ad' =
+        localUser.accountType === 'ad' || peerRoleHint === 'ad_dc' || peerRoleHint === 'member'
+          ? 'ad'
+          : 'unix';
+      setAccountType(nextType);
+      setUsername(nextType === localUser.accountType ? localUser.username : '');
       setPassword('');
       setError(initialError || null);
     }
-  }, [open, peerId, initialError, localUser.accountType, localUser.username]);
+  }, [open, peerId, peerRoleHint, initialError, localUser.accountType, localUser.username]);
 
   useEffect(() => {
     if (!open) return;

@@ -1,7 +1,8 @@
-import React, { useEffect, useMemo, useState } from 'react';
-import { Plus, Trash2 } from 'lucide-react';
-import type { AuthUser, SmbShare } from '../types.ts';
-import { apiFetch } from '../api.ts';
+import React, { useCallback, useEffect, useMemo, useState } from 'react';
+import { Plus, RefreshCw, Trash2 } from 'lucide-react';
+import type { AuthUser, FleetShareEntry, FleetShareServerStatus, FleetSharesResponse, SmbShare } from '../types.ts';
+import type { PeerWithSession } from './SettingsView.tsx';
+import { ApiError, apiFetch, apiFetchForPeer } from '../api.ts';
 import {
   Button,
   CommandPreview,
@@ -87,60 +88,154 @@ function setLevel(share: SmbShare, principal: string, level: PermLevel): SmbShar
   return next;
 }
 
-export function SharesView({ user, onNotify }: { user: AuthUser; onNotify: (msg: string) => void }) {
+export function SharesView({
+  user,
+  peers = [],
+  isRemoteContext = false,
+  localHostname = 'local',
+  onRequestPeerAuth,
+  onNotify,
+}: {
+  user: AuthUser;
+  peers?: PeerWithSession[];
+  isRemoteContext?: boolean;
+  localHostname?: string;
+  onRequestPeerAuth?: (peer: PeerWithSession, error?: string | null) => void;
+  onNotify: (msg: string) => void;
+}) {
   const canEdit = user.role === 'root' || user.capabilities.manageShares;
-  const [shares, setShares] = useState<SmbShare[]>([]);
+  const unifiedAvailable = user.accountType === 'ad' && !isRemoteContext && peers.length > 0;
+
+  const [shares, setShares] = useState<Array<FleetShareEntry | SmbShare>>([]);
+  const [fleetServers, setFleetServers] = useState<FleetShareServerStatus[]>([]);
+  const [serverFilter, setServerFilter] = useState<string>(unifiedAvailable ? 'all' : 'local');
   const [principals, setPrincipals] = useState<PrincipalLists>({ unix: [], adUsers: [], adGroups: [] });
+  const [principalsLoading, setPrincipalsLoading] = useState(false);
   const [loading, setLoading] = useState(true);
   const [query, setQuery] = useState('');
   const [drawerOpen, setDrawerOpen] = useState(false);
   const [editing, setEditing] = useState<SmbShare | null>(null);
+  const [targetServerId, setTargetServerId] = useState<string>('local');
   const [isNew, setIsNew] = useState(false);
   const [drawerTab, setDrawerTab] = useState<'general' | 'permissions' | 'advanced'>('general');
   const [customPrincipal, setCustomPrincipal] = useState('');
   const [error, setError] = useState<string | null>(null);
   const [busy, setBusy] = useState(false);
-  const [deleteTarget, setDeleteTarget] = useState<SmbShare | null>(null);
+  const [deleteTarget, setDeleteTarget] = useState<{ share: SmbShare; serverId: string; serverName: string } | null>(null);
 
-  const load = async () => {
+  useEffect(() => {
+    if (!unifiedAvailable) {
+      setServerFilter('local');
+    }
+  }, [unifiedAvailable]);
+
+  const load = useCallback(async () => {
     setLoading(true);
+    setError(null);
     try {
-      const [sRes, pRes] = await Promise.all([
-        apiFetch<{ shares: SmbShare[] }>('/api/shares'),
-        apiFetch<PrincipalLists>('/api/principals'),
-      ]);
-      setShares(sRes.shares);
-      setPrincipals(pRes);
+      if (unifiedAvailable) {
+        const [fRes, pRes] = await Promise.all([
+          apiFetch<FleetSharesResponse>('/api/fleet/shares'),
+          apiFetchForPeer<PrincipalLists>('local', '/api/principals'),
+        ]);
+        setShares(fRes.shares);
+        setFleetServers(fRes.servers);
+        setPrincipals(pRes);
+      } else {
+        const [sRes, pRes] = await Promise.all([
+          apiFetch<{ shares: SmbShare[] }>('/api/shares'),
+          apiFetch<PrincipalLists>('/api/principals'),
+        ]);
+        setShares(sRes.shares);
+        setFleetServers([]);
+        setPrincipals(pRes);
+      }
     } catch (err) {
       setError(err instanceof Error ? err.message : 'Unable to load shares.');
     } finally {
       setLoading(false);
     }
-  };
+  }, [unifiedAvailable]);
 
   useEffect(() => {
-    load();
-  }, []);
+    void load();
+  }, [load]);
+
+  const loadPrincipalsForServer = useCallback(
+    async (serverId: string) => {
+      if (!unifiedAvailable) return;
+      setPrincipalsLoading(true);
+      try {
+        const pRes = await apiFetchForPeer<PrincipalLists>(serverId, '/api/principals');
+        setPrincipals(pRes);
+      } catch (err) {
+        if (err instanceof ApiError && err.needsPeerAuth && onRequestPeerAuth) {
+          const peer = peers.find((p) => p.id === serverId);
+          if (peer) onRequestPeerAuth(peer, err.message);
+        }
+      } finally {
+        setPrincipalsLoading(false);
+      }
+    },
+    [onRequestPeerAuth, peers, unifiedAvailable]
+  );
+
+  const serverLabelById = useMemo(() => {
+    const map = new Map<string, string>();
+    map.set('local', localHostname);
+    for (const s of fleetServers) map.set(s.serverId, s.name);
+    for (const p of peers) map.set(p.id, p.name);
+    return map;
+  }, [fleetServers, localHostname, peers]);
+
+  const degradedServers = useMemo(
+    () => fleetServers.filter((s) => s.status !== 'ok'),
+    [fleetServers]
+  );
+
+  const targetServerOptions = useMemo(() => {
+    const opts: Array<{ id: string; name: string; disabled?: boolean; note?: string }> = [
+      { id: 'local', name: `Local: ${localHostname}` },
+    ];
+    for (const peer of peers) {
+      const fleetMeta = fleetServers.find((s) => s.serverId === peer.id);
+      opts.push({
+        id: peer.id,
+        name: peer.name,
+        disabled: fleetMeta?.status === 'offline',
+        note: fleetMeta?.status === 'offline' ? 'offline' : fleetMeta?.status === 'auth_required' ? 'sign in required' : undefined,
+      });
+    }
+    return opts;
+  }, [fleetServers, localHostname, peers]);
 
   const filtered = useMemo(() => {
     const q = query.trim().toLowerCase();
-    if (!q) return shares;
-    return shares.filter(
-      (s) =>
+    return shares.filter((s) => {
+      const entry = s as FleetShareEntry;
+      if (unifiedAvailable && serverFilter !== 'all' && entry.serverId && entry.serverId !== serverFilter) {
+        return false;
+      }
+      if (!q) return true;
+      return (
         s.name.toLowerCase().includes(q) ||
         s.path.toLowerCase().includes(q) ||
         s.comment.toLowerCase().includes(q) ||
+        (entry.serverName || '').toLowerCase().includes(q) ||
         s.validUsers.some((p) => p.toLowerCase().includes(q))
-    );
-  }, [shares, query]);
+      );
+    });
+  }, [shares, query, unifiedAvailable, serverFilter]);
 
   const sharesTable = useClientTable(filtered, {
     defaultSortKey: 'name',
     defaultSortDir: 'asc',
-    resetKey: query,
+    resetKey: `${query}|${serverFilter}`,
     getValue: (s, key) => {
+      const entry = s as FleetShareEntry;
       switch (key) {
         case 'name': return s.name;
+        case 'server': return entry.serverName || localHostname;
         case 'path': return s.path;
         case 'access': return s.readOnly ? 'Read-only' : 'Read / write';
         case 'principals': return s.validUsers.join(', ');
@@ -171,39 +266,61 @@ export function SharesView({ user, onNotify }: { user: AuthUser; onNotify: (msg:
   }, [principals, editing]);
 
   const openCreate = () => {
+    const initialTarget =
+      unifiedAvailable && serverFilter !== 'all' ? serverFilter : 'local';
     setEditing(emptyShare());
+    setTargetServerId(initialTarget);
     setIsNew(true);
     setDrawerTab('general');
     setError(null);
     setDrawerOpen(true);
+    if (unifiedAvailable) {
+      void loadPrincipalsForServer(initialTarget);
+    }
   };
 
-  const openEdit = (share: SmbShare) => {
+  const openEdit = (share: SmbShare | FleetShareEntry) => {
+    const srvId = unifiedAvailable && 'serverId' in share && share.serverId ? share.serverId : 'local';
     setEditing(JSON.parse(JSON.stringify(share)) as SmbShare);
+    setTargetServerId(srvId);
     setIsNew(false);
     setDrawerTab('general');
     setError(null);
     setDrawerOpen(true);
+    if (unifiedAvailable) {
+      void loadPrincipalsForServer(srvId);
+    }
   };
 
   const handleSave = async () => {
     if (!editing) return;
     setBusy(true);
     setError(null);
+    const serverLabel = serverLabelById.get(targetServerId) || targetServerId;
     try {
+      const fetchFn = unifiedAvailable
+        ? <T,>(url: string, opts?: RequestInit) => apiFetchForPeer<T>(targetServerId, url, opts)
+        : apiFetch;
       if (isNew) {
-        await apiFetch('/api/shares', { method: 'POST', body: JSON.stringify(editing) });
-        onNotify(`Created SMB share [${editing.name}]`);
+        await fetchFn('/api/shares', { method: 'POST', body: JSON.stringify(editing) });
+        onNotify(`Created SMB share [${editing.name}]${unifiedAvailable ? ` on ${serverLabel}` : ''}`);
       } else {
-        await apiFetch(`/api/shares/${encodeURIComponent(editing.name)}`, {
+        await fetchFn(`/api/shares/${encodeURIComponent(editing.name)}`, {
           method: 'PUT',
           body: JSON.stringify(editing),
         });
-        onNotify(`Updated SMB share [${editing.name}]`);
+        onNotify(`Updated SMB share [${editing.name}]${unifiedAvailable ? ` on ${serverLabel}` : ''}`);
       }
       setDrawerOpen(false);
       await load();
     } catch (err) {
+      if (err instanceof ApiError && err.needsPeerAuth && onRequestPeerAuth) {
+        const peer = peers.find((p) => p.id === targetServerId);
+        if (peer) {
+          onRequestPeerAuth(peer, err.message);
+          return;
+        }
+      }
       setError(err instanceof Error ? err.message : 'Unable to save share.');
     } finally {
       setBusy(false);
@@ -215,11 +332,23 @@ export function SharesView({ user, onNotify }: { user: AuthUser; onNotify: (msg:
     setBusy(true);
     setError(null);
     try {
-      await apiFetch(`/api/shares/${encodeURIComponent(deleteTarget.name)}`, { method: 'DELETE' });
-      onNotify(`Deleted SMB share [${deleteTarget.name}]`);
+      const fetchFn = unifiedAvailable
+        ? <T,>(url: string, opts?: RequestInit) => apiFetchForPeer<T>(deleteTarget.serverId, url, opts)
+        : apiFetch;
+      await fetchFn(`/api/shares/${encodeURIComponent(deleteTarget.share.name)}`, { method: 'DELETE' });
+      onNotify(
+        `Deleted SMB share [${deleteTarget.share.name}]${unifiedAvailable ? ` on ${deleteTarget.serverName}` : ''}`
+      );
       setDeleteTarget(null);
       await load();
     } catch (err) {
+      if (err instanceof ApiError && err.needsPeerAuth && onRequestPeerAuth) {
+        const peer = peers.find((p) => p.id === deleteTarget.serverId);
+        if (peer) {
+          onRequestPeerAuth(peer, err.message);
+          return;
+        }
+      }
       setError(err instanceof Error ? err.message : 'Unable to delete share.');
     } finally {
       setBusy(false);
@@ -251,25 +380,81 @@ export function SharesView({ user, onNotify }: { user: AuthUser; onNotify: (msg:
         <div>
           <h1 className="text-2xl font-semibold text-[#0F172A]">Shares &amp; Permissions</h1>
           <p className="mt-0.5 text-sm text-[#64748B]">
-            Manage SMB shares, Unix/Active Directory ACL lists, masks, and VFS modules.
+            {unifiedAvailable
+              ? `Unified SMB share management across ${fleetServers.length || peers.length + 1} domain Samba server(s).`
+              : 'Manage SMB shares, Unix/Active Directory ACL lists, masks, and VFS modules.'}
           </p>
         </div>
-        {canEdit ? (
-          <Button variant="primary" onClick={openCreate}>
-            <Plus className="h-4 w-4" />
-            New Share
+        <div className="flex items-center gap-2">
+          <Button variant="secondary" size="sm" onClick={() => void load()} disabled={loading}>
+            <RefreshCw className={`h-3.5 w-3.5 ${loading ? 'animate-spin' : ''}`} />
+            Refresh
           </Button>
-        ) : null}
+          {canEdit ? (
+            <Button variant="primary" onClick={openCreate}>
+              <Plus className="h-4 w-4" />
+              New Share
+            </Button>
+          ) : null}
+        </div>
       </div>
 
       {error ? <NoticeBanner tone="error" onDismiss={() => setError(null)}>{error}</NoticeBanner> : null}
 
-      <TableSearchInput
-        value={query}
-        onChange={setQuery}
-        placeholder="Filter shares by name, path, or principal..."
-        className="max-w-sm"
-      />
+      {unifiedAvailable && degradedServers.length > 0 ? (
+        <div className="rounded-md border border-[#FDE68A] bg-[#FFFBEB] px-4 py-3 text-xs text-[#92400E] space-y-2">
+          {degradedServers.map((srv) => {
+            const peer = peers.find((p) => p.id === srv.serverId);
+            return (
+              <div key={srv.serverId} className="flex flex-wrap items-center justify-between gap-2">
+                <span>
+                  <strong className="text-[#78350F]">{srv.name}</strong> ({srv.host}):{' '}
+                  {srv.status === 'auth_required'
+                    ? srv.error || 'Credentials were not accepted on this server.'
+                    : srv.error || 'Server is currently unreachable.'}
+                </span>
+                {srv.status === 'auth_required' && peer && onRequestPeerAuth ? (
+                  <Button
+                    variant="secondary"
+                    size="sm"
+                    onClick={() => onRequestPeerAuth(peer, srv.error)}
+                  >
+                    Sign In
+                  </Button>
+                ) : (
+                  <Button variant="secondary" size="sm" onClick={() => void load()}>
+                    Retry
+                  </Button>
+                )}
+              </div>
+            );
+          })}
+        </div>
+      ) : null}
+
+      <div className="flex flex-wrap items-center gap-3">
+        <TableSearchInput
+          value={query}
+          onChange={setQuery}
+          placeholder="Filter shares by name, path, server, or principal..."
+          className="max-w-sm flex-1 min-w-[220px]"
+        />
+        {unifiedAvailable ? (
+          <select
+            aria-label="Filter shares by Samba server"
+            value={serverFilter}
+            onChange={(e) => setServerFilter(e.target.value)}
+            className="rounded-md border border-[#CBD5E1] bg-white px-3 py-2 text-xs text-[#0F172A] min-w-[190px]"
+          >
+            <option value="all">All Servers ({shares.length})</option>
+            {fleetServers.map((srv) => (
+              <option key={srv.serverId} value={srv.serverId}>
+                {srv.isLocal ? `Local: ${srv.name}` : srv.name} ({srv.shareCount})
+              </option>
+            ))}
+          </select>
+        ) : null}
+      </div>
 
       {loading ? (
         <div className="rounded-lg border border-[#E2E8F0] bg-white p-6 space-y-3">
@@ -290,6 +475,9 @@ export function SharesView({ user, onNotify }: { user: AuthUser; onNotify: (msg:
               <thead className="bg-[#F9FAFB] border-b border-[#E2E8F0]">
                 <tr>
                   <SortableHeader label="Share" sortKey="name" activeKey={sharesTable.sortKey} sortDir={sharesTable.sortDir} onSort={sharesTable.toggleSort} />
+                  {unifiedAvailable ? (
+                    <SortableHeader label="Server" sortKey="server" activeKey={sharesTable.sortKey} sortDir={sharesTable.sortDir} onSort={sharesTable.toggleSort} className="px-4" />
+                  ) : null}
                   <SortableHeader label="Path" sortKey="path" activeKey={sharesTable.sortKey} sortDir={sharesTable.sortDir} onSort={sharesTable.toggleSort} className="px-4" />
                   <SortableHeader label="Access" sortKey="access" activeKey={sharesTable.sortKey} sortDir={sharesTable.sortDir} onSort={sharesTable.toggleSort} className="px-4" />
                   <SortableHeader label="Principals" sortKey="principals" activeKey={sharesTable.sortKey} sortDir={sharesTable.sortDir} onSort={sharesTable.toggleSort} className="px-4" />
@@ -299,13 +487,24 @@ export function SharesView({ user, onNotify }: { user: AuthUser; onNotify: (msg:
               </thead>
               <tbody className="divide-y divide-[#E2E8F0]">
                 {sharesTable.visibleRows.map((share) => {
+                  const entry = share as FleetShareEntry;
+                  const rowServerId = entry.serverId || 'local';
+                  const rowServerName = entry.serverName || localHostname;
                   const protectedShare = ['sysvol', 'netlogon'].includes(share.name.toLowerCase());
                   return (
-                    <tr key={share.name} className="hover:bg-[#F8FAFC]">
+                    <tr key={`${rowServerId}:${share.name}`} className="hover:bg-[#F8FAFC]">
                       <td className="px-5 py-3">
                         <p className="font-mono font-medium text-[#0F172A]">{share.name}</p>
                         {share.comment ? <p className="text-xs text-[#64748B]">{share.comment}</p> : null}
                       </td>
+                      {unifiedAvailable ? (
+                        <td className="px-4 py-3 text-xs whitespace-nowrap">
+                          <p className="font-medium text-[#0F172A]">{rowServerName}</p>
+                          <p className="font-mono text-[11px] text-[#64748B]">
+                            {entry.isLocal ? 'Local host' : entry.serverHost}
+                          </p>
+                        </td>
+                      ) : null}
                       <td className="px-4 py-3 font-mono text-xs text-[#334155]">{share.path}</td>
                       <td className="px-4 py-3 text-xs whitespace-nowrap">
                         <StatusText tone={share.readOnly ? 'warn' : 'ok'}>
@@ -332,7 +531,11 @@ export function SharesView({ user, onNotify }: { user: AuthUser; onNotify: (msg:
                             {canEdit ? 'Edit' : 'View'}
                           </Button>
                           {canEdit && !protectedShare ? (
-                            <Button variant="ghost" size="sm" onClick={() => setDeleteTarget(share)}>
+                            <Button
+                              variant="ghost"
+                              size="sm"
+                              onClick={() => setDeleteTarget({ share, serverId: rowServerId, serverName: rowServerName })}
+                            >
                               <Trash2 className="h-3.5 w-3.5 text-[#B91C1C]" />
                             </Button>
                           ) : null}
@@ -362,7 +565,11 @@ export function SharesView({ user, onNotify }: { user: AuthUser; onNotify: (msg:
       <Drawer
         open={drawerOpen}
         title={isNew ? 'Create SMB Share' : `Share: ${editing?.name || ''}`}
-        subtitle={editing?.path}
+        subtitle={
+          unifiedAvailable
+            ? `${serverLabelById.get(targetServerId) || targetServerId} · ${editing?.path || ''}`
+            : editing?.path
+        }
         onClose={() => setDrawerOpen(false)}
         footer={
           <>
@@ -404,6 +611,34 @@ export function SharesView({ user, onNotify }: { user: AuthUser; onNotify: (msg:
 
             {drawerTab === 'general' ? (
               <div className="space-y-4">
+                {unifiedAvailable ? (
+                  <Field
+                    label="Target Samba Server"
+                    hint={
+                      isNew
+                        ? 'Select which API-connected Samba server will host this share.'
+                        : 'Target server is fixed for existing shares.'
+                    }
+                    required
+                  >
+                    <select
+                      value={targetServerId}
+                      disabled={!isNew || !canEdit}
+                      onChange={(e) => {
+                        const nextId = e.target.value;
+                        setTargetServerId(nextId);
+                        void loadPrincipalsForServer(nextId);
+                      }}
+                      className={inputCls}
+                    >
+                      {targetServerOptions.map((opt) => (
+                        <option key={opt.id} value={opt.id} disabled={opt.disabled}>
+                          {opt.name}{opt.note ? ` (${opt.note})` : ''}
+                        </option>
+                      ))}
+                    </select>
+                  </Field>
+                ) : null}
                 <div className="grid grid-cols-1 sm:grid-cols-2 gap-4">
                   <Field label="Share Name" required>
                     <input
@@ -499,6 +734,7 @@ export function SharesView({ user, onNotify }: { user: AuthUser; onNotify: (msg:
                   <span className="font-mono text-[#0F172A]">write list</span>,{' '}
                   <span className="font-mono text-[#0F172A]">admin users</span>, and{' '}
                   <span className="font-mono text-[#0F172A]">invalid users</span>.
+                  {principalsLoading ? ' Loading principals from target server...' : ''}
                 </p>
 
                 {canEdit ? (
@@ -601,8 +837,12 @@ export function SharesView({ user, onNotify }: { user: AuthUser; onNotify: (msg:
 
       <ConfirmModal
         open={deleteTarget !== null}
-        title={`Delete share [${deleteTarget?.name}]?`}
-        description="This removes the share definition from smb.conf. Files on disk will not be deleted."
+        title={`Delete share [${deleteTarget?.share.name}]?`}
+        description={
+          unifiedAvailable && deleteTarget
+            ? `This removes [${deleteTarget.share.name}] from smb.conf on ${deleteTarget.serverName}. Files on disk will not be deleted.`
+            : 'This removes the share definition from smb.conf. Files on disk will not be deleted.'
+        }
         confirmLabel="Delete Share"
         onConfirm={handleDelete}
         onCancel={() => setDeleteTarget(null)}

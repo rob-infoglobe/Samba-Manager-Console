@@ -1,23 +1,27 @@
 import React, { useCallback, useEffect, useMemo, useState } from 'react';
 import {
   CheckCircle2,
+  Download,
   ExternalLink,
   LogOut,
   Plus,
   Radar,
+  RefreshCw,
   Server,
   Shield,
   Trash2,
   X,
 } from 'lucide-react';
 import type {
+  AuthUser,
   DiscoveredPeer,
+  FleetUpdateResult,
   NetworkAccessStatus,
   PeerServer,
   PeerSessionStatus,
 } from '../types.ts';
-import { apiFetch, formatRelativeTime, formatRoleLabel } from '../api.ts';
-import { Button, Field, inputCls, NoticeBanner } from './UiPrimitives.tsx';
+import { apiFetch, formatDateTime, formatRelativeTime, formatRoleLabel } from '../api.ts';
+import { Button, Field, inputCls, NoticeBanner, StatusText } from './UiPrimitives.tsx';
 import {
   SortableHeader,
   TableFooter,
@@ -25,22 +29,24 @@ import {
   useClientTable,
 } from './TableControls.tsx';
 
-export type PeerWithSession = PeerServer & { session: PeerSessionStatus };
+export type PeerWithSession = PeerServer & { session: PeerSessionStatus; canAutoAuth?: boolean };
 
 export function SettingsView({
+  user,
   activePeerId,
   onPeersUpdated,
   onSwitchPeer,
   onRequestPeerAuth,
   onNotify,
 }: {
+  user?: AuthUser;
   activePeerId: string | null;
   onPeersUpdated: (peers: PeerWithSession[]) => void;
   onSwitchPeer: (peer: PeerWithSession | null) => void;
   onRequestPeerAuth: (peer: PeerWithSession) => void;
   onNotify: (msg: string) => void;
 }) {
-  const [tab, setTab] = useState<'peers' | 'network'>('peers');
+  const [tab, setTab] = useState<'peers' | 'network' | 'updates'>('peers');
   const [peers, setPeers] = useState<PeerWithSession[]>([]);
   const [canManage, setCanManage] = useState(false);
   const [discovered, setDiscovered] = useState<DiscoveredPeer[] | null>(null);
@@ -59,6 +65,18 @@ export function SettingsView({
   const [saving, setSaving] = useState(false);
 
   const [search, setSearch] = useState('');
+
+  // Updates state
+  const canInstallUpdates =
+    !user ||
+    user.role === 'root' ||
+    user.capabilities.manageDomain ||
+    user.capabilities.editConfig;
+  const [fleetUpdates, setFleetUpdates] = useState<FleetUpdateResult | null>(null);
+  const [checkingUpdates, setCheckingUpdates] = useState(false);
+  const [installingUpdates, setInstallingUpdates] = useState(false);
+  const [selectedUpdateIds, setSelectedUpdateIds] = useState<Set<string>>(() => new Set());
+  const [updateMessages, setUpdateMessages] = useState<Record<string, { ok: boolean; message: string }>>({});
 
   const loadPeers = useCallback(async () => {
     try {
@@ -80,10 +98,82 @@ export function SettingsView({
     }
   }, []);
 
+  const loadFleetUpdates = useCallback(async (force = false) => {
+    setCheckingUpdates(true);
+    try {
+      const data = await apiFetch<FleetUpdateResult>(
+        `/api/system/updates/fleet${force ? '?force=1' : ''}`
+      );
+      setFleetUpdates(data);
+      setSelectedUpdateIds((prev) => {
+        if (prev.size > 0 && !force) return prev;
+        const next = new Set<string>();
+        for (const s of data.servers) {
+          if (s.reachable && s.authenticated && s.updateAvailable) {
+            next.add(s.serverId);
+          }
+        }
+        return next;
+      });
+    } catch (err) {
+      setError(err instanceof Error ? err.message : 'Unable to check for updates on GitHub.');
+    } finally {
+      setCheckingUpdates(false);
+    }
+  }, []);
+
   useEffect(() => {
     loadPeers();
     loadNetwork();
   }, [loadPeers, loadNetwork]);
+
+  useEffect(() => {
+    if (tab === 'updates' && !fleetUpdates && !checkingUpdates) {
+      void loadFleetUpdates(false);
+    }
+  }, [tab, fleetUpdates, checkingUpdates, loadFleetUpdates]);
+
+  const anyUpdateRunning = Boolean(
+    fleetUpdates?.servers.some((s) => s.installState === 'running')
+  );
+
+  useEffect(() => {
+    if (tab !== 'updates' || !anyUpdateRunning) return;
+    const id = window.setInterval(() => {
+      void loadFleetUpdates(false);
+    }, 4000);
+    return () => window.clearInterval(id);
+  }, [tab, anyUpdateRunning, loadFleetUpdates]);
+
+  const handleInstallUpdates = async (serverIds: string[]) => {
+    if (serverIds.length === 0) return;
+    setError(null);
+    setInstallingUpdates(true);
+    try {
+      const res = await apiFetch<{
+        ok: boolean;
+        target: string;
+        results: Array<{ serverId: string; name: string; ok: boolean; state: string; message: string }>;
+      }>('/api/system/updates/fleet/install', {
+        method: 'POST',
+        body: JSON.stringify({ serverIds }),
+      });
+      const nextMsgs: Record<string, { ok: boolean; message: string }> = {};
+      for (const r of res.results) {
+        nextMsgs[r.serverId] = { ok: r.ok, message: r.message };
+      }
+      setUpdateMessages(nextMsgs);
+      const okCount = res.results.filter((r) => r.ok).length;
+      onNotify(
+        `Dispatched update (${res.target}) to ${okCount}/${res.results.length} server(s).`
+      );
+      await loadFleetUpdates(false);
+    } catch (err) {
+      setError(err instanceof Error ? err.message : 'Failed to install updates.');
+    } finally {
+      setInstallingUpdates(false);
+    }
+  };
 
   const filteredPeers = useMemo(() => {
     const q = search.trim().toLowerCase();
@@ -257,6 +347,18 @@ export function SettingsView({
           <Shield className="h-4 w-4" />
           Network Access Rules
         </button>
+        <button
+          type="button"
+          onClick={() => setTab('updates')}
+          className={`inline-flex items-center gap-2 px-4 py-2.5 text-sm font-medium border-b-2 transition-colors cursor-pointer ${
+            tab === 'updates'
+              ? 'border-[#0066CC] text-[#0052A3]'
+              : 'border-transparent text-[#64748B] hover:text-[#0F172A]'
+          }`}
+        >
+          <Download className="h-4 w-4" />
+          Updates
+        </button>
       </div>
 
       {error ? (
@@ -383,7 +485,12 @@ export function SettingsView({
                             {p.session.authenticated ? (
                               <span className="text-[#15803D] font-medium">
                                 Signed in ({p.session.username})
+                                {p.session.autoAuthenticated ? (
+                                  <span className="ml-1 font-normal text-[#64748B]">(auto SSO)</span>
+                                ) : null}
                               </span>
+                            ) : p.canAutoAuth ? (
+                              <span className="text-[#475569]">Domain SSO ready</span>
                             ) : (
                               <span className="text-[#64748B]">Not signed in</span>
                             )}
@@ -447,7 +554,7 @@ export function SettingsView({
             </>
           )}
         </section>
-      ) : (
+      ) : tab === 'network' ? (
         <section className="rounded-lg border border-[#E2E8F0] bg-white overflow-hidden">
           <div className="border-b border-[#E2E8F0] bg-[#F9FAFB] px-5 py-3.5">
             <h2 className="text-sm font-semibold text-[#0F172A]">Active CIDR Network Access Rules</h2>
@@ -519,6 +626,245 @@ export function SettingsView({
                   ))}
                 </div>
               </div>
+            )}
+          </div>
+        </section>
+      ) : (
+        <section className="rounded-lg border border-[#E2E8F0] bg-white overflow-hidden">
+          <div className="flex flex-wrap items-center justify-between gap-3 border-b border-[#E2E8F0] bg-[#F9FAFB] px-5 py-3.5">
+            <div>
+              <h2 className="text-sm font-semibold text-[#0F172A]">GitHub Updates &amp; Fleet Rollout</h2>
+              <p className="mt-0.5 text-xs text-[#64748B]">
+                Checks{' '}
+                <span className="font-mono text-[#0F172A]">
+                  {fleetUpdates?.latest.repo || 'rob-infoglobe/Samba-Manager-Console'}
+                </span>{' '}
+                for new releases or commits and updates API-connected Samba servers (peers first, local server last).
+              </p>
+            </div>
+            <div className="flex flex-wrap items-center gap-2">
+              <Button
+                variant="secondary"
+                size="sm"
+                onClick={() => void loadFleetUpdates(true)}
+                disabled={checkingUpdates || installingUpdates}
+              >
+                <RefreshCw className={`h-3.5 w-3.5 ${checkingUpdates ? 'animate-spin' : ''}`} />
+                {checkingUpdates ? 'Checking...' : 'Check Now'}
+              </Button>
+              {canInstallUpdates && fleetUpdates ? (
+                <>
+                  <Button
+                    variant="secondary"
+                    size="sm"
+                    disabled={installingUpdates || selectedUpdateIds.size === 0}
+                    onClick={() => void handleInstallUpdates(Array.from(selectedUpdateIds))}
+                  >
+                    <Download className="h-3.5 w-3.5" />
+                    Update Selected ({selectedUpdateIds.size})
+                  </Button>
+                  <Button
+                    variant="primary"
+                    size="sm"
+                    disabled={
+                      installingUpdates ||
+                      !fleetUpdates.servers.some((s) => s.reachable && s.authenticated)
+                    }
+                    onClick={() =>
+                      void handleInstallUpdates(
+                        fleetUpdates.servers
+                          .filter((s) => s.reachable && s.authenticated)
+                          .map((s) => s.serverId)
+                      )
+                    }
+                  >
+                    <Download className="h-3.5 w-3.5" />
+                    {installingUpdates ? 'Updating...' : 'Install on All Connected'}
+                  </Button>
+                </>
+              ) : null}
+            </div>
+          </div>
+
+          <div className="p-5 space-y-5">
+            {!fleetUpdates ? (
+              <p className="text-sm text-[#64748B]">Checking GitHub and connected Samba servers...</p>
+            ) : (
+              <>
+                {fleetUpdates.latest.error ? (
+                  <NoticeBanner tone="warning" title="GitHub check returned a warning">
+                    {fleetUpdates.latest.error}
+                  </NoticeBanner>
+                ) : null}
+
+                {!fleetUpdates.latest.isLiveHost ? (
+                  <NoticeBanner tone="info" title="Simulator / preview mode">
+                    Running outside a systemd deployment in <code className="font-mono">/opt/samba-console</code>. Update installation runs as a safe dry-run here without modifying files.
+                  </NoticeBanner>
+                ) : null}
+
+                <div className="grid grid-cols-1 md:grid-cols-3 gap-4 border border-[#E2E8F0] rounded-md bg-[#F9FAFB] p-4 text-xs">
+                  <div>
+                    <p className="text-[#64748B] font-medium">Current Local Version</p>
+                    <p className="mt-1 font-mono text-sm text-[#0F172A] tabular-nums">
+                      {fleetUpdates.latest.currentVersion}
+                    </p>
+                    <p className="mt-0.5 font-mono text-[11px] text-[#64748B]">
+                      {fleetUpdates.latest.currentCommit
+                        ? `Commit ${fleetUpdates.latest.currentCommit.slice(0, 7)}`
+                        : 'No deployed commit metadata'}
+                    </p>
+                  </div>
+                  <div>
+                    <p className="text-[#64748B] font-medium">
+                      Latest on GitHub ({fleetUpdates.latest.source === 'release' ? 'Release' : `Branch ${fleetUpdates.latest.ref}`})
+                    </p>
+                    <p className="mt-1 font-mono text-sm text-[#0F172A] tabular-nums">
+                      {fleetUpdates.latest.latestVersion ||
+                        (fleetUpdates.latest.latestCommit
+                          ? fleetUpdates.latest.latestCommit.slice(0, 7)
+                          : 'Unavailable')}
+                    </p>
+                    <p className="mt-0.5 text-[11px] text-[#64748B]">
+                      Checked {formatDateTime(fleetUpdates.latest.checkedAt)}
+                    </p>
+                  </div>
+                  <div>
+                    <p className="text-[#64748B] font-medium">Availability</p>
+                    <p className="mt-1 text-sm font-medium">
+                      <StatusText tone={fleetUpdates.latest.updateAvailable ? 'warn' : 'ok'}>
+                        {fleetUpdates.latest.updateAvailable ? 'Update available' : 'Up to date'}
+                      </StatusText>
+                    </p>
+                    <a
+                      href={fleetUpdates.latest.releaseUrl}
+                      target="_blank"
+                      rel="noopener noreferrer"
+                      className="mt-0.5 inline-flex items-center gap-1 text-[11px] text-[#0052A3] hover:underline"
+                    >
+                      View on GitHub
+                      <ExternalLink className="h-3 w-3" />
+                    </a>
+                  </div>
+                </div>
+
+                {fleetUpdates.latest.releaseNotes ? (
+                  <div className="rounded-md border border-[#E2E8F0] bg-white p-4">
+                    <p className="text-xs font-semibold text-[#0F172A] mb-1">Latest Release / Commit Notes</p>
+                    <p className="text-xs text-[#475569] whitespace-pre-wrap line-clamp-6">
+                      {fleetUpdates.latest.releaseNotes}
+                    </p>
+                  </div>
+                ) : null}
+
+                <div className="rounded-md border border-[#E2E8F0] overflow-hidden">
+                  <div className="overflow-x-auto">
+                    <table className="w-full text-left border-collapse text-sm">
+                      <thead className="bg-[#F9FAFB] border-b border-[#E2E8F0] text-xs font-semibold uppercase tracking-wider text-[#64748B]">
+                        <tr>
+                          <th className="px-4 py-3 w-10">
+                            <span className="sr-only">Select</span>
+                          </th>
+                          <th className="px-4 py-3">Server</th>
+                          <th className="px-4 py-3">Role</th>
+                          <th className="px-4 py-3">Connection</th>
+                          <th className="px-4 py-3">Installed</th>
+                          <th className="px-4 py-3">Status</th>
+                        </tr>
+                      </thead>
+                      <tbody className="divide-y divide-[#E2E8F0]">
+                        {fleetUpdates.servers.map((srv) => {
+                          const selectable = srv.reachable && srv.authenticated && canInstallUpdates;
+                          const checked = selectedUpdateIds.has(srv.serverId);
+                          const msgObj = updateMessages[srv.serverId];
+                          const peerObj = peers.find((p) => p.id === srv.serverId);
+                          return (
+                            <tr key={srv.serverId} className="hover:bg-[#F9FAFB]">
+                              <td className="px-4 py-3">
+                                <input
+                                  type="checkbox"
+                                  aria-label={`Select ${srv.name} for update`}
+                                  disabled={!selectable}
+                                  checked={checked}
+                                  onChange={(e) => {
+                                    setSelectedUpdateIds((prev) => {
+                                      const next = new Set(prev);
+                                      if (e.target.checked) next.add(srv.serverId);
+                                      else next.delete(srv.serverId);
+                                      return next;
+                                    });
+                                  }}
+                                  className="rounded border-[#CBD5E1]"
+                                />
+                              </td>
+                              <td className="px-4 py-3">
+                                <p className="font-medium text-[#0F172A]">
+                                  {srv.name}
+                                  {srv.isLocal ? (
+                                    <span className="ml-2 text-xs font-normal text-[#64748B]">(Local)</span>
+                                  ) : null}
+                                </p>
+                                <p className="font-mono text-[11px] text-[#64748B]">{srv.host}</p>
+                              </td>
+                              <td className="px-4 py-3 text-xs text-[#475569]">
+                                {formatRoleLabel(srv.role)}
+                              </td>
+                              <td className="px-4 py-3 text-xs">
+                                {!srv.reachable ? (
+                                  <StatusText tone="danger">Offline</StatusText>
+                                ) : !srv.authenticated ? (
+                                  <div className="flex items-center gap-2">
+                                    <StatusText tone="warn">Sign in needed</StatusText>
+                                    {peerObj ? (
+                                      <Button
+                                        variant="secondary"
+                                        size="sm"
+                                        onClick={() => onRequestPeerAuth(peerObj)}
+                                      >
+                                        Sign In
+                                      </Button>
+                                    ) : null}
+                                  </div>
+                                ) : (
+                                  <StatusText tone="ok">Connected</StatusText>
+                                )}
+                              </td>
+                              <td className="px-4 py-3 font-mono text-xs text-[#334155] tabular-nums">
+                                <div>{srv.currentVersion || '—'}</div>
+                                {srv.currentCommit ? (
+                                  <div className="text-[11px] text-[#64748B]">
+                                    {srv.currentCommit.slice(0, 7)}
+                                  </div>
+                                ) : null}
+                              </td>
+                              <td className="px-4 py-3 text-xs">
+                                {srv.installState === 'running' ? (
+                                  <StatusText tone="warn">Updating...</StatusText>
+                                ) : srv.installState === 'completed' ? (
+                                  <StatusText tone="ok">Updated</StatusText>
+                                ) : srv.installState === 'failed' ? (
+                                  <StatusText tone="danger">Failed</StatusText>
+                                ) : srv.error ? (
+                                  <StatusText tone="danger">{srv.error}</StatusText>
+                                ) : srv.updateAvailable ? (
+                                  <StatusText tone="warn">Update available</StatusText>
+                                ) : (
+                                  <StatusText tone="ok">Up to date</StatusText>
+                                )}
+                                {msgObj?.message || srv.installMessage ? (
+                                  <p className={`mt-0.5 text-[11px] ${msgObj && !msgObj.ok ? 'text-[#B91C1C]' : 'text-[#64748B]'}`}>
+                                    {msgObj?.message || srv.installMessage}
+                                  </p>
+                                ) : null}
+                              </td>
+                            </tr>
+                          );
+                        })}
+                      </tbody>
+                    </table>
+                  </div>
+                </div>
+              </>
             )}
           </div>
         </section>

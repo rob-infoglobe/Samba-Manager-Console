@@ -15,6 +15,7 @@ set -euo pipefail
 
 REPO="${GITHUB_REPO:-}"
 REF="${GITHUB_REF:-main}"
+COMMIT_SHA=""
 INSTALL_ARGS=()
 NON_INTERACTIVE=false
 
@@ -34,6 +35,14 @@ while [[ $# -gt 0 ]]; do
       ;;
     --ref=*)
       REF="${1#*=}"
+      shift
+      ;;
+    --commit)
+      COMMIT_SHA="${2:-}"
+      shift 2
+      ;;
+    --commit=*)
+      COMMIT_SHA="${1#*=}"
       shift
       ;;
     --force|-f)
@@ -80,11 +89,24 @@ if [[ ! "${REPO}" =~ ^[A-Za-z0-9._-]+/[A-Za-z0-9._-]+$ ]]; then
   exit 1
 fi
 
+if [[ -n "${COMMIT_SHA}" && ! "${COMMIT_SHA}" =~ ^[0-9A-Fa-f]{7,40}$ ]]; then
+  echo "Invalid commit SHA format: '${COMMIT_SHA}'." >&2
+  exit 1
+fi
+
 if ! command -v curl >/dev/null 2>&1 || ! command -v tar >/dev/null 2>&1; then
   echo "==> Installing curl and tar..."
   export DEBIAN_FRONTEND=noninteractive
   apt-get update
   apt-get install -y curl tar ca-certificates
+fi
+
+# Resolve latest commit SHA if not explicitly provided so in-app update checks can compare accurately
+if [[ -z "${COMMIT_SHA}" ]]; then
+  RESOLVED_SHA="$(curl -fsSL -H 'Accept: application/vnd.github+json' -H 'User-Agent: Samba-Manager-Console' "https://api.github.com/repos/${REPO}/commits/${REF}" 2>/dev/null | grep -oE '"sha"[[:space:]]*:[[:space:]]*"[0-9a-f]{40}"' | head -n 1 | grep -oE '[0-9a-f]{40}' || true)"
+  if [[ -n "${RESOLVED_SHA}" ]]; then
+    COMMIT_SHA="${RESOLVED_SHA}"
+  fi
 fi
 
 WORK_DIR="$(mktemp -d -t samba-console-XXXXXX)"
@@ -114,4 +136,15 @@ if [[ "${NON_INTERACTIVE}" == false && ! -t 0 && -r /dev/tty ]]; then
   bash "${SRC_DIR}/deploy/install-ubuntu.sh" "${INSTALL_ARGS[@]}" < /dev/tty
 else
   bash "${SRC_DIR}/deploy/install-ubuntu.sh" "${INSTALL_ARGS[@]}"
+fi
+
+if [[ -d "/opt/samba-console" ]]; then
+  INSTALLED_AT="$(date -u +"%Y-%m-%dT%H:%M:%SZ")"
+  if [[ -n "${COMMIT_SHA}" ]]; then
+    printf '%s\n' "${COMMIT_SHA}" > /opt/samba-console/.deploy-commit
+  fi
+  printf '{"repo":"%s","ref":"%s","commit":"%s","installedAt":"%s"}\n' \
+    "${REPO}" "${REF}" "${COMMIT_SHA}" "${INSTALLED_AT}" > /opt/samba-console/.deploy-meta.json
+  chmod 644 /opt/samba-console/.deploy-meta.json
+  [[ -f /opt/samba-console/.deploy-commit ]] && chmod 644 /opt/samba-console/.deploy-commit || true
 fi

@@ -3,8 +3,8 @@
  * SPDX-License-Identifier: Apache-2.0
  */
 
-import { useCallback, useEffect, useState } from 'react';
-import type { AuthUser, OverviewPayload, PeerSessionStatus, SystemStatus, ViewId } from './types.ts';
+import { useCallback, useEffect, useRef, useState } from 'react';
+import type { AuthUser, OverviewPayload, PeerSessionStatus, SambaRole, SystemStatus, ViewId } from './types.ts';
 import {
   apiFetch,
   getAuthToken,
@@ -46,14 +46,19 @@ export default function App() {
   // User Settings (change password) & multi-server state
   const [passwordModalOpen, setPasswordModalOpen] = useState(false);
   const [peers, setPeers] = useState<PeerWithSession[]>([]);
+  const peersRef = useRef<PeerWithSession[]>([]);
+  useEffect(() => {
+    peersRef.current = peers;
+  }, [peers]);
   const [activePeerState, setActivePeerState] = useState<PeerWithSession | null>(null);
   const [peerAuthPrompt, setPeerAuthPrompt] = useState<{
     open: boolean;
     peerId: string | null;
     peerName: string;
+    peerRoleHint?: SambaRole | null;
     error: string | null;
     switchOnSuccess: boolean;
-  }>({ open: false, peerId: null, peerName: '', error: null, switchOnSuccess: false });
+  }>({ open: false, peerId: null, peerName: '', peerRoleHint: null, error: null, switchOnSuccess: false });
 
   const showToast = useCallback((msg: string) => {
     setToast(msg);
@@ -104,7 +109,15 @@ export default function App() {
       loadStatus();
     });
     setPeerAuthRequiredHandler(({ peerId, peerName, error }) => {
-      setPeerAuthPrompt({ open: true, peerId, peerName, error, switchOnSuccess: true });
+      const match = peersRef.current.find((p) => p.id === peerId);
+      setPeerAuthPrompt({
+        open: true,
+        peerId,
+        peerName,
+        peerRoleHint: match?.roleHint || null,
+        error,
+        switchOnSuccess: true,
+      });
     });
     loadStatus();
     return () => {
@@ -209,6 +222,65 @@ export default function App() {
     }
   }, [localHostname, showToast]);
 
+  const requestPeerAuth = useCallback(
+    async (
+      peer: PeerWithSession,
+      options?: { switchOnSuccess?: boolean; initialError?: string | null; skipAutoAuth?: boolean }
+    ) => {
+      const switchOnSuccess = options?.switchOnSuccess ?? true;
+      if (!options?.skipAutoAuth && !peer.session.authenticated && peer.canAutoAuth) {
+        try {
+          const res = await apiFetch<{
+            authenticated: boolean;
+            offline?: boolean;
+            error?: string;
+            session?: PeerSessionStatus;
+          }>(`/api/peers/${encodeURIComponent(peer.id)}/auto-auth`, {
+            method: 'POST',
+            body: JSON.stringify({ force: Boolean(options?.initialError) }),
+          });
+          if (res.authenticated && res.session) {
+            const updated: PeerWithSession = { ...peer, session: res.session };
+            setPeers((prev) => prev.map((p) => (p.id === peer.id ? updated : p)));
+            showToast(`Connected to ${peer.name} using your domain credentials.`);
+            if (switchOnSuccess) {
+              switchToPeer(updated);
+            } else {
+              await loadPeers();
+            }
+            return true;
+          }
+          if (res.offline) {
+            showToast(res.error || `Unable to reach ${peer.name}.`);
+            return false;
+          }
+          setPeerAuthPrompt({
+            open: true,
+            peerId: peer.id,
+            peerName: peer.name,
+            peerRoleHint: peer.roleHint || null,
+            error: res.error || options?.initialError || null,
+            switchOnSuccess,
+          });
+          return false;
+        } catch {
+          // Fall through to interactive prompt
+        }
+      }
+
+      setPeerAuthPrompt({
+        open: true,
+        peerId: peer.id,
+        peerName: peer.name,
+        peerRoleHint: peer.roleHint || null,
+        error: options?.initialError || null,
+        switchOnSuccess,
+      });
+      return false;
+    },
+    [loadPeers, showToast, switchToPeer]
+  );
+
   const handleSelectPeerById = (peerId: string | null) => {
     if (!peerId) {
       switchToPeer(null);
@@ -219,13 +291,7 @@ export default function App() {
     if (found.session.authenticated) {
       switchToPeer(found);
     } else {
-      setPeerAuthPrompt({
-        open: true,
-        peerId: found.id,
-        peerName: found.name,
-        error: null,
-        switchOnSuccess: true,
-      });
+      void requestPeerAuth(found, { switchOnSuccess: true });
     }
   };
 
@@ -276,6 +342,9 @@ export default function App() {
   }
 
   const isDomainActive = status.role === 'ad_dc' || status.role === 'member';
+  const canAccessRemoteGpo =
+    status.role === 'ad_dc' ||
+    (isDomainActive && (user.accountType === 'ad' || peers.some((p) => p.roleHint === 'ad_dc')));
 
   return (
     <>
@@ -310,22 +379,47 @@ export default function App() {
             onSuccessMessage={showToast}
           />
         ) : activeView === 'shares' ? (
-          <SharesView user={user} onNotify={showToast} />
+          <SharesView
+            user={user}
+            peers={peers}
+            isRemoteContext={Boolean(activePeerState)}
+            localHostname={localHostname || status.hostname}
+            onRequestPeerAuth={(peer, err) =>
+              void requestPeerAuth(peer, { switchOnSuccess: false, initialError: err || null })
+            }
+            onNotify={showToast}
+          />
         ) : activeView === 'users' && isDomainActive ? (
           <UsersView user={user} baseDn={status.baseDn} onNotify={showToast} />
         ) : activeView === 'groups' && isDomainActive ? (
           <GroupsView user={user} baseDn={status.baseDn} onNotify={showToast} />
         ) : activeView === 'ous' && isDomainActive ? (
           <OuTreeView user={user} onNotify={showToast} />
-        ) : activeView === 'gpo' && status.role === 'ad_dc' ? (
+        ) : activeView === 'gpo' && canAccessRemoteGpo ? (
           <GroupPolicyView
             status={status}
             user={user}
+            peers={peers}
+            isRemoteContext={Boolean(activePeerState)}
+            onRequestPeerAuth={(peer, err) =>
+              void requestPeerAuth(peer, { switchOnSuccess: false, initialError: err || null })
+            }
+            onOpenSettings={() => setActiveView('settings')}
             onNotify={showToast}
             onOpenPolicyDefs={() => setActiveView('policy')}
           />
-        ) : activeView === 'policy' && status.role === 'ad_dc' ? (
-          <PolicySysvolView status={status} user={user} onNotify={showToast} />
+        ) : activeView === 'policy' && canAccessRemoteGpo ? (
+          <PolicySysvolView
+            status={status}
+            user={user}
+            peers={peers}
+            isRemoteContext={Boolean(activePeerState)}
+            onRequestPeerAuth={(peer, err) =>
+              void requestPeerAuth(peer, { switchOnSuccess: false, initialError: err || null })
+            }
+            onOpenSettings={() => setActiveView('settings')}
+            onNotify={showToast}
+          />
         ) : activeView === 'access' && isDomainActive && (user.role === 'root' || user.capabilities.manageAccessControl) ? (
           <AccessControlView onNotify={showToast} />
         ) : activeView === 'config' ? (
@@ -336,18 +430,11 @@ export default function App() {
           <AuditLogView />
         ) : activeView === 'settings' ? (
           <SettingsView
+            user={user}
             activePeerId={activePeerState?.id || null}
             onPeersUpdated={setPeers}
             onSwitchPeer={switchToPeer}
-            onRequestPeerAuth={(peer) =>
-              setPeerAuthPrompt({
-                open: true,
-                peerId: peer.id,
-                peerName: peer.name,
-                error: null,
-                switchOnSuccess: true,
-              })
-            }
+            onRequestPeerAuth={(peer) => void requestPeerAuth(peer, { switchOnSuccess: true })}
             onNotify={showToast}
           />
         ) : overview ? (
@@ -370,6 +457,7 @@ export default function App() {
         open={peerAuthPrompt.open}
         peerId={peerAuthPrompt.peerId}
         peerName={peerAuthPrompt.peerName}
+        peerRoleHint={peerAuthPrompt.peerRoleHint}
         initialError={peerAuthPrompt.error}
         localUser={user}
         onClose={() => setPeerAuthPrompt((prev) => ({ ...prev, open: false }))}

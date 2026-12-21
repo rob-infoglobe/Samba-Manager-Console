@@ -164,6 +164,7 @@ function makeClientEntryId(): string {
 export function GroupPolicyEditorView({
   gpo,
   canManage,
+  fetchFn = apiFetch,
   onBack,
   onSaved,
   onNotify,
@@ -171,6 +172,7 @@ export function GroupPolicyEditorView({
 }: {
   gpo: GpoObject;
   canManage: boolean;
+  fetchFn?: <T>(url: string, options?: RequestInit) => Promise<T>;
   onBack: () => void;
   onSaved: () => Promise<void> | void;
   onNotify: (msg: string) => void;
@@ -245,7 +247,7 @@ export function GroupPolicyEditorView({
     setLoadingSettings(true);
     setError(null);
     try {
-      const doc = await apiFetch<GpoSettingsDocument>(`/api/ad/gpos/${encodeURIComponent(gpo.id)}/settings`);
+      const doc = await fetchFn<GpoSettingsDocument>(`/api/ad/gpos/${encodeURIComponent(gpo.id)}/settings`);
       setSettings(doc);
       setSavedSignature(makeDraftSignature(doc));
       setComputerChanged(false);
@@ -255,13 +257,13 @@ export function GroupPolicyEditorView({
     } finally {
       setLoadingSettings(false);
     }
-  }, [gpo.id]);
+  }, [fetchFn, gpo.id]);
 
   const loadTemplates = useCallback(async (language?: string) => {
     setLoadingCatalog(true);
     try {
       const qs = language ? `?language=${encodeURIComponent(language)}` : '';
-      const cat = await apiFetch<AdmxTemplateCatalog>(`/api/ad/gpos/templates${qs}`);
+      const cat = await fetchFn<AdmxTemplateCatalog>(`/api/ad/gpos/templates${qs}`);
       setCatalog(cat);
       setSelectedLang(cat.selectedLanguage);
       setWarningsDismissed(false);
@@ -281,7 +283,7 @@ export function GroupPolicyEditorView({
     } finally {
       setLoadingCatalog(false);
     }
-  }, []);
+  }, [fetchFn]);
 
   useEffect(() => {
     void loadSettings();
@@ -712,7 +714,7 @@ export function GroupPolicyEditorView({
     setSaving(true);
     setError(null);
     try {
-      const res = await apiFetch<{ settings: GpoSettingsDocument }>(
+      const res = await fetchFn<{ settings: GpoSettingsDocument }>(
         `/api/ad/gpos/${encodeURIComponent(gpo.id)}/settings`,
         {
           method: 'PUT',

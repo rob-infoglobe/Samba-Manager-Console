@@ -58,6 +58,8 @@ export interface SystemStatus {
   envAdminConfigured: boolean;
   binaries: BinaryProbe;
   services: ServiceStatus[];
+  version?: string;
+  commitSha?: string | null;
 }
 
 export interface AuthUser {
@@ -424,6 +426,82 @@ export interface PeerSessionStatus {
   username: string | null;
   role: UiRole | null;
   checkedAt: string | null;
+  autoAuthenticated?: boolean;
+}
+
+export interface FleetShareEntry extends SmbShare {
+  serverId: string; // 'local' or peer ID
+  serverName: string;
+  serverHost: string;
+  serverRole: SambaRole;
+  isLocal: boolean;
+}
+
+export interface FleetShareServerStatus {
+  serverId: string;
+  name: string;
+  host: string;
+  role: SambaRole;
+  isLocal: boolean;
+  status: 'ok' | 'auth_required' | 'offline';
+  error: string | null;
+  shareCount: number;
+}
+
+export interface FleetSharesResponse {
+  shares: FleetShareEntry[];
+  servers: FleetShareServerStatus[];
+}
+
+export interface AppUpdateInstallStatus {
+  state: 'idle' | 'running' | 'completed' | 'failed';
+  startedAt: string | null;
+  finishedAt: string | null;
+  targetRef: string | null;
+  targetLabel: string | null;
+  message: string | null;
+  logTail: string | null;
+  mode: ServerMode;
+}
+
+export interface AppUpdateCheckResult {
+  repo: string;
+  ref: string;
+  currentVersion: string;
+  currentCommit: string | null;
+  installedAt: string | null;
+  latestVersion: string | null;
+  latestCommit: string | null;
+  latestPublishedAt: string | null;
+  releaseNotes: string | null;
+  releaseUrl: string;
+  updateAvailable: boolean;
+  source: 'release' | 'commit';
+  checkedAt: string;
+  isLiveHost: boolean;
+  installStatus: AppUpdateInstallStatus;
+  error?: string;
+}
+
+export interface FleetUpdateServerStatus {
+  serverId: string;
+  name: string;
+  host: string;
+  role: SambaRole;
+  isLocal: boolean;
+  reachable: boolean;
+  authenticated: boolean;
+  currentVersion: string | null;
+  currentCommit: string | null;
+  updateAvailable: boolean;
+  installState: AppUpdateInstallStatus['state'];
+  installMessage: string | null;
+  error: string | null;
+}
+
+export interface FleetUpdateResult {
+  latest: AppUpdateCheckResult;
+  servers: FleetUpdateServerStatus[];
 }
 
 export type GpoStatusMode =

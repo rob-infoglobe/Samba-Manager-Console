@@ -79,6 +79,9 @@ export function AppShell({
 }) {
   const [mobileOpen, setMobileOpen] = React.useState(false);
   const isDomainActive = status.role === 'ad_dc' || status.role === 'member';
+  const canAccessRemoteGpo =
+    status.role === 'ad_dc' ||
+    (isDomainActive && (user.accountType === 'ad' || peers.some((p) => p.roleHint === 'ad_dc')));
   const isRoot = user.role === 'root';
 
   const rawNavItems: NavItem[] = [
@@ -93,14 +96,14 @@ export function AppShell({
       label: 'Group Policy',
       icon: FileSliders,
       section: 'directory',
-      visible: status.role === 'ad_dc',
+      visible: canAccessRemoteGpo,
     },
     {
       id: 'policy',
       label: 'Policy & SYSVOL',
       icon: FolderSync,
       section: 'directory',
-      visible: status.role === 'ad_dc',
+      visible: canAccessRemoteGpo,
     },
     {
       id: 'access',

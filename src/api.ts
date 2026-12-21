@@ -69,9 +69,53 @@ function shouldStayLocal(url: string): boolean {
   return (
     url.startsWith('/api/auth/') ||
     url.startsWith('/api/peers') ||
+    url.startsWith('/api/fleet/') ||
+    url.startsWith('/api/system/updates/') ||
     url.startsWith('/api/settings/network') ||
-    url.startsWith('/api/system/status') && !activePeer
+    (url.startsWith('/api/system/status') && !activePeer)
   );
+}
+
+export async function apiFetchForPeer<T>(
+  peerId: string | null | undefined,
+  url: string,
+  options: RequestInit = {}
+): Promise<T> {
+  const isRemote = Boolean(peerId && peerId !== 'local' && url.startsWith('/api/'));
+  const effectiveUrl = isRemote
+    ? `/api/peers/${encodeURIComponent(peerId!)}/proxy/${url.slice('/api/'.length)}`
+    : url;
+
+  const headers = new Headers(options.headers || {});
+  if (options.body && !headers.has('Content-Type')) {
+    headers.set('Content-Type', 'application/json');
+  }
+  if (memoryToken) {
+    headers.set('Authorization', `Bearer ${memoryToken}`);
+  }
+  const response = await fetch(effectiveUrl, { ...options, headers });
+  const contentType = response.headers.get('content-type') || '';
+  const data = contentType.includes('application/json') ? await response.json() : null;
+
+  if (response.status === 401 && data && data.needsPeerAuth && data.peerId) {
+    throw new ApiError(String(data.error || 'Peer authentication required.'), 401, true);
+  }
+
+  if (
+    response.status === 401 &&
+    memoryToken &&
+    !url.includes('/api/auth/login') &&
+    !url.includes('/api/auth/change-password')
+  ) {
+    memoryToken = null;
+    writeStoredToken(null);
+    if (onUnauthorizedHandler) onUnauthorizedHandler();
+  }
+  if (!response.ok) {
+    const message = (data && typeof data.error === 'string' && data.error) || `Request failed (${response.status})`;
+    throw new ApiError(message, response.status);
+  }
+  return data as T;
 }
 
 export async function apiFetch<T>(url: string, options: RequestInit = {}): Promise<T> {

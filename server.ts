@@ -39,7 +39,19 @@ import type {
   UiAccessRule,
   GpoSettingsDocument,
   UiRole,
+  FleetShareEntry,
+  FleetShareServerStatus,
+  FleetSharesResponse,
+  FleetUpdateResult,
+  FleetUpdateServerStatus,
 } from './src/types.ts';
+import {
+  checkGithubForUpdates,
+  isValidGithubRef,
+  readLocalAppVersion,
+  readUpdateInstallStatus,
+  triggerSelfUpdate,
+} from './server/updates.ts';
 import {
   CSE_MACHINE_REGISTRY,
   CSE_MACHINE_SCRIPTS,
@@ -170,27 +182,63 @@ const CONFIGURED_MODE = (
 
 // Keep an in-memory session key if SESSION_SECRET is not provided via environment
 const SESSION_KEY = process.env.SESSION_SECRET || crypto.randomBytes(32).toString('hex');
+// Per-process ephemeral AES-256-GCM key strictly in RAM for AD SSO credential forwarding (never written to disk)
+const EPHEMERAL_CRED_KEY = crypto.randomBytes(32);
 const SESSION_TTL_MS = 12 * 60 * 60 * 1000;
+
+interface EphemeralAdCredential {
+  principal: string;
+  cipher: string;
+  iv: string;
+  tag: string;
+}
 
 interface SessionRecord {
   user: AuthUser;
   expiresAt: number;
   signature: string;
+  adCredential?: EphemeralAdCredential;
 }
 
 const sessions = new Map<string, SessionRecord>();
 const store = new StateStore();
 
+function encryptEphemeralAdCredential(principal: string, password: string): EphemeralAdCredential {
+  const iv = crypto.randomBytes(12);
+  const cipher = crypto.createCipheriv('aes-256-gcm', EPHEMERAL_CRED_KEY, iv);
+  const encrypted = Buffer.concat([cipher.update(password, 'utf8'), cipher.final()]);
+  return {
+    principal,
+    cipher: encrypted.toString('base64'),
+    iv: iv.toString('base64'),
+    tag: cipher.getAuthTag().toString('base64'),
+  };
+}
+
+function decryptEphemeralAdCredential(cred: EphemeralAdCredential): { principal: string; password: string } | null {
+  try {
+    const decipher = crypto.createDecipheriv('aes-256-gcm', EPHEMERAL_CRED_KEY, Buffer.from(cred.iv, 'base64'));
+    decipher.setAuthTag(Buffer.from(cred.tag, 'base64'));
+    const plain = Buffer.concat([decipher.update(Buffer.from(cred.cipher, 'base64')), decipher.final()]).toString('utf8');
+    return { principal: cred.principal, password: plain };
+  } catch {
+    return null;
+  }
+}
+
 function signToken(token: string): string {
   return crypto.createHmac('sha256', SESSION_KEY).update(token).digest('hex');
 }
 
-function issueSession(user: AuthUser): string {
+function issueSession(user: AuthUser, adCredential?: { principal: string; password: string }): string {
   const token = crypto.randomBytes(32).toString('hex');
   sessions.set(token, {
     user,
     expiresAt: Date.now() + SESSION_TTL_MS,
     signature: signToken(token),
+    ...(adCredential && user.accountType === 'ad'
+      ? { adCredential: encryptEphemeralAdCredential(adCredential.principal, adCredential.password) }
+      : {}),
   });
   return token;
 }
@@ -231,6 +279,7 @@ async function inspectSystemStatus(): Promise<SystemStatus> {
   const envAdminConfigured = getEnvAdminPassword().length > 0;
   const liveUnixAuth = mode === 'live' && isLiveUnixAuthAvailable();
   const rootSetupRequired = !envAdminConfigured && !liveUnixAuth && !state.rootPasswordHash;
+  const localVer = readLocalAppVersion();
 
   if (mode === 'live' && binaries.smbConfExists) {
     try {
@@ -260,6 +309,8 @@ async function inspectSystemStatus(): Promise<SystemStatus> {
         envAdminConfigured,
         binaries,
         services,
+        version: localVer.version,
+        commitSha: localVer.commitSha,
       };
     } catch {
       // fall through to stored state metadata
@@ -287,6 +338,8 @@ async function inspectSystemStatus(): Promise<SystemStatus> {
     envAdminConfigured,
     binaries,
     services: state.services,
+    version: localVer.version,
+    commitSha: localVer.commitSha,
   };
 }
 
@@ -430,6 +483,7 @@ function requireAuth(req: AuthedRequest, res: Response, next: NextFunction): voi
   const token = header.slice(7).trim();
   const record = sessions.get(token);
   if (!record || record.expiresAt < Date.now() || !safeCompareString(record.signature, signToken(token))) {
+    clearPeerSessionsForLocalToken(token);
     sessions.delete(token);
     res.status(401).json({ error: 'Session expired or invalid.' });
     return;
@@ -488,8 +542,11 @@ interface PeerSessionEntry {
   username: string;
   role: UiRole;
   checkedAt: string;
+  autoAuthenticated?: boolean;
 }
 const peerSessions = new Map<string, PeerSessionEntry>();
+// Brief negative cache to prevent spamming peer AD auth / causing account lockouts if creds are rejected
+const peerAutoAuthCooldown = new Map<string, { until: number; error: string }>();
 
 function peerSessionKey(localToken: string, peerId: string): string {
   return `${localToken}::${peerId}`;
@@ -502,6 +559,11 @@ function clearPeerSessionsForLocalToken(localToken: string): void {
       peerSessions.delete(key);
     }
   }
+  for (const key of peerAutoAuthCooldown.keys()) {
+    if (key.startsWith(prefix)) {
+      peerAutoAuthCooldown.delete(key);
+    }
+  }
 }
 
 function clearPeerSessionsForPeerId(peerId: string): void {
@@ -509,6 +571,11 @@ function clearPeerSessionsForPeerId(peerId: string): void {
   for (const key of peerSessions.keys()) {
     if (key.endsWith(suffix)) {
       peerSessions.delete(key);
+    }
+  }
+  for (const key of peerAutoAuthCooldown.keys()) {
+    if (key.endsWith(suffix)) {
+      peerAutoAuthCooldown.delete(key);
     }
   }
 }
@@ -948,7 +1015,8 @@ app.post('/api/auth/login', async (req, res) => {
       capabilities: effective.capabilities,
     };
     const adUser = { samAccountName: resolvedUsername, userPrincipalName: resolvedUpn };
-    const token = issueSession(user);
+    // Keep AD credentials encrypted strictly in server RAM for seamless SSO across peer Samba servers
+    const token = issueSession(user, { principal: principal.raw || resolvedUpn || resolvedUsername, password });
     store.appendAudit(
       createAuditEntry({
         actor: adUser.samAccountName,
@@ -1126,6 +1194,13 @@ app.post('/api/auth/change-password', requireAuth, async (req: AuthedRequest, re
         res.status(400).json({ error: result.error || 'Failed to change Active Directory password.', audit });
         return;
       }
+      if (req.authToken) {
+        const rec = sessions.get(req.authToken);
+        if (rec) {
+          rec.adCredential = encryptEphemeralAdCredential(rec.adCredential?.principal || authUser.username, newPassword);
+        }
+        clearPeerSessionsForLocalToken(req.authToken);
+      }
       res.json({ ok: true, audit });
       return;
     }
@@ -1138,6 +1213,13 @@ app.post('/api/auth/change-password', requireAuth, async (req: AuthedRequest, re
     }
     state.adUserPasswords[key] = hashPassword(newPassword);
     store.save();
+    if (req.authToken) {
+      const rec = sessions.get(req.authToken);
+      if (rec) {
+        rec.adCredential = encryptEphemeralAdCredential(rec.adCredential?.principal || authUser.username, newPassword);
+      }
+      clearPeerSessionsForLocalToken(req.authToken);
+    }
     const audit = store.appendAudit(
       createAuditEntry({
         actor: authUser.username,
@@ -5552,6 +5634,10 @@ function canManagePeers(user: AuthUser): boolean {
   return user.role === 'root' || user.capabilities.manageAccessControl;
 }
 
+function canManageUpdates(user: AuthUser): boolean {
+  return user.role === 'root' || user.capabilities.manageDomain || user.capabilities.editConfig;
+}
+
 function getPeerSessionStatus(localToken: string | undefined, peerId: string): PeerSessionStatus {
   if (!localToken) {
     return { peerId, authenticated: false, username: null, role: null, checkedAt: null };
@@ -5566,7 +5652,95 @@ function getPeerSessionStatus(localToken: string | undefined, peerId: string): P
     username: hit.username,
     role: hit.role,
     checkedAt: hit.checkedAt,
+    autoAuthenticated: Boolean(hit.autoAuthenticated),
   };
+}
+
+function sessionCanAutoAuth(localToken: string | undefined): boolean {
+  if (!localToken) return false;
+  const rec = sessions.get(localToken);
+  return Boolean(rec && rec.user.accountType === 'ad' && rec.adCredential);
+}
+
+async function ensurePeerSession(
+  localToken: string,
+  peer: PeerServer,
+  options: { forceRetry?: boolean } = {}
+): Promise<{ session: PeerSessionEntry | null; error?: string; offline?: boolean }> {
+  const key = peerSessionKey(localToken, peer.id);
+  const existing = peerSessions.get(key);
+  if (existing && !options.forceRetry) {
+    return { session: existing };
+  }
+
+  const rec = sessions.get(localToken);
+  if (!rec || rec.user.accountType !== 'ad' || !rec.adCredential) {
+    return { session: null, error: `Sign in to ${peer.name} (${peer.host}) to access its settings.` };
+  }
+
+  if (!options.forceRetry) {
+    const cooldown = peerAutoAuthCooldown.get(key);
+    if (cooldown && cooldown.until > Date.now()) {
+      return { session: null, error: cooldown.error };
+    }
+  }
+
+  const creds = decryptEphemeralAdCredential(rec.adCredential);
+  if (!creds) {
+    return { session: null, error: `Sign in to ${peer.name} (${peer.host}) to access its settings.` };
+  }
+
+  const { mode } = detectActiveMode();
+  if (mode === 'simulator') {
+    const checkedAt = new Date().toISOString();
+    peer.lastSeenAt = checkedAt;
+    store.save();
+    const simEntry: PeerSessionEntry = {
+      token: `sim-peer-${crypto.randomUUID().slice(0, 12)}`,
+      username: rec.user.username,
+      role: rec.user.role,
+      checkedAt,
+      autoAuthenticated: true,
+    };
+    peerSessions.set(key, simEntry);
+    peerAutoAuthCooldown.delete(key);
+    return { session: simEntry };
+  }
+
+  try {
+    const resp = await peerHttpRequest(peer, '/api/auth/login', {
+      method: 'POST',
+      body: JSON.stringify({
+        username: creds.principal,
+        password: creds.password,
+        accountType: 'ad',
+      }),
+      timeoutMs: 8000,
+    });
+    const parsed = resp.contentType.includes('application/json') ? JSON.parse(resp.bodyText || '{}') : {};
+    if (resp.status >= 200 && resp.status < 300 && parsed?.token) {
+      const checkedAt = new Date().toISOString();
+      peer.lastSeenAt = checkedAt;
+      store.save();
+      const entry: PeerSessionEntry = {
+        token: String(parsed.token),
+        username: String(parsed.user?.username || rec.user.username),
+        role: (parsed.user?.role || 'readonly') as UiRole,
+        checkedAt,
+        autoAuthenticated: true,
+      };
+      peerSessions.set(key, entry);
+      peerAutoAuthCooldown.delete(key);
+      return { session: entry };
+    }
+    const errMsg = parsed?.error || `Domain credentials were not accepted on ${peer.name}.`;
+    peerAutoAuthCooldown.set(key, { until: Date.now() + 30_000, error: errMsg });
+    return { session: null, error: errMsg };
+  } catch (err) {
+    const errMsg = err instanceof Error ? err.message : `Unable to reach ${peer.name}.`;
+    peerAutoAuthCooldown.set(key, { until: Date.now() + 15_000, error: errMsg });
+    return { session: null, error: errMsg, offline: true };
+  }
 }
 
 async function peerHttpRequest(
@@ -5625,11 +5799,13 @@ async function peerHttpRequest(
 }
 
 app.get('/api/peers', requireAuth, (req: AuthedRequest, res) => {
+  const canAutoAuth = sessionCanAutoAuth(req.authToken);
   const peers = store.get().peerServers.map((peer) => ({
     ...peer,
     session: getPeerSessionStatus(req.authToken, peer.id),
+    canAutoAuth,
   }));
-  res.json({ peers, canManage: canManagePeers(req.auth!) });
+  res.json({ peers, canManage: canManagePeers(req.auth!), canAutoAuth });
 });
 
 app.get('/api/peers/discover', requireAuth, async (_req, res) => {
@@ -5906,7 +6082,9 @@ app.post('/api/peers/:id/auth', requireAuth, async (req: AuthedRequest, res) => 
       username: String(parsed.user?.username || username),
       role: (parsed.user?.role || 'readonly') as UiRole,
       checkedAt,
+      autoAuthenticated: false,
     });
+    peerAutoAuthCooldown.delete(peerSessionKey(req.authToken, peer.id));
 
     store.appendAudit(
       createAuditEntry({
@@ -5924,6 +6102,37 @@ app.post('/api/peers/:id/auth', requireAuth, async (req: AuthedRequest, res) => 
     res.json({ ok: true, session: getPeerSessionStatus(req.authToken, peer.id) });
   } catch (err) {
     res.status(502).json({ error: err instanceof Error ? err.message : 'Unable to authenticate with peer server.' });
+  }
+});
+
+// Silently test current session's in-memory domain credentials against a peer server before prompting
+app.post('/api/peers/:id/auto-auth', requireAuth, async (req: AuthedRequest, res) => {
+  try {
+    const state = store.get();
+    const peer = state.peerServers.find((p) => p.id === req.params.id);
+    assertValid(Boolean(peer), 'Peer server not found.');
+    if (!peer || !req.authToken) return;
+
+    const result = await ensurePeerSession(req.authToken, peer, { forceRetry: Boolean(req.body?.force) });
+    if (result.session) {
+      res.json({
+        authenticated: true,
+        session: getPeerSessionStatus(req.authToken, peer.id),
+      });
+      return;
+    }
+    res.json({
+      authenticated: false,
+      offline: Boolean(result.offline),
+      error: result.error || `Sign in required on ${peer.name}.`,
+      session: getPeerSessionStatus(req.authToken, peer.id),
+    });
+  } catch (err) {
+    res.json({
+      authenticated: false,
+      offline: true,
+      error: err instanceof Error ? err.message : 'Unable to test domain credentials on peer server.',
+    });
   }
 });
 
@@ -5970,7 +6179,16 @@ app.all('/api/peers/:id/proxy/*splat', requireAuth, async (req: AuthedRequest, r
       return;
     }
 
-    const session = req.authToken ? peerSessions.get(peerSessionKey(req.authToken, peer.id)) : undefined;
+    let session = req.authToken ? peerSessions.get(peerSessionKey(req.authToken, peer.id)) : undefined;
+    if (!session && req.authToken) {
+      const autoRes = await ensurePeerSession(req.authToken, peer);
+      if (autoRes.session) {
+        session = autoRes.session;
+      } else if (autoRes.offline) {
+        res.status(502).json({ error: autoRes.error || `Unable to reach ${peer.name}.` });
+        return;
+      }
+    }
     if (!session) {
       res.status(401).json({
         needsPeerAuth: true,
@@ -5981,11 +6199,12 @@ app.all('/api/peers/:id/proxy/*splat', requireAuth, async (req: AuthedRequest, r
       return;
     }
 
-    // Simulator mode returns safe synthetic peer overview/shares/config snapshots for immediate UI testing
+    // Simulator mode returns safe synthetic peer overview/shares/gpo/updates snapshots for immediate UI testing
     if (detectActiveMode().mode === 'simulator') {
       if (cleanedSubPath === 'system/status') {
+        const localStatus = await inspectSystemStatus();
         res.json({
-          ...(await inspectSystemStatus()),
+          ...localStatus,
           hostname: peer.host.split('.')[0],
           role: peer.roleHint || 'member',
           realm: peer.realmHint || store.get().realm,
@@ -6016,8 +6235,83 @@ app.all('/api/peers/:id/proxy/*splat', requireAuth, async (req: AuthedRequest, r
         });
         return;
       }
-      if (cleanedSubPath === 'shares') {
+      if (cleanedSubPath === 'shares' && req.method === 'GET') {
         res.json({ shares: store.getSharesWithCounts() });
+        return;
+      }
+      if (cleanedSubPath === 'shares' && req.method === 'POST') {
+        const validated = validateSharePayload((req.body || {}) as Record<string, unknown>);
+        const currentConf = getActiveSmbConf();
+        const updatedConf = upsertShareInSmbConf(currentConf, validated);
+        store.get().smbConf = updatedConf;
+        store.save();
+        res.status(201).json({ share: validated });
+        return;
+      }
+      if (cleanedSubPath.startsWith('shares/') && (req.method === 'PUT' || req.method === 'DELETE')) {
+        const shareName = decodeURIComponent(cleanedSubPath.slice('shares/'.length));
+        const currentConf = getActiveSmbConf();
+        if (req.method === 'PUT') {
+          const validated = validateSharePayload((req.body || {}) as Record<string, unknown>, shareName);
+          store.get().smbConf = upsertShareInSmbConf(currentConf, validated);
+          store.save();
+          res.json({ share: validated });
+        } else {
+          store.get().smbConf = removeShareFromSmbConf(currentConf, shareName);
+          store.save();
+          res.json({ ok: true });
+        }
+        return;
+      }
+      if (cleanedSubPath === 'principals') {
+        const state = store.get();
+        res.json({
+          unix: readUnixPrincipals(),
+          adUsers: state.adUsers.map((u) => ({
+            name: u.samAccountName,
+            displayName: u.displayName,
+            domainPrincipal: `${state.workgroup}\\${u.samAccountName}`,
+          })),
+          adGroups: state.adGroups.map((g) => ({
+            name: g.samAccountName,
+            displayName: g.displayName || g.samAccountName,
+            domainPrincipal: `@${state.workgroup}\\${g.samAccountName}`,
+          })),
+        });
+        return;
+      }
+      if (cleanedSubPath === 'ad/gpos' && req.method === 'GET') {
+        store.ensureSimulatorGpoSeed();
+        const state = store.get();
+        res.json({
+          role: 'ad_dc',
+          mode: 'simulator',
+          realm: peer.realmHint || state.realm,
+          baseDn: state.baseDn,
+          gpos: state.simGpos || [],
+          containers: buildSimulatorContainers(state),
+          principals: buildGpoPrincipalsList(state.adGroups, state.adUsers),
+          source: `peer:${peer.name}`,
+        });
+        return;
+      }
+      if (cleanedSubPath.startsWith('ad/gpos/templates')) {
+        const lang = typeof req.query.language === 'string' ? req.query.language : 'en-US';
+        res.json(buildSimulatorAdmxCatalog(lang));
+        return;
+      }
+      if (cleanedSubPath === 'system/updates/check') {
+        res.json(await checkGithubForUpdates({ force: req.query.force === '1' }));
+        return;
+      }
+      if (cleanedSubPath === 'system/updates/install' && req.method === 'POST') {
+        const status = triggerSelfUpdate({
+          ref: typeof req.body?.ref === 'string' ? req.body.ref : undefined,
+          commitSha: typeof req.body?.commitSha === 'string' ? req.body.commitSha : null,
+          targetLabel: typeof req.body?.targetLabel === 'string' ? req.body.targetLabel : undefined,
+          forceLiveMode: false,
+        });
+        res.json({ ok: true, status });
         return;
       }
       if (cleanedSubPath === 'config') {
@@ -6029,12 +6323,26 @@ app.all('/api/peers/:id/proxy/*splat', requireAuth, async (req: AuthedRequest, r
 
     const method = req.method.toUpperCase();
     const bodyStr = ['POST', 'PUT', 'PATCH'].includes(method) ? JSON.stringify(req.body || {}) : undefined;
-    const resp = await peerHttpRequest(peer, targetApiPath, {
+    let resp = await peerHttpRequest(peer, targetApiPath, {
       method,
       body: bodyStr,
       bearerToken: session.token,
       timeoutMs: 12_000,
     });
+
+    // If cached peer session expired, transparently re-test domain credentials once before prompting
+    if (resp.status === 401 && req.authToken) {
+      peerSessions.delete(peerSessionKey(req.authToken, peer.id));
+      const retry = await ensurePeerSession(req.authToken, peer, { forceRetry: true });
+      if (retry.session) {
+        resp = await peerHttpRequest(peer, targetApiPath, {
+          method,
+          body: bodyStr,
+          bearerToken: retry.session.token,
+          timeoutMs: 12_000,
+        });
+      }
+    }
 
     if (resp.status === 401 && req.authToken) {
       peerSessions.delete(peerSessionKey(req.authToken, peer.id));
@@ -6050,6 +6358,502 @@ app.all('/api/peers/:id/proxy/*splat', requireAuth, async (req: AuthedRequest, r
     res.status(resp.status).type(resp.contentType).send(resp.bodyText);
   } catch (err) {
     res.status(502).json({ error: err instanceof Error ? err.message : 'Peer proxy request failed.' });
+  }
+});
+
+// Unified multi-server shares aggregator (auto-tests AD domain credentials on each registered peer)
+app.get('/api/fleet/shares', requireAuth, async (req: AuthedRequest, res) => {
+  try {
+    const localToken = req.authToken!;
+    const system = await inspectSystemStatus();
+    const { mode, binaries } = detectActiveMode();
+    const detected = detectConfigFromSmbConf(getActiveSmbConf());
+    const sessionData =
+      mode === 'live' && binaries.smbstatus
+        ? await readLiveSmbSessions()
+        : { sessions: store.get().sessions, locks: store.get().locks };
+
+    const localShares: FleetShareEntry[] = detected.shares.map((s) => ({
+      ...s,
+      activeConnections: sessionData.sessions.filter((sess) =>
+        sess.shareNames.some((n) => n.toLowerCase() === s.name.toLowerCase())
+      ).length,
+      serverId: 'local',
+      serverName: system.hostname,
+      serverHost: system.hostname,
+      serverRole: system.role,
+      isLocal: true,
+    }));
+
+    const servers: FleetShareServerStatus[] = [
+      {
+        serverId: 'local',
+        name: system.hostname,
+        host: system.hostname,
+        role: system.role,
+        isLocal: true,
+        status: 'ok',
+        error: null,
+        shareCount: localShares.length,
+      },
+    ];
+    const allShares: FleetShareEntry[] = [...localShares];
+
+    const peers = store.get().peerServers;
+    const peerResults = await Promise.all(
+      peers.map(async (peer) => {
+        const authRes = await ensurePeerSession(localToken, peer);
+        if (!authRes.session) {
+          return {
+            server: {
+              serverId: peer.id,
+              name: peer.name,
+              host: peer.host,
+              role: peer.roleHint || ('member' as SambaRole),
+              isLocal: false,
+              status: authRes.offline ? ('offline' as const) : ('auth_required' as const),
+              error: authRes.error || `Sign in required on ${peer.name}.`,
+              shareCount: 0,
+            },
+            shares: [] as FleetShareEntry[],
+          };
+        }
+
+        if (mode === 'simulator') {
+          const baseShares = store.getSharesWithCounts().map((s) => ({
+            ...s,
+            serverId: peer.id,
+            serverName: peer.name,
+            serverHost: peer.host,
+            serverRole: peer.roleHint || ('member' as SambaRole),
+            isLocal: false,
+          }));
+          return {
+            server: {
+              serverId: peer.id,
+              name: peer.name,
+              host: peer.host,
+              role: peer.roleHint || ('member' as SambaRole),
+              isLocal: false,
+              status: 'ok' as const,
+              error: null,
+              shareCount: baseShares.length,
+            },
+            shares: baseShares,
+          };
+        }
+
+        try {
+          let resp = await peerHttpRequest(peer, '/api/shares', {
+            method: 'GET',
+            bearerToken: authRes.session.token,
+            timeoutMs: 8000,
+          });
+          if (resp.status === 401) {
+            peerSessions.delete(peerSessionKey(localToken, peer.id));
+            const retry = await ensurePeerSession(localToken, peer, { forceRetry: true });
+            if (retry.session) {
+              resp = await peerHttpRequest(peer, '/api/shares', {
+                method: 'GET',
+                bearerToken: retry.session.token,
+                timeoutMs: 8000,
+              });
+            }
+          }
+          if (resp.status === 401) {
+            peerSessions.delete(peerSessionKey(localToken, peer.id));
+            return {
+              server: {
+                serverId: peer.id,
+                name: peer.name,
+                host: peer.host,
+                role: peer.roleHint || ('member' as SambaRole),
+                isLocal: false,
+                status: 'auth_required' as const,
+                error: `Session expired on ${peer.name}.`,
+                shareCount: 0,
+              },
+              shares: [] as FleetShareEntry[],
+            };
+          }
+          if (resp.status < 200 || resp.status >= 300) {
+            return {
+              server: {
+                serverId: peer.id,
+                name: peer.name,
+                host: peer.host,
+                role: peer.roleHint || ('member' as SambaRole),
+                isLocal: false,
+                status: 'offline' as const,
+                error: `HTTP ${resp.status} from ${peer.name}.`,
+                shareCount: 0,
+              },
+              shares: [] as FleetShareEntry[],
+            };
+          }
+          const parsed = JSON.parse(resp.bodyText || '{}') as { shares?: SmbShare[] };
+          const list = Array.isArray(parsed.shares) ? parsed.shares : [];
+          const mapped: FleetShareEntry[] = list.map((s) => ({
+            ...s,
+            serverId: peer.id,
+            serverName: peer.name,
+            serverHost: peer.host,
+            serverRole: peer.roleHint || ('member' as SambaRole),
+            isLocal: false,
+          }));
+          return {
+            server: {
+              serverId: peer.id,
+              name: peer.name,
+              host: peer.host,
+              role: peer.roleHint || ('member' as SambaRole),
+              isLocal: false,
+              status: 'ok' as const,
+              error: null,
+              shareCount: mapped.length,
+            },
+            shares: mapped,
+          };
+        } catch (err) {
+          return {
+            server: {
+              serverId: peer.id,
+              name: peer.name,
+              host: peer.host,
+              role: peer.roleHint || ('member' as SambaRole),
+              isLocal: false,
+              status: 'offline' as const,
+              error: err instanceof Error ? err.message : `Unable to reach ${peer.name}.`,
+              shareCount: 0,
+            },
+            shares: [] as FleetShareEntry[],
+          };
+        }
+      })
+    );
+
+    for (const r of peerResults) {
+      servers.push(r.server);
+      allShares.push(...r.shares);
+    }
+
+    const payload: FleetSharesResponse = { shares: allShares, servers };
+    res.json(payload);
+  } catch (err) {
+    sendError(res, err, 500);
+  }
+});
+
+// GitHub Release / Commit Update Checker & Fleet Installer
+app.get('/api/system/updates/check', requireAuth, async (req, res) => {
+  try {
+    const force = req.query.force === '1' || req.query.force === 'true';
+    const ref = typeof req.query.ref === 'string' && isValidGithubRef(req.query.ref) ? req.query.ref : undefined;
+    const result = await checkGithubForUpdates({ force, ref });
+    res.json(result);
+  } catch (err) {
+    sendError(res, err, 500);
+  }
+});
+
+app.post('/api/system/updates/install', requireAuth, (req: AuthedRequest, res) => {
+  try {
+    if (!canManageUpdates(req.auth!)) {
+      res.status(403).json({ error: 'Only administrators can install application updates.' });
+      return;
+    }
+    const { mode } = detectActiveMode();
+    const ref = typeof req.body?.ref === 'string' ? req.body.ref.trim() : undefined;
+    if (ref && !isValidGithubRef(ref)) {
+      res.status(400).json({ error: 'Invalid Git ref.' });
+      return;
+    }
+    const commitSha = typeof req.body?.commitSha === 'string' ? req.body.commitSha.trim() : null;
+    const targetLabel = typeof req.body?.targetLabel === 'string' ? cleanText(req.body.targetLabel, 64) : undefined;
+    const status = triggerSelfUpdate({
+      ref,
+      commitSha,
+      targetLabel,
+      forceLiveMode: mode === 'live',
+    });
+
+    store.appendAudit(
+      createAuditEntry({
+        actor: req.auth!.username,
+        actorType: req.auth!.accountType,
+        category: 'config',
+        summary: `Initiated console update (${status.targetLabel || status.targetRef || 'latest'})`,
+        command: `deploy/bootstrap.sh --ref ${status.targetRef || 'main'} --non-interactive`,
+        mode: status.mode,
+        exitCode: status.state === 'failed' ? 1 : 0,
+        durationMs: 25,
+        stdout: status.message || '',
+      })
+    );
+    res.json({ ok: status.state !== 'failed', status });
+  } catch (err) {
+    sendError(res, err, 500);
+  }
+});
+
+app.get('/api/system/updates/fleet', requireAuth, async (req: AuthedRequest, res) => {
+  try {
+    const force = req.query.force === '1' || req.query.force === 'true';
+    const localToken = req.authToken!;
+    const [latest, localSystem] = await Promise.all([
+      checkGithubForUpdates({ force }),
+      inspectSystemStatus(),
+    ]);
+    const localInstall = readUpdateInstallStatus();
+
+    const isBehind = (commitSha: string | null | undefined, version: string | null | undefined): boolean => {
+      if (latest.source === 'release' && latest.latestVersion) {
+        if (!version) return true;
+        return latest.latestVersion.replace(/^v/i, '') !== version.replace(/^v/i, '') && latest.updateAvailable;
+      }
+      if (latest.latestCommit) {
+        if (!commitSha) return true;
+        const a = latest.latestCommit.toLowerCase();
+        const b = commitSha.toLowerCase();
+        return !(a.startsWith(b) || b.startsWith(a.slice(0, 7)));
+      }
+      return false;
+    };
+
+    const servers: FleetUpdateServerStatus[] = [
+      {
+        serverId: 'local',
+        name: localSystem.hostname,
+        host: localSystem.hostname,
+        role: localSystem.role,
+        isLocal: true,
+        reachable: true,
+        authenticated: true,
+        currentVersion: localSystem.version || latest.currentVersion,
+        currentCommit: localSystem.commitSha || latest.currentCommit,
+        updateAvailable: latest.updateAvailable,
+        installState: localInstall.state,
+        installMessage: localInstall.message,
+        error: null,
+      },
+    ];
+
+    const { mode } = detectActiveMode();
+    const peerStatuses = await Promise.all(
+      store.get().peerServers.map(async (peer): Promise<FleetUpdateServerStatus> => {
+        if (mode === 'simulator') {
+          const authRes = await ensurePeerSession(localToken, peer);
+          return {
+            serverId: peer.id,
+            name: peer.name,
+            host: peer.host,
+            role: peer.roleHint || 'member',
+            isLocal: false,
+            reachable: true,
+            authenticated: Boolean(authRes.session),
+            currentVersion: localSystem.version || latest.currentVersion,
+            currentCommit: localSystem.commitSha || null,
+            updateAvailable: latest.updateAvailable,
+            installState: 'idle',
+            installMessage: null,
+            error: null,
+          };
+        }
+
+        try {
+          const statusResp = await peerHttpRequest(peer, '/api/system/status', { method: 'GET', timeoutMs: 6000 });
+          if (statusResp.status < 200 || statusResp.status >= 300) {
+            return {
+              serverId: peer.id,
+              name: peer.name,
+              host: peer.host,
+              role: peer.roleHint || 'member',
+              isLocal: false,
+              reachable: false,
+              authenticated: false,
+              currentVersion: null,
+              currentCommit: null,
+              updateAvailable: false,
+              installState: 'idle',
+              installMessage: null,
+              error: `HTTP ${statusResp.status}`,
+            };
+          }
+          const peerStatus = JSON.parse(statusResp.bodyText || '{}') as SystemStatus;
+          peer.roleHint = peerStatus.role || peer.roleHint;
+          peer.realmHint = peerStatus.realm || peer.realmHint;
+          peer.lastSeenAt = new Date().toISOString();
+
+          const authRes = await ensurePeerSession(localToken, peer);
+          let installState: FleetUpdateServerStatus['installState'] = 'idle';
+          let installMessage: string | null = null;
+          if (authRes.session) {
+            try {
+              const chkResp = await peerHttpRequest(peer, '/api/system/updates/check', {
+                method: 'GET',
+                bearerToken: authRes.session.token,
+                timeoutMs: 6000,
+              });
+              if (chkResp.status >= 200 && chkResp.status < 300) {
+                const chk = JSON.parse(chkResp.bodyText || '{}') as { installStatus?: { state?: FleetUpdateServerStatus['installState']; message?: string | null } };
+                if (chk.installStatus?.state) installState = chk.installStatus.state;
+                installMessage = chk.installStatus?.message || null;
+              }
+            } catch {
+              // ignore optional status poll error
+            }
+          }
+
+          return {
+            serverId: peer.id,
+            name: peer.name,
+            host: peer.host,
+            role: peerStatus.role || peer.roleHint || 'member',
+            isLocal: false,
+            reachable: true,
+            authenticated: Boolean(authRes.session),
+            currentVersion: peerStatus.version || null,
+            currentCommit: peerStatus.commitSha || null,
+            updateAvailable: isBehind(peerStatus.commitSha, peerStatus.version),
+            installState,
+            installMessage,
+            error: null,
+          };
+        } catch (err) {
+          return {
+            serverId: peer.id,
+            name: peer.name,
+            host: peer.host,
+            role: peer.roleHint || 'member',
+            isLocal: false,
+            reachable: false,
+            authenticated: false,
+            currentVersion: null,
+            currentCommit: null,
+            updateAvailable: false,
+            installState: 'idle',
+            installMessage: null,
+            error: err instanceof Error ? err.message : 'Unreachable',
+          };
+        }
+      })
+    );
+
+    store.save();
+    servers.push(...peerStatuses);
+    const payload: FleetUpdateResult = { latest, servers };
+    res.json(payload);
+  } catch (err) {
+    sendError(res, err, 500);
+  }
+});
+
+app.post('/api/system/updates/fleet/install', requireAuth, async (req: AuthedRequest, res) => {
+  try {
+    if (!canManageUpdates(req.auth!)) {
+      res.status(403).json({ error: 'Only administrators can install updates across Samba servers.' });
+      return;
+    }
+    const localToken = req.authToken!;
+    const latest = await checkGithubForUpdates({ force: false });
+    const targetRef = latest.source === 'release' && latest.latestVersion ? latest.latestVersion : latest.ref;
+    const requestedIds: string[] = Array.isArray(req.body?.serverIds)
+      ? req.body.serverIds.map((v: unknown) => String(v))
+      : ['local', ...store.get().peerServers.map((p) => p.id)];
+
+    const results: Array<{ serverId: string; name: string; ok: boolean; state: string; message: string }> = [];
+    const { mode } = detectActiveMode();
+
+    // Update remote peers FIRST so this server stays online until all dispatches complete
+    for (const peer of store.get().peerServers) {
+      if (!requestedIds.includes(peer.id)) continue;
+      const authRes = await ensurePeerSession(localToken, peer);
+      if (!authRes.session) {
+        results.push({
+          serverId: peer.id,
+          name: peer.name,
+          ok: false,
+          state: 'failed',
+          message: authRes.error || `Sign in required on ${peer.name}.`,
+        });
+        continue;
+      }
+
+      if (mode === 'simulator') {
+        results.push({
+          serverId: peer.id,
+          name: peer.name,
+          ok: true,
+          state: 'completed',
+          message: `Simulator dry-run update dispatched for ${peer.name} (${latest.latestVersion || targetRef}).`,
+        });
+        continue;
+      }
+
+      try {
+        const resp = await peerHttpRequest(peer, '/api/system/updates/install', {
+          method: 'POST',
+          bearerToken: authRes.session.token,
+          body: JSON.stringify({
+            ref: targetRef,
+            commitSha: latest.latestCommit,
+            targetLabel: latest.latestVersion || targetRef,
+          }),
+          timeoutMs: 10_000,
+        });
+        const parsed = resp.contentType.includes('application/json') ? JSON.parse(resp.bodyText || '{}') : {};
+        results.push({
+          serverId: peer.id,
+          name: peer.name,
+          ok: resp.status >= 200 && resp.status < 300,
+          state: parsed?.status?.state || (resp.status < 300 ? 'running' : 'failed'),
+          message: parsed?.status?.message || parsed?.error || `HTTP ${resp.status}`,
+        });
+      } catch (err) {
+        results.push({
+          serverId: peer.id,
+          name: peer.name,
+          ok: false,
+          state: 'failed',
+          message: err instanceof Error ? err.message : 'Failed to trigger remote update.',
+        });
+      }
+    }
+
+    // Trigger local server update LAST
+    if (requestedIds.includes('local')) {
+      const localStatus = triggerSelfUpdate({
+        ref: targetRef,
+        commitSha: latest.latestCommit,
+        targetLabel: latest.latestVersion || targetRef,
+        forceLiveMode: mode === 'live',
+      });
+      results.unshift({
+        serverId: 'local',
+        name: (await inspectSystemStatus()).hostname,
+        ok: localStatus.state !== 'failed',
+        state: localStatus.state,
+        message: localStatus.message || 'Update dispatched.',
+      });
+    }
+
+    store.appendAudit(
+      createAuditEntry({
+        actor: req.auth!.username,
+        actorType: req.auth!.accountType,
+        category: 'config',
+        summary: `Triggered fleet update (${latest.latestVersion || targetRef}) on ${results.length} server(s)`,
+        command: `fleet-update --ref ${targetRef} --servers ${results.map((r) => r.name).join(',')}`,
+        mode,
+        exitCode: results.some((r) => !r.ok) ? 1 : 0,
+        durationMs: 60,
+        stdout: results.map((r) => `${r.name}: ${r.state}`).join('\n'),
+      })
+    );
+
+    res.json({ ok: results.every((r) => r.ok), target: latest.latestVersion || targetRef, results });
+  } catch (err) {
+    sendError(res, err, 500);
   }
 });
 

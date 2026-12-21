@@ -22,7 +22,8 @@ import type {
   GpoStatusMode,
   SystemStatus,
 } from '../types.ts';
-import { apiFetch, formatDateTime, formatRelativeTime } from '../api.ts';
+import type { PeerWithSession } from './SettingsView.tsx';
+import { ApiError, apiFetch, apiFetchForPeer, formatDateTime, formatRelativeTime } from '../api.ts';
 import { GpoSettingsEditor } from './GpoSettingsEditor.tsx';
 import { GroupPolicyEditorView } from './GroupPolicyEditorView.tsx';
 import {
@@ -78,11 +79,19 @@ const GPO_PERMISSION_OPTIONS: Array<{ value: GpoSecurityPermission; label: strin
 export function GroupPolicyView({
   status,
   user,
+  peers = [],
+  isRemoteContext = false,
+  onRequestPeerAuth,
+  onOpenSettings,
   onNotify,
   onOpenPolicyDefs,
 }: {
   status: SystemStatus;
   user: AuthUser;
+  peers?: PeerWithSession[];
+  isRemoteContext?: boolean;
+  onRequestPeerAuth?: (peer: PeerWithSession, error?: string | null) => void;
+  onOpenSettings?: () => void;
   onNotify: (msg: string) => void;
   onOpenPolicyDefs?: () => void;
 }) {
@@ -91,6 +100,45 @@ export function GroupPolicyView({
     user.capabilities.manageDomain ||
     user.capabilities.manageOus ||
     user.capabilities.editConfig;
+
+  const dcPeers = useMemo(() => peers.filter((p) => p.roleHint === 'ad_dc'), [peers]);
+  const [selectedDcPeerId, setSelectedDcPeerId] = useState<string>(() =>
+    status.role === 'ad_dc' || isRemoteContext ? 'local' : peers.find((p) => p.roleHint === 'ad_dc')?.id || ''
+  );
+
+  useEffect(() => {
+    if (status.role === 'ad_dc' || isRemoteContext) {
+      if (!selectedDcPeerId) setSelectedDcPeerId('local');
+      return;
+    }
+    if (!selectedDcPeerId || (selectedDcPeerId !== 'local' && !dcPeers.some((p) => p.id === selectedDcPeerId))) {
+      setSelectedDcPeerId(dcPeers[0]?.id || '');
+    }
+  }, [dcPeers, isRemoteContext, selectedDcPeerId, status.role]);
+
+  const effectiveDcAvailable = status.role === 'ad_dc' || isRemoteContext || Boolean(selectedDcPeerId);
+  const activeRemoteDc =
+    !isRemoteContext && selectedDcPeerId && selectedDcPeerId !== 'local'
+      ? dcPeers.find((p) => p.id === selectedDcPeerId) || null
+      : null;
+
+  const gpoFetch = useCallback(
+    async <T,>(url: string, options?: RequestInit): Promise<T> => {
+      if (isRemoteContext || !selectedDcPeerId || selectedDcPeerId === 'local') {
+        return apiFetch<T>(url, options);
+      }
+      try {
+        return await apiFetchForPeer<T>(selectedDcPeerId, url, options);
+      } catch (err) {
+        if (err instanceof ApiError && err.needsPeerAuth && onRequestPeerAuth) {
+          const peer = peers.find((p) => p.id === selectedDcPeerId);
+          if (peer) onRequestPeerAuth(peer, err.message);
+        }
+        throw err;
+      }
+    },
+    [isRemoteContext, onRequestPeerAuth, peers, selectedDcPeerId]
+  );
 
   const [tab, setTab] = useState<'gpos' | 'containers'>('gpos');
   const [data, setData] = useState<GpoListResponse | null>(null);
@@ -151,7 +199,7 @@ export function GroupPolicyView({
   const loadGpos = useCallback(async () => {
     setLoading(true);
     try {
-      const res = await apiFetch<GpoListResponse>('/api/ad/gpos');
+      const res = await gpoFetch<GpoListResponse>('/api/ad/gpos');
       setData(res);
       setError(null);
     } catch (err) {
@@ -159,15 +207,15 @@ export function GroupPolicyView({
     } finally {
       setLoading(false);
     }
-  }, []);
+  }, [gpoFetch]);
 
   useEffect(() => {
-    if (status.role === 'ad_dc') {
-      loadGpos();
+    if (effectiveDcAvailable) {
+      void loadGpos();
     } else {
       setLoading(false);
     }
-  }, [status.role, loadGpos]);
+  }, [effectiveDcAvailable, loadGpos]);
 
   const selectedGpo = useMemo(
     () => data?.gpos.find((g) => g.id === selectedGpoId) || null,
@@ -264,7 +312,7 @@ export function GroupPolicyView({
     setSettingsLoading(true);
     setDrawerError(null);
     try {
-      const doc = await apiFetch<GpoSettingsDocument>(`/api/ad/gpos/${encodeURIComponent(gpoId)}/settings`);
+      const doc = await gpoFetch<GpoSettingsDocument>(`/api/ad/gpos/${encodeURIComponent(gpoId)}/settings`);
       setGpoSettings(doc);
       setSettingsDirty(false);
       setSettingsComputerChanged(false);
@@ -275,14 +323,14 @@ export function GroupPolicyView({
     } finally {
       setSettingsLoading(false);
     }
-  }, []);
+  }, [gpoFetch]);
 
   const handleSaveSettings = async () => {
     if (!selectedGpo || !gpoSettings) return;
     setBusyAction('save-settings');
     setDrawerError(null);
     try {
-      const res = await apiFetch<{ settings: GpoSettingsDocument }>(
+      const res = await gpoFetch<{ settings: GpoSettingsDocument }>(
         `/api/ad/gpos/${encodeURIComponent(selectedGpo.id)}/settings`,
         {
           method: 'PUT',
@@ -331,7 +379,7 @@ export function GroupPolicyView({
     setError(null);
     setBusyAction('create');
     try {
-      await apiFetch('/api/ad/gpos', {
+      await gpoFetch('/api/ad/gpos', {
         method: 'POST',
         body: JSON.stringify({
           displayName: newName,
@@ -366,7 +414,7 @@ export function GroupPolicyView({
     setDrawerError(null);
     setBusyAction('save-general');
     try {
-      await apiFetch(`/api/ad/gpos/${encodeURIComponent(selectedGpo.id)}`, {
+      await gpoFetch(`/api/ad/gpos/${encodeURIComponent(selectedGpo.id)}`, {
         method: 'PATCH',
         body: JSON.stringify({
           displayName: editName,
@@ -388,7 +436,7 @@ export function GroupPolicyView({
     setDrawerError(null);
     setBusyAction(`backup-${gpo.id}`);
     try {
-      const res = await apiFetch<{ backupPath: string }>(`/api/ad/gpos/${encodeURIComponent(gpo.id)}/backup`, {
+      const res = await gpoFetch<{ backupPath: string }>(`/api/ad/gpos/${encodeURIComponent(gpo.id)}/backup`, {
         method: 'POST',
       });
       onNotify(`Backed up "${gpo.displayName}" to ${res.backupPath}.`);
@@ -405,7 +453,7 @@ export function GroupPolicyView({
     setError(null);
     setBusyAction('delete');
     try {
-      await apiFetch(`/api/ad/gpos/${encodeURIComponent(deleteTarget.id)}`, { method: 'DELETE' });
+      await gpoFetch(`/api/ad/gpos/${encodeURIComponent(deleteTarget.id)}`, { method: 'DELETE' });
       onNotify(`Deleted GPO "${deleteTarget.displayName}".`);
       if (selectedGpoId === deleteTarget.id) setSelectedGpoId(null);
       setDeleteTarget(null);
@@ -425,7 +473,7 @@ export function GroupPolicyView({
     setError(null);
     setBusyAction('add-link');
     try {
-      await apiFetch(`/api/ad/gpos/${encodeURIComponent(gpoId)}/links`, {
+      await gpoFetch(`/api/ad/gpos/${encodeURIComponent(gpoId)}/links`, {
         method: 'POST',
         body: JSON.stringify({ containerDn, enforced, enabled }),
       });
@@ -450,7 +498,7 @@ export function GroupPolicyView({
     setError(null);
     setBusyAction(`link-${gpoId}-${containerDn}`);
     try {
-      await apiFetch(`/api/ad/gpos/${encodeURIComponent(gpoId)}/links`, {
+      await gpoFetch(`/api/ad/gpos/${encodeURIComponent(gpoId)}/links`, {
         method: 'PATCH',
         body: JSON.stringify({ containerDn, ...patch }),
       });
@@ -469,7 +517,7 @@ export function GroupPolicyView({
     setError(null);
     setBusyAction(`unlink-${gpoId}-${containerDn}`);
     try {
-      await apiFetch(`/api/ad/gpos/${encodeURIComponent(gpoId)}/links`, {
+      await gpoFetch(`/api/ad/gpos/${encodeURIComponent(gpoId)}/links`, {
         method: 'DELETE',
         body: JSON.stringify({ containerDn }),
       });
@@ -489,7 +537,7 @@ export function GroupPolicyView({
     setBusyAction(`inh-${container.containerDn}`);
     try {
       const nextBlock = !container.blockInheritance;
-      await apiFetch('/api/ad/gpos/containers/inheritance', {
+      await gpoFetch('/api/ad/gpos/containers/inheritance', {
         method: 'PUT',
         body: JSON.stringify({ containerDn: container.containerDn, blockInheritance: nextBlock }),
       });
@@ -508,7 +556,7 @@ export function GroupPolicyView({
     setBusyAction(`sec-${principal}`);
     const option = sortedPrincipals.find((p) => p.name.toLowerCase() === principal.toLowerCase());
     try {
-      await apiFetch(`/api/ad/gpos/${encodeURIComponent(gpoId)}/security`, {
+      await gpoFetch(`/api/ad/gpos/${encodeURIComponent(gpoId)}/security`, {
         method: 'POST',
         body: JSON.stringify({
           principal,
@@ -529,7 +577,7 @@ export function GroupPolicyView({
     setDrawerError(null);
     setBusyAction(`sec-del-${principal}`);
     try {
-      await apiFetch(`/api/ad/gpos/${encodeURIComponent(gpoId)}/security`, {
+      await gpoFetch(`/api/ad/gpos/${encodeURIComponent(gpoId)}/security`, {
         method: 'DELETE',
         body: JSON.stringify({ principal }),
       });
@@ -542,16 +590,21 @@ export function GroupPolicyView({
     }
   };
 
-  if (status.role !== 'ad_dc') {
+  if (!effectiveDcAvailable) {
     return (
       <div className="space-y-4">
         <div>
           <h1 className="text-xl font-semibold text-[#0F172A]">Group Policy</h1>
           <p className="mt-1 text-sm text-[#64748B]">Manage Active Directory Group Policy Objects, OU links, enforcement, and security filtering.</p>
         </div>
-        <NoticeBanner tone="warning" title="Domain Controller role required">
-          Group Policy administration runs directly against Active Directory on a Samba AD Domain Controller.
+        <NoticeBanner tone="warning" title="Connect a Domain Controller API">
+          This server is a domain member. Register or discover an Active Directory Domain Controller running this console API in Settings to manage Group Policy remotely with your domain credentials.
         </NoticeBanner>
+        {onOpenSettings ? (
+          <Button variant="primary" size="sm" onClick={onOpenSettings}>
+            Open Settings &amp; Peer Servers
+          </Button>
+        ) : null}
       </div>
     );
   }
@@ -561,6 +614,7 @@ export function GroupPolicyView({
       <GroupPolicyEditorView
         gpo={editingFullGpo}
         canManage={canManage}
+        fetchFn={gpoFetch}
         onBack={() => setEditingFullGpoId(null)}
         onSaved={loadGpos}
         onNotify={onNotify}
@@ -575,10 +629,29 @@ export function GroupPolicyView({
         <div>
           <h1 className="text-xl font-semibold text-[#0F172A]">Group Policy</h1>
           <p className="mt-1 text-sm text-[#64748B]">
-            Create, edit, link, enforce, block inheritance, and configure security filtering for domain GPOs.
+            {activeRemoteDc
+              ? `Managing domain Group Policy remotely via ${activeRemoteDc.name} (${activeRemoteDc.host}).`
+              : 'Create, edit, link, enforce, block inheritance, and configure security filtering for domain GPOs.'}
           </p>
         </div>
-        <div className="flex items-center gap-2">
+        <div className="flex flex-wrap items-center gap-2">
+          {!isRemoteContext && dcPeers.length > 0 ? (
+            <select
+              aria-label="Target Domain Controller for Group Policy"
+              value={selectedDcPeerId}
+              onChange={(e) => setSelectedDcPeerId(e.target.value)}
+              className="rounded-md border border-[#CBD5E1] bg-white px-2.5 py-1.5 text-xs text-[#0F172A]"
+            >
+              {status.role === 'ad_dc' ? (
+                <option value="local">Local DC: {status.hostname}</option>
+              ) : null}
+              {dcPeers.map((dc) => (
+                <option key={dc.id} value={dc.id}>
+                  DC: {dc.name} ({dc.host})
+                </option>
+              ))}
+            </select>
+          ) : null}
           <Button variant="secondary" size="sm" onClick={loadGpos} disabled={loading}>
             <RefreshCw className={`h-3.5 w-3.5 ${loading ? 'animate-spin' : ''}`} />
             Refresh
