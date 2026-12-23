@@ -1049,6 +1049,8 @@ export interface DnsZoneRecordsResponse {
   zone: string;
   records: DnsRecordEntry[];
   total: number;
+  nodeCount?: number;
+  truncated?: boolean;
   checkedAt: string;
   commandPreview: string;
 }

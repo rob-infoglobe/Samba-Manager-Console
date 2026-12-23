@@ -1,5 +1,16 @@
 import React, { useCallback, useEffect, useMemo, useState } from 'react';
-import { Network, Pencil, Plus, RefreshCw, Trash2 } from 'lucide-react';
+import {
+  ChevronDown,
+  ChevronRight,
+  Folder,
+  FolderOpen,
+  List,
+  Network,
+  Pencil,
+  Plus,
+  RefreshCw,
+  Trash2,
+} from 'lucide-react';
 import type {
   AuthUser,
   DnsRecordEntry,
@@ -91,6 +102,118 @@ function formatRecordDataSummary(rec: DnsRecordEntry): { primary: string; second
   return { primary: rec.data };
 }
 
+interface DnsTreeFolder {
+  path: string;
+  label: string;
+  depth: number;
+  folders: DnsTreeFolder[];
+  records: Array<{ rec: DnsRecordEntry; leafName: string }>;
+  totalRecords: number;
+}
+
+function buildDnsFolderTree(records: DnsRecordEntry[]): {
+  rootRecords: Array<{ rec: DnsRecordEntry; leafName: string }>;
+  folders: DnsTreeFolder[];
+  allFolderPaths: string[];
+  topLevelPaths: string[];
+} {
+  interface MutableFolder {
+    path: string;
+    label: string;
+    depth: number;
+    foldersMap: Map<string, MutableFolder>;
+    records: Array<{ rec: DnsRecordEntry; leafName: string }>;
+  }
+
+  const rootFoldersMap = new Map<string, MutableFolder>();
+  const rootRecords: Array<{ rec: DnsRecordEntry; leafName: string }> = [];
+  const allFolderPaths: string[] = [];
+  const topLevelPaths: string[] = [];
+
+  for (const rec of records) {
+    if (rec.name === '@' || !rec.name.includes('.')) {
+      rootRecords.push({
+        rec,
+        leafName: rec.name === '@' ? '(same as parent folder)' : rec.name,
+      });
+      continue;
+    }
+
+    const parts = rec.name.split('.').filter(Boolean);
+    const leafName = parts[0];
+    const folderSegments = parts.slice(1).reverse();
+    let currentMap = rootFoldersMap;
+    let currentPath = '';
+    let targetFolder: MutableFolder | null = null;
+
+    folderSegments.forEach((seg, idx) => {
+      const segKey = seg.toLowerCase();
+      currentPath = currentPath ? `${currentPath}/${segKey}` : segKey;
+      let next = currentMap.get(segKey);
+      if (!next) {
+        next = {
+          path: currentPath,
+          label: seg,
+          depth: idx,
+          foldersMap: new Map(),
+          records: [],
+        };
+        currentMap.set(segKey, next);
+        allFolderPaths.push(currentPath);
+        if (idx === 0) topLevelPaths.push(currentPath);
+      }
+      targetFolder = next;
+      currentMap = next.foldersMap;
+    });
+
+    if (targetFolder) {
+      (targetFolder as MutableFolder).records.push({ rec, leafName });
+    } else {
+      rootRecords.push({ rec, leafName: rec.name });
+    }
+  }
+
+  const finalize = (folder: MutableFolder): DnsTreeFolder => {
+    const childFolders = Array.from(folder.foldersMap.values())
+      .sort((a, b) => a.label.localeCompare(b.label, undefined, { numeric: true, sensitivity: 'base' }))
+      .map(finalize);
+    const sortedRecords = [...folder.records].sort((a, b) => {
+      const cmp = a.leafName.localeCompare(b.leafName, undefined, { numeric: true, sensitivity: 'base' });
+      if (cmp !== 0) return cmp;
+      return a.rec.type.localeCompare(b.rec.type);
+    });
+    const totalRecords =
+      sortedRecords.length + childFolders.reduce((sum, f) => sum + f.totalRecords, 0);
+    return {
+      path: folder.path,
+      label: folder.label,
+      depth: folder.depth,
+      folders: childFolders,
+      records: sortedRecords,
+      totalRecords,
+    };
+  };
+
+  const folders = Array.from(rootFoldersMap.values())
+    .sort((a, b) => a.label.localeCompare(b.label, undefined, { numeric: true, sensitivity: 'base' }))
+    .map(finalize);
+
+  const sortedRootRecords = [...rootRecords].sort((a, b) => {
+    if (a.rec.name === '@' && b.rec.name !== '@') return -1;
+    if (a.rec.name !== '@' && b.rec.name === '@') return 1;
+    const cmp = a.leafName.localeCompare(b.leafName, undefined, { numeric: true, sensitivity: 'base' });
+    if (cmp !== 0) return cmp;
+    return a.rec.type.localeCompare(b.rec.type);
+  });
+
+  return {
+    rootRecords: sortedRootRecords,
+    folders,
+    allFolderPaths,
+    topLevelPaths,
+  };
+}
+
 export function DnsView({
   status,
   user,
@@ -108,10 +231,12 @@ export function DnsView({
   const [loadingRecords, setLoadingRecords] = useState(false);
   const [error, setError] = useState<string | null>(null);
 
-  // Filters
+  // Filters & view mode
   const [search, setSearch] = useState('');
   const [typeFilter, setTypeFilter] = useState<'all' | DnsRecordType>('all');
   const [showSystemRecords, setShowSystemRecords] = useState(false);
+  const [viewMode, setViewMode] = useState<'flat' | 'tree'>('flat');
+  const [expandedFolders, setExpandedFolders] = useState<Set<string>>(() => new Set());
 
   // Add / Edit record drawer
   const [recordDrawerOpen, setRecordDrawerOpen] = useState(false);
@@ -244,6 +369,29 @@ export function DnsView({
     () => allRecords.filter((r) => r.isSystemRecord).length,
     [allRecords]
   );
+
+  const folderTree = useMemo(() => buildDnsFolderTree(visibleRecords), [visibleRecords]);
+  const hasNestedFolders = folderTree.folders.length > 0;
+  const effectiveFilterActive = Boolean(search.trim()) || typeFilter !== 'all';
+
+  useEffect(() => {
+    if (!activeZoneObj) return;
+    setViewMode(activeZoneObj.isMsdcs ? 'tree' : 'flat');
+  }, [activeZoneObj?.name, activeZoneObj?.isMsdcs]);
+
+  useEffect(() => {
+    if (viewMode !== 'tree') return;
+    setExpandedFolders(new Set(folderTree.topLevelPaths));
+  }, [selectedZone, viewMode, recordsRes?.checkedAt]); // eslint-disable-line react-hooks/exhaustive-deps
+
+  const toggleFolder = useCallback((folderPath: string) => {
+    setExpandedFolders((prev) => {
+      const next = new Set(prev);
+      if (next.has(folderPath)) next.delete(folderPath);
+      else next.add(folderPath);
+      return next;
+    });
+  }, []);
 
   const openAddRecordDrawer = () => {
     setEditingRecord(null);
@@ -685,13 +833,71 @@ export function DnsView({
                   Show AD system records ({systemRecordCount})
                 </label>
               ) : null}
+              {hasNestedFolders ? (
+                <div className="inline-flex items-center rounded-md border border-[#CBD5E1] bg-white p-0.5">
+                  <button
+                    type="button"
+                    onClick={() => setViewMode('tree')}
+                    className={`inline-flex items-center gap-1 rounded px-2 py-1 text-[11px] font-medium cursor-pointer transition-colors ${
+                      viewMode === 'tree'
+                        ? 'bg-[#EBF4FF] text-[#0052A3]'
+                        : 'text-[#64748B] hover:text-[#0F172A]'
+                    }`}
+                  >
+                    <Folder className="h-3 w-3" />
+                    Folders
+                  </button>
+                  <button
+                    type="button"
+                    onClick={() => setViewMode('flat')}
+                    className={`inline-flex items-center gap-1 rounded px-2 py-1 text-[11px] font-medium cursor-pointer transition-colors ${
+                      viewMode === 'flat'
+                        ? 'bg-[#EBF4FF] text-[#0052A3]'
+                        : 'text-[#64748B] hover:text-[#0F172A]'
+                    }`}
+                  >
+                    <List className="h-3 w-3" />
+                    Flat
+                  </button>
+                </div>
+              ) : null}
+              {viewMode === 'tree' && hasNestedFolders && !effectiveFilterActive ? (
+                <div className="inline-flex items-center gap-2 text-[11px]">
+                  <button
+                    type="button"
+                    onClick={() => setExpandedFolders(new Set(folderTree.allFolderPaths))}
+                    className="font-medium text-[#0066CC] hover:text-[#0052A3] cursor-pointer"
+                  >
+                    Expand all
+                  </button>
+                  <span className="text-[#CBD5E1]">|</span>
+                  <button
+                    type="button"
+                    onClick={() => setExpandedFolders(new Set())}
+                    className="font-medium text-[#64748B] hover:text-[#0F172A] cursor-pointer"
+                  >
+                    Collapse
+                  </button>
+                </div>
+              ) : null}
               {recordsRes ? (
                 <span className="hidden xl:inline tabular-nums">
+                  {recordsRes.nodeCount && recordsRes.nodeCount > 1
+                    ? `${recordsRes.nodeCount} nodes · `
+                    : ''}
                   Checked {formatDateTime(recordsRes.checkedAt)}
                 </span>
               ) : null}
             </div>
           </div>
+
+          {recordsRes?.truncated ? (
+            <div className="border-b border-[#E2E8F0] px-5 py-2.5 bg-[#FFFBEB] text-xs text-[#92400E]">
+              Zone contains more nested sub-nodes than the automatic scan limit. Showing the first{' '}
+              <span className="font-mono font-medium tabular-nums">{recordsRes.nodeCount}</span>{' '}
+              nodes ({recordsRes.records.length} records).
+            </div>
+          ) : null}
 
           {!selectedZone ? (
             <div className="p-8">
@@ -719,6 +925,167 @@ export function DnsView({
                     ? 'Try clearing your search filter or enabling "Show AD system records".'
                     : 'Try adjusting your search or record type filter.'}
               </p>
+            </div>
+          ) : viewMode === 'tree' && hasNestedFolders ? (
+            <div className="overflow-x-auto">
+              <table className="w-full text-left border-collapse">
+                <thead className="bg-[#F9FAFB] border-b border-[#E2E8F0] text-xs font-semibold uppercase tracking-wider text-[#64748B]">
+                  <tr>
+                    <th className="px-5 py-2.5">Name / Folder</th>
+                    <th className="px-4 py-2.5 w-20">Type</th>
+                    <th className="px-4 py-2.5">Data / Target</th>
+                    <th className="px-4 py-2.5 text-right w-20">TTL</th>
+                    {canManage ? <th className="px-5 py-2.5 text-right w-32">Actions</th> : null}
+                  </tr>
+                </thead>
+                <tbody className="divide-y divide-[#E2E8F0] text-xs">
+                  {folderTree.rootRecords.map(({ rec, leafName }) => {
+                    const summary = formatRecordDataSummary(rec);
+                    return (
+                      <tr key={rec.id} className="hover:bg-[#F9FAFB]">
+                        <td className="px-5 py-2.5 align-top">
+                          <p className="font-mono font-medium text-[#0F172A]">{leafName}</p>
+                        </td>
+                        <td className="px-4 py-2.5 align-top">
+                          <span className={`font-mono font-semibold ${RECORD_TYPE_COLORS[rec.type]}`}>
+                            {rec.type}
+                          </span>
+                        </td>
+                        <td className="px-4 py-2.5 align-top">
+                          <p className="font-mono text-[#0F172A] break-all">{summary.primary}</p>
+                          {summary.secondary ? (
+                            <p className="mt-0.5 font-mono text-[11px] text-[#64748B] tabular-nums">
+                              {summary.secondary}
+                            </p>
+                          ) : null}
+                        </td>
+                        <td className="px-4 py-2.5 align-top text-right font-mono text-[#475569] tabular-nums whitespace-nowrap">
+                          {rec.ttl}s
+                        </td>
+                        {canManage ? (
+                          <td className="px-5 py-2.5 align-top text-right whitespace-nowrap">
+                            <div className="inline-flex items-center gap-1.5">
+                              <Button
+                                variant="secondary"
+                                size="sm"
+                                onClick={() => openEditRecordDrawer(rec)}
+                                aria-label={`Edit ${rec.name} ${rec.type}`}
+                              >
+                                <Pencil className="h-3 w-3" />
+                                Edit
+                              </Button>
+                              <Button
+                                variant="danger"
+                                size="sm"
+                                onClick={() => setDeleteRecordTarget(rec)}
+                                aria-label={`Delete ${rec.name} ${rec.type}`}
+                              >
+                                <Trash2 className="h-3 w-3" />
+                              </Button>
+                            </div>
+                          </td>
+                        ) : null}
+                      </tr>
+                    );
+                  })}
+                  {(() => {
+                    const colSpan = canManage ? 5 : 4;
+                    const renderFolder = (folder: DnsTreeFolder): React.ReactNode => {
+                      const isExpanded = effectiveFilterActive || expandedFolders.has(folder.path);
+                      const folderIndent = 20 + folder.depth * 20;
+                      const recordIndent = 20 + (folder.depth + 1) * 20;
+                      return (
+                        <React.Fragment key={`folder:${folder.path}`}>
+                          <tr
+                            onClick={() => toggleFolder(folder.path)}
+                            className="bg-[#F8FAFC] hover:bg-[#F1F5F9] cursor-pointer select-none"
+                          >
+                            <td colSpan={colSpan} className="py-2 pr-5" style={{ paddingLeft: `${folderIndent}px` }}>
+                              <div className="flex items-center justify-between gap-2">
+                                <span className="inline-flex items-center gap-1.5 font-mono text-xs font-semibold text-[#0F172A]">
+                                  {isExpanded ? (
+                                    <ChevronDown className="h-3.5 w-3.5 text-[#64748B]" />
+                                  ) : (
+                                    <ChevronRight className="h-3.5 w-3.5 text-[#64748B]" />
+                                  )}
+                                  {isExpanded ? (
+                                    <FolderOpen className="h-3.5 w-3.5 text-[#D97706]" />
+                                  ) : (
+                                    <Folder className="h-3.5 w-3.5 text-[#D97706]" />
+                                  )}
+                                  {folder.label}
+                                </span>
+                                <span className="font-mono text-[11px] text-[#64748B] tabular-nums">
+                                  {folder.totalRecords} {folder.totalRecords === 1 ? 'record' : 'records'}
+                                </span>
+                              </div>
+                            </td>
+                          </tr>
+                          {isExpanded
+                            ? folder.records.map(({ rec, leafName }) => {
+                                const summary = formatRecordDataSummary(rec);
+                                return (
+                                  <tr key={rec.id} className="hover:bg-[#F9FAFB]">
+                                    <td
+                                      className="py-2.5 pr-4 align-top"
+                                      style={{ paddingLeft: `${recordIndent}px` }}
+                                    >
+                                      <p className="font-mono font-medium text-[#0F172A]">{leafName}</p>
+                                      <p className="mt-0.5 font-mono text-[11px] text-[#94A3B8] truncate max-w-[260px]">
+                                        {rec.fqdn}
+                                      </p>
+                                    </td>
+                                    <td className="px-4 py-2.5 align-top">
+                                      <span className={`font-mono font-semibold ${RECORD_TYPE_COLORS[rec.type]}`}>
+                                        {rec.type}
+                                      </span>
+                                    </td>
+                                    <td className="px-4 py-2.5 align-top">
+                                      <p className="font-mono text-[#0F172A] break-all">{summary.primary}</p>
+                                      {summary.secondary ? (
+                                        <p className="mt-0.5 font-mono text-[11px] text-[#64748B] tabular-nums">
+                                          {summary.secondary}
+                                        </p>
+                                      ) : null}
+                                    </td>
+                                    <td className="px-4 py-2.5 align-top text-right font-mono text-[#475569] tabular-nums whitespace-nowrap">
+                                      {rec.ttl}s
+                                    </td>
+                                    {canManage ? (
+                                      <td className="px-5 py-2.5 align-top text-right whitespace-nowrap">
+                                        <div className="inline-flex items-center gap-1.5">
+                                          <Button
+                                            variant="secondary"
+                                            size="sm"
+                                            onClick={() => openEditRecordDrawer(rec)}
+                                            aria-label={`Edit ${rec.name} ${rec.type}`}
+                                          >
+                                            <Pencil className="h-3 w-3" />
+                                            Edit
+                                          </Button>
+                                          <Button
+                                            variant="danger"
+                                            size="sm"
+                                            onClick={() => setDeleteRecordTarget(rec)}
+                                            aria-label={`Delete ${rec.name} ${rec.type}`}
+                                          >
+                                            <Trash2 className="h-3 w-3" />
+                                          </Button>
+                                        </div>
+                                      </td>
+                                    ) : null}
+                                  </tr>
+                                );
+                              })
+                            : null}
+                          {isExpanded ? folder.folders.map((sub) => renderFolder(sub)) : null}
+                        </React.Fragment>
+                      );
+                    };
+                    return folderTree.folders.map((folder) => renderFolder(folder));
+                  })()}
+                </tbody>
+              </table>
             </div>
           ) : (
             <div className="overflow-x-auto">

@@ -9325,6 +9325,8 @@ app.get('/api/dns/zones/:zone/records', requireAuth, async (req: AuthedRequest, 
       zone: zoneName,
       records: result.records,
       total: result.records.length,
+      nodeCount: result.nodeCount,
+      truncated: result.truncated,
       checkedAt: new Date().toISOString(),
       commandPreview: result.exec.command,
     };

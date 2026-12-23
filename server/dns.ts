@@ -397,20 +397,69 @@ export function parseSambaToolZoneList(stdout: string): DnsZoneInfo[] {
   });
 }
 
-export function parseSambaToolDnsQuery(stdout: string, zone: string): DnsRecordEntry[] {
+export function qualifyDnsChildNode(rawChildName: string, parentNode = '@'): string {
+  const cleaned = normalizeRecordName(rawChildName);
+  const parentNorm = normalizeRecordName(parentNode);
+  if (!cleaned || cleaned === '@') return parentNorm;
+  if (!parentNorm || parentNorm === '@') return cleaned;
+  const childLower = cleaned.toLowerCase();
+  const parentLower = parentNorm.toLowerCase();
+  if (childLower === parentLower || childLower.endsWith(`.${parentLower}`)) {
+    return cleaned;
+  }
+  return `${cleaned}.${parentNorm}`;
+}
+
+export function sortDnsRecords(records: DnsRecordEntry[]): DnsRecordEntry[] {
+  return records.sort((a, b) => {
+    if (a.name === '@' && b.name !== '@') return -1;
+    if (a.name !== '@' && b.name === '@') return 1;
+    const nameCmp = a.name.localeCompare(b.name, undefined, { numeric: true, sensitivity: 'base' });
+    if (nameCmp !== 0) return nameCmp;
+    const typeCmp = a.type.localeCompare(b.type);
+    if (typeCmp !== 0) return typeCmp;
+    return a.data.localeCompare(b.data, undefined, { numeric: true, sensitivity: 'base' });
+  });
+}
+
+export function parseSambaToolDnsQueryWithChildren(
+  stdout: string,
+  zone: string,
+  parentNode = '@'
+): { records: DnsRecordEntry[]; childNodes: string[] } {
   const normalizedZone = normalizeZoneName(zone);
+  const normalizedParent = normalizeRecordName(parentNode);
   const records: DnsRecordEntry[] = [];
-  let currentName = '@';
+  const childNodesSet = new Set<string>();
+  const childNodes: string[] = [];
+  let currentName = normalizedParent;
 
   for (const rawLine of stdout.split(/\r?\n/)) {
     const trimmed = rawLine.trim();
     if (!trimmed) continue;
 
     // Header line: "Name=files, Records=1, Children=0" or "Name=, Records=4, Children=12"
-    const nameMatch = trimmed.match(/^Name=([^,]*),\s*Records=\d+,\s*Children=\d+/i);
+    const nameMatch = trimmed.match(/^Name=([^,]*),\s*Records=\d+,\s*Children=(\d+)/i);
     if (nameMatch) {
       const rawName = nameMatch[1].trim();
-      currentName = rawName ? normalizeRecordName(rawName) : '@';
+      const childCount = Number(nameMatch[2]);
+      if (!rawName) {
+        currentName = normalizedParent;
+      } else {
+        const qualified = qualifyDnsChildNode(rawName, normalizedParent);
+        currentName = qualified;
+        if (
+          childCount > 0 &&
+          isValidDnsRecordName(qualified) &&
+          qualified.toLowerCase() !== normalizedParent.toLowerCase()
+        ) {
+          const key = qualified.toLowerCase();
+          if (!childNodesSet.has(key)) {
+            childNodesSet.add(key);
+            childNodes.push(qualified);
+          }
+        }
+      }
       continue;
     }
 
@@ -447,15 +496,11 @@ export function parseSambaToolDnsQuery(stdout: string, zone: string): DnsRecordE
     });
   }
 
-  return records.sort((a, b) => {
-    if (a.name === '@' && b.name !== '@') return -1;
-    if (a.name !== '@' && b.name === '@') return 1;
-    const nameCmp = a.name.localeCompare(b.name, undefined, { numeric: true, sensitivity: 'base' });
-    if (nameCmp !== 0) return nameCmp;
-    const typeCmp = a.type.localeCompare(b.type);
-    if (typeCmp !== 0) return typeCmp;
-    return a.data.localeCompare(b.data, undefined, { numeric: true, sensitivity: 'base' });
-  });
+  return { records: sortDnsRecords(records), childNodes };
+}
+
+export function parseSambaToolDnsQuery(stdout: string, zone: string): DnsRecordEntry[] {
+  return parseSambaToolDnsQueryWithChildren(stdout, zone, '@').records;
 }
 
 function buildCredentialsFileContent(creds: DnsToolCredentials): string {
@@ -478,7 +523,7 @@ function buildCredentialsFileContent(creds: DnsToolCredentials): string {
 export async function runSambaToolDns(
   dnsArgs: string[],
   creds?: DnsToolCredentials | null,
-  options?: { timeoutMs?: number }
+  options?: { timeoutMs?: number; authFileOverride?: string | null }
 ): Promise<DnsExecResult> {
   const binPath = resolveBinary('samba-tool');
   const fullPreviewArgs = ['dns', ...dnsArgs, creds ? '-A <session-auth>' : '-P'];
@@ -495,16 +540,18 @@ export async function runSambaToolDns(
     };
   }
 
-  let authFile: string | null = null;
+  let ownAuthFile: string | null = null;
   try {
     const execArgs = ['dns', ...dnsArgs];
-    if (creds && creds.principal && creds.password) {
-      authFile = path.join(
+    if (options?.authFileOverride) {
+      execArgs.push(`--authentication-file=${options.authFileOverride}`);
+    } else if (creds && creds.principal && creds.password) {
+      ownAuthFile = path.join(
         os.tmpdir(),
         `samba-console-dns-${process.pid}-${crypto.randomBytes(6).toString('hex')}.auth`
       );
-      fs.writeFileSync(authFile, buildCredentialsFileContent(creds), { mode: 0o600 });
-      execArgs.push(`--authentication-file=${authFile}`);
+      fs.writeFileSync(ownAuthFile, buildCredentialsFileContent(creds), { mode: 0o600 });
+      execArgs.push(`--authentication-file=${ownAuthFile}`);
     } else {
       execArgs.push('-P');
     }
@@ -533,6 +580,31 @@ export async function runSambaToolDns(
       command,
     };
   } finally {
+    if (ownAuthFile) {
+      try {
+        fs.unlinkSync(ownAuthFile);
+      } catch {
+        // ignore cleanup error
+      }
+    }
+  }
+}
+
+async function withSharedDnsAuthFile<T>(
+  creds: DnsToolCredentials | null | undefined,
+  fn: (authFile: string | null) => Promise<T>
+): Promise<T> {
+  let authFile: string | null = null;
+  try {
+    if (creds && creds.principal && creds.password && resolveBinary('samba-tool')) {
+      authFile = path.join(
+        os.tmpdir(),
+        `samba-console-dns-${process.pid}-${crypto.randomBytes(6).toString('hex')}.auth`
+      );
+      fs.writeFileSync(authFile, buildCredentialsFileContent(creds), { mode: 0o600 });
+    }
+    return await fn(authFile);
+  } finally {
     if (authFile) {
       try {
         fs.unlinkSync(authFile);
@@ -557,15 +629,95 @@ export async function listLiveDnsZones(
 export async function queryLiveDnsRecords(
   serverName: string,
   zone: string,
-  creds?: DnsToolCredentials | null
-): Promise<{ ok: boolean; records: DnsRecordEntry[]; exec: DnsExecResult }> {
-  const exec = await runSambaToolDns(['query', serverName, zone, '@', 'ALL'], creds, {
-    timeoutMs: 25000,
+  creds?: DnsToolCredentials | null,
+  options?: { maxDepth?: number; maxNodes?: number; concurrency?: number }
+): Promise<{
+  ok: boolean;
+  records: DnsRecordEntry[];
+  nodeCount: number;
+  truncated: boolean;
+  exec: DnsExecResult;
+}> {
+  const maxDepth = Math.max(0, Math.min(options?.maxDepth ?? 8, 12));
+  const maxNodes = Math.max(1, Math.min(options?.maxNodes ?? 150, 400));
+  const concurrency = Math.max(1, Math.min(options?.concurrency ?? 4, 8));
+
+  return withSharedDnsAuthFile(creds, async (authFileOverride) => {
+    const rootExec = await runSambaToolDns(['query', serverName, zone, '@', 'ALL'], creds, {
+      timeoutMs: 25000,
+      authFileOverride,
+    });
+    if (rootExec.exitCode !== 0) {
+      return { ok: false, records: [], nodeCount: 1, truncated: false, exec: rootExec };
+    }
+
+    const byId = new Map<string, DnsRecordEntry>();
+    const visited = new Set<string>(['@']);
+    const queue: Array<{ name: string; depth: number }> = [];
+    let truncated = false;
+    let nodeCount = 1;
+
+    const rootParsed = parseSambaToolDnsQueryWithChildren(rootExec.stdout, zone, '@');
+    for (const rec of rootParsed.records) {
+      byId.set(rec.id, rec);
+    }
+    for (const child of rootParsed.childNodes) {
+      const key = child.toLowerCase();
+      if (!visited.has(key) && isValidDnsRecordName(child)) {
+        visited.add(key);
+        queue.push({ name: child, depth: 1 });
+      }
+    }
+
+    while (queue.length > 0 && nodeCount < maxNodes) {
+      const remainingBudget = maxNodes - nodeCount;
+      const batch = queue.splice(0, Math.min(concurrency, remainingBudget));
+      if (batch.length === 0) break;
+
+      const results = await Promise.all(
+        batch.map(async (item) => {
+          const childExec = await runSambaToolDns(
+            ['query', serverName, zone, item.name, 'ALL'],
+            creds,
+            { timeoutMs: 12000, authFileOverride }
+          );
+          return { item, childExec };
+        })
+      );
+
+      for (const { item, childExec } of results) {
+        nodeCount += 1;
+        if (childExec.exitCode !== 0) continue;
+        const parsed = parseSambaToolDnsQueryWithChildren(childExec.stdout, zone, item.name);
+        for (const rec of parsed.records) {
+          byId.set(rec.id, rec);
+        }
+        if (item.depth < maxDepth) {
+          for (const nextChild of parsed.childNodes) {
+            const key = nextChild.toLowerCase();
+            if (!visited.has(key) && isValidDnsRecordName(nextChild)) {
+              visited.add(key);
+              queue.push({ name: nextChild, depth: item.depth + 1 });
+            }
+          }
+        } else if (parsed.childNodes.length > 0) {
+          truncated = true;
+        }
+      }
+    }
+
+    if (queue.length > 0) {
+      truncated = true;
+    }
+
+    return {
+      ok: true,
+      records: sortDnsRecords(Array.from(byId.values())),
+      nodeCount,
+      truncated,
+      exec: rootExec,
+    };
   });
-  if (exec.exitCode !== 0) {
-    return { ok: false, records: [], exec };
-  }
-  return { ok: true, records: parseSambaToolDnsQuery(exec.stdout, zone), exec };
 }
 
 export async function createLiveDnsZone(
@@ -704,9 +856,16 @@ export function ensureSimDnsData(
       ],
       [msdcsZone]: [
         makeSimRecord(msdcsZone, '@', 'NS', dcFqdn, 900, 1),
+        makeSimRecord(msdcsZone, 'a1b2c3d4-e5f6-4789-8012-3456789abcde', 'CNAME', dcFqdn, 900, 2),
         makeSimRecord(msdcsZone, '_ldap._tcp.dc', 'SRV', `${dcFqdn} 389 0 100`, 900, 1),
         makeSimRecord(msdcsZone, '_kerberos._tcp.dc', 'SRV', `${dcFqdn} 88 0 100`, 900, 1),
+        makeSimRecord(msdcsZone, '_ldap._tcp.Default-First-Site-Name._sites.dc', 'SRV', `${dcFqdn} 389 0 100`, 900, 1),
+        makeSimRecord(msdcsZone, '_kerberos._tcp.Default-First-Site-Name._sites.dc', 'SRV', `${dcFqdn} 88 0 100`, 900, 1),
+        makeSimRecord(msdcsZone, '_ldap._tcp.11111111-2222-3333-4444-555555555555.domains', 'SRV', `${dcFqdn} 389 0 100`, 900, 1),
         makeSimRecord(msdcsZone, 'gc', 'A', '192.168.44.10', 600, 2),
+        makeSimRecord(msdcsZone, '_ldap._tcp.gc', 'SRV', `${dcFqdn} 3268 0 100`, 900, 1),
+        makeSimRecord(msdcsZone, '_ldap._tcp.Default-First-Site-Name._sites.gc', 'SRV', `${dcFqdn} 3268 0 100`, 900, 1),
+        makeSimRecord(msdcsZone, '_ldap._tcp.pdc', 'SRV', `${dcFqdn} 389 0 100`, 900, 1),
       ],
       [reverseZone]: [
         makeSimRecord(reverseZone, '@', 'NS', dcFqdn, 900, 1),
