@@ -1041,6 +1041,27 @@ export function DnsView({
             </div>
           </div>
 
+          {recordsRes?.soa ? (
+            <div className="flex flex-wrap items-center gap-x-4 gap-y-1 border-b border-[#E2E8F0] bg-[#F8FAFC] px-5 py-2 text-[11px] text-[#475569] tabular-nums">
+              <span className="font-semibold text-[#0F172A]">SOA</span>
+              <span>
+                Serial <span className="font-mono text-[#0F172A]">{recordsRes.soa.serial}</span>
+              </span>
+              <span>
+                Primary NS <span className="font-mono text-[#0F172A]">{recordsRes.soa.primaryNs}</span>
+              </span>
+              <span>
+                Admin <span className="font-mono text-[#0F172A]">{recordsRes.soa.responsiblePerson}</span>
+              </span>
+              <span>
+                Refresh <span className="font-mono">{recordsRes.soa.refresh}s</span> · Retry{' '}
+                <span className="font-mono">{recordsRes.soa.retry}s</span> · Expire{' '}
+                <span className="font-mono">{recordsRes.soa.expire}s</span> · Min TTL{' '}
+                <span className="font-mono">{recordsRes.soa.minTtl}s</span>
+              </span>
+            </div>
+          ) : null}
+
           {recordsRes?.truncated ? (
             <div className="border-b border-[#E2E8F0] px-5 py-2.5 bg-[#FFFBEB] text-xs text-[#92400E]">
               Zone contains more nested sub-nodes than the automatic scan limit. Showing the first{' '}

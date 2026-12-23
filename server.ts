@@ -109,6 +109,8 @@ import {
   validateAndFormatDnsData,
   type DnsToolCredentials,
 } from './server/dns.ts';
+import { recordSmbConfRevision } from './server/adOps.ts';
+import { registerAdOpsRoutes } from './server/adRoutes.ts';
 import {
   DEFAULT_GITHUB_REF,
   DEFAULT_GITHUB_URL,
@@ -514,6 +516,7 @@ function writeSmbConfSafely(nextRaw: string): void {
   }
   const state = store.get();
   state.smbConf = nextRaw;
+  recordSmbConfRevision(store, nextRaw, 'system', 'Configuration saved');
   const detected = detectConfigFromSmbConf(nextRaw);
   state.role = detected.role;
   state.realm = detected.realm;
@@ -9302,11 +9305,23 @@ app.get('/api/dns/zones/:zone/records', requireAuth, async (req: AuthedRequest, 
         if (nameCmp !== 0) return nameCmp;
         return a.type.localeCompare(b.type);
       });
+      const domain = normalizeZoneName(system.realm || 'corp.example.com');
+      const dcHost = (system.hostname || 'dc1').split('.')[0].toLowerCase();
       const payload: DnsZoneRecordsResponse = {
         serverName: displayServer,
         zone: zoneName,
         records,
         total: records.length,
+        soa: {
+          serial: 42,
+          refresh: 900,
+          retry: 600,
+          expire: 86400,
+          minTtl: 3600,
+          primaryNs: `${dcHost}.${domain}`,
+          responsiblePerson: `hostmaster.${domain}`,
+          ttl: 3600,
+        },
         checkedAt: new Date().toISOString(),
         commandPreview: `samba-tool dns query ${displayServer} ${zoneName} @ ALL`,
       };
@@ -9332,6 +9347,7 @@ app.get('/api/dns/zones/:zone/records', requireAuth, async (req: AuthedRequest, 
       total: result.records.length,
       nodeCount: result.nodeCount,
       truncated: result.truncated,
+      soa: result.soa,
       checkedAt: new Date().toISOString(),
       commandPreview: result.exec.command,
     };
@@ -10139,6 +10155,27 @@ app.post(
     }
   }
 );
+
+registerAdOpsRoutes({
+  app,
+  store,
+  requireAuth,
+  requireCapability,
+  inspectSystemStatus,
+  getDnsCredentialsFromRequest: (req, system) =>
+    getDnsCredentialsFromRequest(req as unknown as AuthedRequest, system),
+  sendError,
+  applySmbConfUpdate: async (newContent, actor) => {
+    try {
+      writeSmbConfSafely(newContent);
+      recordSmbConfRevision(store, newContent, actor, 'Restored revision');
+      store.save();
+      return { ok: true };
+    } catch (err) {
+      return { ok: false, error: err instanceof Error ? err.message : 'Failed to write smb.conf' };
+    }
+  },
+});
 
 function resolveUpdateSettings(): AppUpdateSettings {
   const saved = store.get().updateSettings;

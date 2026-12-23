@@ -3,25 +3,34 @@ import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
 import type {
+  AdComputer,
   AdGroup,
   AdmxBackupRecord,
+  AdSiteInfo,
+  AdSubnetInfo,
   AdUser,
   AuditCategory,
   AuditEntry,
+  DelegationAccountInfo,
   DnsAutoUpdateSettings,
   DnsBackend,
   DnsRecordEntry,
   DnsUpdateRunResult,
   DnsZoneInfo,
+  DomainBackupRecord,
+  DomainPasswordSettings,
   GpoObject,
   GpoSettingsDocument,
+  LocalSambaUser,
   NextcloudExternalMount,
   NextcloudServer,
   NextcloudShareOverride,
   OrganizationalUnit,
   PeerServer,
+  PsoEntry,
   SambaRole,
   ServiceStatus,
+  SmbConfRevision,
   SmbLock,
   SmbShare,
   SmbSession,
@@ -100,6 +109,16 @@ export interface PersistedState {
     settings: DnsAutoUpdateSettings;
     lastRun?: DnsUpdateRunResult | null;
   };
+  smbConfHistory?: SmbConfRevision[];
+  simComputers?: AdComputer[];
+  simSites?: AdSiteInfo[];
+  simSubnets?: AdSubnetInfo[];
+  simPasswordSettings?: DomainPasswordSettings;
+  simPsos?: PsoEntry[];
+  simDelegations?: Record<string, DelegationAccountInfo>;
+  simBackups?: DomainBackupRecord[];
+  simLocalUsers?: LocalSambaUser[];
+  simDomainLevel?: { domainLevel: string; forestLevel: string };
 }
 
 const DATA_DIR = path.resolve(process.cwd(), 'data');

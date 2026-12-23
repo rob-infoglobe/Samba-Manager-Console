@@ -281,9 +281,13 @@ export type ViewId =
   | 'shares'
   | 'nextcloud'
   | 'users'
+  | 'local_users'
   | 'groups'
   | 'ous'
+  | 'computers'
   | 'dns'
+  | 'health'
+  | 'security'
   | 'gpo'
   | 'policy'
   | 'access'
@@ -1044,6 +1048,17 @@ export interface DnsServerOverview {
   checkedAt: string;
 }
 
+export interface DnsSoaRecord {
+  serial: number;
+  refresh: number;
+  retry: number;
+  expire: number;
+  minTtl: number;
+  primaryNs: string;
+  responsiblePerson: string;
+  ttl?: number;
+}
+
 export interface DnsZoneRecordsResponse {
   serverName: string;
   zone: string;
@@ -1051,6 +1066,7 @@ export interface DnsZoneRecordsResponse {
   total: number;
   nodeCount?: number;
   truncated?: boolean;
+  soa?: DnsSoaRecord | null;
   checkedAt: string;
   commandPreview: string;
 }
@@ -1098,3 +1114,185 @@ export interface DnsAutoUpdateStatusResponse {
   nextRunAt: string | null;
   canManage: boolean;
 }
+
+export interface AdComputer {
+  name: string;
+  samAccountName: string;
+  dn: string;
+  ouDn: string;
+  dnsHostName: string;
+  operatingSystem: string;
+  operatingSystemVersion: string;
+  description: string;
+  enabled: boolean;
+  lastLogon: string | null;
+  spns: string[];
+}
+
+export interface DrsReplicationLink {
+  direction: 'inbound' | 'outbound';
+  namingContext: string;
+  partner: string;
+  site: string;
+  lastAttemptAt: string | null;
+  lastSuccessAt: string | null;
+  consecutiveFailures: number;
+  status: 'ok' | 'error';
+  lastError?: string;
+}
+
+export interface DrsStatusResponse {
+  mode: ServerMode;
+  checkedAt: string;
+  dcName: string;
+  links: DrsReplicationLink[];
+  healthy: boolean;
+  rawOutput: string;
+  commandPreview: string;
+}
+
+export interface FsmoRoleEntry {
+  key: 'schema' | 'naming' | 'pdc' | 'rid' | 'infrastructure' | 'domaindns' | 'foreigndns' | 'forestdns';
+  label: string;
+  ownerDn: string;
+  ownerHost: string;
+  isLocal: boolean;
+}
+
+export interface FsmoStatusResponse {
+  mode: ServerMode;
+  checkedAt: string;
+  roles: FsmoRoleEntry[];
+  rawOutput: string;
+  commandPreview: string;
+}
+
+export interface CommandReportResponse {
+  ok: boolean;
+  mode: ServerMode;
+  command: string;
+  exitCode: number;
+  durationMs: number;
+  summary: string;
+  errorCount?: number;
+  stdout: string;
+  stderr: string;
+  ranAt: string;
+}
+
+export interface AdSiteInfo {
+  name: string;
+  subnets: string[];
+}
+
+export interface AdSubnetInfo {
+  cidr: string;
+  site: string;
+}
+
+export interface SitesStatusResponse {
+  mode: ServerMode;
+  sites: AdSiteInfo[];
+  subnets: AdSubnetInfo[];
+  checkedAt: string;
+}
+
+export interface DomainPasswordSettings {
+  complexity: 'on' | 'off';
+  storePlaintext: 'on' | 'off';
+  historyLength: number;
+  minPwdLength: number;
+  minPwdAgeDays: number;
+  maxPwdAgeDays: number;
+  accountLockoutDurationMins: number;
+  accountLockoutThreshold: number;
+  resetAccountLockoutMins: number;
+  rawOutput?: string;
+}
+
+export interface PsoEntry {
+  name: string;
+  precedence: number;
+  minPwdLength: number;
+  historyLength: number;
+  complexity: 'on' | 'off';
+  minPwdAgeDays: number;
+  maxPwdAgeDays: number;
+  accountLockoutThreshold: number;
+  accountLockoutDurationMins: number;
+  appliesTo: string[];
+}
+
+export interface DelegationAccountInfo {
+  account: string;
+  anyService: boolean;
+  anyProtocol: boolean;
+  services: string[];
+  rawOutput?: string;
+}
+
+export interface DomainBackupRecord {
+  id: string;
+  filename: string;
+  type: 'online' | 'offline';
+  sizeBytes: number;
+  createdAt: string;
+  createdBy: string;
+  mode: ServerMode;
+  command: string;
+  status: 'completed' | 'failed';
+  notes?: string;
+}
+
+export interface SmbConfRevision {
+  id: string;
+  savedAt: string;
+  savedBy: string;
+  reason: string;
+  content: string;
+  bytes: number;
+}
+
+export interface PlatformHealthReport {
+  mode: ServerMode;
+  checkedAt: string;
+  clock: {
+    synchronized: boolean;
+    source: string;
+    offsetMs: number | null;
+    summary: string;
+    rawOutput: string;
+  };
+  ldaps: {
+    host: string;
+    port: number;
+    reachable: boolean;
+    subject: string | null;
+    issuer: string | null;
+    validFrom: string | null;
+    validTo: string | null;
+    daysRemaining: number | null;
+    error: string | null;
+  };
+}
+
+export interface DomainLifecycleInfo {
+  mode: ServerMode;
+  role: SambaRole;
+  realm: string | null;
+  domainLevel: string;
+  forestLevel: string;
+  availableLevels: string[];
+  rawOutput?: string;
+}
+
+export interface LocalSambaUser {
+  username: string;
+  uid: number | null;
+  fullName: string;
+  homeDir: string;
+  enabled: boolean;
+  passwordLastSet: string | null;
+  flags: string;
+}
+

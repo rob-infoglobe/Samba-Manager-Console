@@ -56,6 +56,9 @@ const KNOWN_BIN_PATHS: Record<string, string[]> = {
   python3: ['/usr/bin/python3'],
   id: ['/usr/bin/id', '/bin/id'],
   chpasswd: ['/usr/sbin/chpasswd', '/sbin/chpasswd'],
+  pdbedit: ['/usr/bin/pdbedit', '/usr/local/bin/pdbedit', '/usr/sbin/pdbedit'],
+  timedatectl: ['/usr/bin/timedatectl', '/bin/timedatectl'],
+  chronyc: ['/usr/bin/chronyc', '/usr/local/bin/chronyc'],
 };
 
 export function resolveBinary(name: string): string | null {

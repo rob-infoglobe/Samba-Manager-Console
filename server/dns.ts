@@ -9,6 +9,7 @@ import type {
   DnsRecordEntry,
   DnsRecordParsed,
   DnsRecordType,
+  DnsSoaRecord,
   DnsUpdateRunResult,
   DnsUpdateSummary,
   DnsZoneInfo,
@@ -502,6 +503,24 @@ export function parseSambaToolDnsQueryWithChildren(
   return { records: sortDnsRecords(records), childNodes };
 }
 
+export function parseSambaToolSoa(stdout: string): DnsSoaRecord | null {
+  const m = stdout.match(
+    /SOA:\s*serial=(\d+),\s*refresh=(\d+),\s*retry=(\d+),\s*expire=(\d+),\s*minttl=(\d+),\s*ns=([^,\s]+),\s*email=([^,\s)]+)/i
+  );
+  if (!m) return null;
+  const ttlMatch = stdout.match(/SOA:[^\n]*ttl=(\d+)/i);
+  return {
+    serial: Number(m[1]),
+    refresh: Number(m[2]),
+    retry: Number(m[3]),
+    expire: Number(m[4]),
+    minTtl: Number(m[5]),
+    primaryNs: stripTrailingDot(m[6]),
+    responsiblePerson: stripTrailingDot(m[7]),
+    ttl: ttlMatch ? Number(ttlMatch[1]) : 3600,
+  };
+}
+
 export function parseSambaToolDnsQuery(stdout: string, zone: string): DnsRecordEntry[] {
   return parseSambaToolDnsQueryWithChildren(stdout, zone, '@').records;
 }
@@ -639,6 +658,7 @@ export async function queryLiveDnsRecords(
   records: DnsRecordEntry[];
   nodeCount: number;
   truncated: boolean;
+  soa: DnsSoaRecord | null;
   exec: DnsExecResult;
 }> {
   const maxDepth = Math.max(0, Math.min(options?.maxDepth ?? 8, 12));
@@ -651,8 +671,9 @@ export async function queryLiveDnsRecords(
       authFileOverride,
     });
     if (rootExec.exitCode !== 0) {
-      return { ok: false, records: [], nodeCount: 1, truncated: false, exec: rootExec };
+      return { ok: false, records: [], nodeCount: 1, truncated: false, soa: null, exec: rootExec };
     }
+    const soa = parseSambaToolSoa(rootExec.stdout);
 
     const byId = new Map<string, DnsRecordEntry>();
     const visited = new Set<string>(['@']);
@@ -718,6 +739,7 @@ export async function queryLiveDnsRecords(
       records: sortDnsRecords(Array.from(byId.values())),
       nodeCount,
       truncated,
+      soa,
       exec: rootExec,
     };
   });

@@ -31,9 +31,13 @@ import { DomainSetupView } from './components/DomainSetupView.tsx';
 import { SharesView } from './components/SharesView.tsx';
 import { NextcloudView } from './components/NextcloudView.tsx';
 import { UsersView } from './components/UsersView.tsx';
+import { LocalUsersView } from './components/LocalUsersView.tsx';
 import { GroupsView } from './components/GroupsView.tsx';
 import { OuTreeView } from './components/OuTreeView.tsx';
+import { ComputersView } from './components/ComputersView.tsx';
 import { DnsView } from './components/DnsView.tsx';
+import { DcHealthView } from './components/DcHealthView.tsx';
+import { DomainSecurityView } from './components/DomainSecurityView.tsx';
 import { GroupPolicyView } from './components/GroupPolicyView.tsx';
 import { PolicySysvolView } from './components/PolicySysvolView.tsx';
 import { AccessControlView } from './components/AccessControlView.tsx';
@@ -53,9 +57,13 @@ const VALID_VIEWS: ReadonlySet<ViewId> = new Set<ViewId>([
   'shares',
   'nextcloud',
   'users',
+  'local_users',
   'groups',
   'ous',
+  'computers',
   'dns',
+  'health',
+  'security',
   'gpo',
   'policy',
   'access',
@@ -371,7 +379,7 @@ export default function App() {
   const handleStatusChange = (next: SystemStatus) => {
     setStatus(next);
     loadOverview();
-    if (next.role === 'standalone' && ['users', 'groups', 'ous', 'dns', 'gpo', 'policy', 'access'].includes(activeView)) {
+    if (next.role === 'standalone' && ['users', 'groups', 'ous', 'computers', 'dns', 'health', 'security', 'gpo', 'policy', 'access'].includes(activeView)) {
       navigateView('overview', { replace: true });
     } else if (next.role !== 'ad_dc' && (activeView === 'gpo' || activeView === 'policy')) {
       navigateView('overview', { replace: true });
@@ -580,12 +588,20 @@ export default function App() {
           />
         ) : activeView === 'users' && isDomainActive ? (
           <UsersView user={user} baseDn={status.baseDn} onNotify={showToast} />
+        ) : activeView === 'local_users' && status.role === 'standalone' ? (
+          <LocalUsersView onNotify={showToast} />
         ) : activeView === 'groups' && isDomainActive ? (
           <GroupsView user={user} baseDn={status.baseDn} onNotify={showToast} />
         ) : activeView === 'ous' && isDomainActive ? (
           <OuTreeView user={user} onNotify={showToast} />
+        ) : activeView === 'computers' && isDomainActive ? (
+          <ComputersView status={status} user={user} onNotify={showToast} />
         ) : activeView === 'dns' && isDomainActive ? (
           <DnsView status={status} user={user} onNotify={showToast} />
+        ) : activeView === 'health' && isDomainActive ? (
+          <DcHealthView status={status} user={user} onNotify={showToast} />
+        ) : activeView === 'security' && isDomainActive ? (
+          <DomainSecurityView status={status} user={user} onNotify={showToast} />
         ) : activeView === 'gpo' && canAccessRemoteGpo ? (
           <GroupPolicyView
             status={status}
