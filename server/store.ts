@@ -9,6 +9,8 @@ import type {
   AuditCategory,
   AuditEntry,
   DnsBackend,
+  DnsRecordEntry,
+  DnsZoneInfo,
   GpoObject,
   GpoSettingsDocument,
   NextcloudExternalMount,
@@ -76,6 +78,8 @@ export interface PersistedState {
   nextcloudServers: NextcloudServer[];
   nextcloudShareOverrides: NextcloudShareOverride[];
   simNextcloudMounts?: Record<string, NextcloudExternalMount[]>;
+  simDnsZones?: DnsZoneInfo[];
+  simDnsRecords?: Record<string, DnsRecordEntry[]>;
   simPolicyDefs?: Record<string, { size: number; mtime: string; version: string }>;
   simSysvolFiles?: {
     local: Record<string, { size: number; mtime: string }>;

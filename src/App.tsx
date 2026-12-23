@@ -33,6 +33,7 @@ import { NextcloudView } from './components/NextcloudView.tsx';
 import { UsersView } from './components/UsersView.tsx';
 import { GroupsView } from './components/GroupsView.tsx';
 import { OuTreeView } from './components/OuTreeView.tsx';
+import { DnsView } from './components/DnsView.tsx';
 import { GroupPolicyView } from './components/GroupPolicyView.tsx';
 import { PolicySysvolView } from './components/PolicySysvolView.tsx';
 import { AccessControlView } from './components/AccessControlView.tsx';
@@ -54,6 +55,7 @@ const VALID_VIEWS: ReadonlySet<ViewId> = new Set<ViewId>([
   'users',
   'groups',
   'ous',
+  'dns',
   'gpo',
   'policy',
   'access',
@@ -369,7 +371,7 @@ export default function App() {
   const handleStatusChange = (next: SystemStatus) => {
     setStatus(next);
     loadOverview();
-    if (next.role === 'standalone' && ['users', 'groups', 'ous', 'gpo', 'policy', 'access'].includes(activeView)) {
+    if (next.role === 'standalone' && ['users', 'groups', 'ous', 'dns', 'gpo', 'policy', 'access'].includes(activeView)) {
       navigateView('overview', { replace: true });
     } else if (next.role !== 'ad_dc' && (activeView === 'gpo' || activeView === 'policy')) {
       navigateView('overview', { replace: true });
@@ -582,6 +584,8 @@ export default function App() {
           <GroupsView user={user} baseDn={status.baseDn} onNotify={showToast} />
         ) : activeView === 'ous' && isDomainActive ? (
           <OuTreeView user={user} onNotify={showToast} />
+        ) : activeView === 'dns' && isDomainActive ? (
+          <DnsView status={status} user={user} onNotify={showToast} />
         ) : activeView === 'gpo' && canAccessRemoteGpo ? (
           <GroupPolicyView
             status={status}

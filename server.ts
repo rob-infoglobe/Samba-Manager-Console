@@ -47,6 +47,11 @@ import type {
   FsBrowseEntry,
   FsBrowseResponse,
   AppUpdateSettings,
+  DnsRecordEntry,
+  DnsRecordType,
+  DnsServerOverview,
+  DnsZoneInfo,
+  DnsZoneRecordsResponse,
   NextcloudProgressEvent,
   NextcloudServer,
   NextcloudShareOverride,
@@ -75,6 +80,30 @@ import {
   normalizeSmbRoot,
   reconcileSharesWithNextcloud,
 } from './server/nextcloud.ts';
+import {
+  addLiveDnsRecord,
+  computeRecordFqdn,
+  createLiveDnsZone,
+  deleteLiveDnsRecord,
+  deleteLiveDnsZone,
+  ensureSimDnsData,
+  findMatchingReverseZoneForIpv4,
+  isMsdcsZoneName,
+  isReverseZoneName,
+  isSystemDnsRecord,
+  isValidDnsRecordName,
+  isValidDnsRecordType,
+  isValidDnsServer,
+  isValidDnsZone,
+  listLiveDnsZones,
+  makeDnsRecordId,
+  normalizeRecordName,
+  normalizeZoneName,
+  queryLiveDnsRecords,
+  updateLiveDnsRecord,
+  validateAndFormatDnsData,
+  type DnsToolCredentials,
+} from './server/dns.ts';
 import {
   DEFAULT_GITHUB_REF,
   DEFAULT_GITHUB_URL,
@@ -8889,6 +8918,942 @@ app.delete(
         res.end();
         return;
       }
+      sendError(res, err, 500);
+    }
+  }
+);
+
+// =============================================================================
+// Samba AD Domain DNS Management API
+// =============================================================================
+
+function canManageDns(user: AuthUser): boolean {
+  return user.role === 'root' || user.capabilities.manageDomain;
+}
+
+function getDnsCredentialsFromRequest(req: AuthedRequest, system: SystemStatus): DnsToolCredentials | null {
+  if (!req.authToken) return null;
+  const session = sessions.get(req.authToken);
+  if (!session?.adCredential) return null;
+  const dec = decryptEphemeralAdCredential(session.adCredential);
+  if (!dec || !dec.principal || !dec.password) return null;
+  return {
+    principal: dec.principal,
+    password: dec.password,
+    workgroup: system.workgroup,
+    realm: system.realm,
+  };
+}
+
+async function resolveDnsTargetServer(
+  system: SystemStatus,
+  overrideServer?: string
+): Promise<string> {
+  const cleanedOverride = (overrideServer || '').trim();
+  if (cleanedOverride && isValidDnsServer(cleanedOverride)) {
+    return cleanedOverride;
+  }
+  if (system.role === 'ad_dc') {
+    return '127.0.0.1';
+  }
+  if (system.mode === 'live' && system.role === 'member') {
+    const resolved = await resolveRemoteDcHost(
+      {
+        role: system.role,
+        realm: system.realm,
+        workgroup: system.workgroup,
+        baseDn: system.baseDn,
+      },
+      store.get().targetDc
+    );
+    if (resolved && isValidDnsServer(resolved)) {
+      return resolved;
+    }
+  }
+  if (system.targetDc && isValidDnsServer(system.targetDc)) {
+    return system.targetDc;
+  }
+  if (system.hostname && isValidDnsServer(system.hostname)) {
+    return system.hostname;
+  }
+  return '127.0.0.1';
+}
+
+function formatDnsFriendlyError(stderr: string, fallback: string): string {
+  const trimmed = (stderr || '').trim();
+  if (!trimmed) return fallback;
+  if (/WERR_ACCESS_DENIED|NT_STATUS_ACCESS_DENIED|LDAP_INSUFFICIENT_ACCESS/i.test(trimmed)) {
+    return 'Access denied by Samba DNS. Sign in with an AD account in Domain Admins or DnsAdmins to manage DNS records.';
+  }
+  if (/WERR_DNS_ERROR_RECORD_ALREADY_EXISTS/i.test(trimmed)) {
+    return 'A matching DNS record already exists in this zone.';
+  }
+  if (/WERR_DNS_ERROR_RECORD_DOES_NOT_EXIST/i.test(trimmed)) {
+    return 'The target DNS record no longer exists in this zone.';
+  }
+  if (/WERR_DNS_ERROR_ZONE_ALREADY_EXISTS/i.test(trimmed)) {
+    return 'A DNS zone with this name already exists.';
+  }
+  if (/WERR_DNS_ERROR_ZONE_DOES_NOT_EXIST/i.test(trimmed)) {
+    return 'The requested DNS zone does not exist on this domain controller.';
+  }
+  return trimmed.split(/\r?\n/).slice(-3).join(' ').slice(0, 320);
+}
+
+app.get('/api/dns/zones', requireAuth, async (req: AuthedRequest, res) => {
+  try {
+    const system = await inspectSystemStatus();
+    if (system.role === 'standalone') {
+      res.status(400).json({ error: 'Domain DNS management is only available on Active Directory domains.' });
+      return;
+    }
+
+    const creds = getDnsCredentialsFromRequest(req, system);
+    const serverName = await resolveDnsTargetServer(
+      system,
+      typeof req.query.server === 'string' ? req.query.server : undefined
+    );
+    const displayServer =
+      serverName === '127.0.0.1' ? system.hostname || serverName : serverName;
+
+    if (system.mode === 'simulator') {
+      const sim = ensureSimDnsData(store, system.realm, system.hostname);
+      const zones: DnsZoneInfo[] = sim.zones.map((z) => ({
+        ...z,
+        recordCount: (sim.recordsByZone[normalizeZoneName(z.name)] || []).length,
+      }));
+      const payload: DnsServerOverview = {
+        serverName: displayServer,
+        mode: system.mode,
+        role: system.role,
+        realm: system.realm,
+        dnsBackend: system.dnsBackend,
+        dnsForwarder: system.dnsForwarder,
+        zones,
+        canManage: canManageDns(req.auth!),
+        usingMachineAuth: !creds,
+        commandPreview: `samba-tool dns zonelist ${displayServer}`,
+        checkedAt: new Date().toISOString(),
+      };
+      res.json(payload);
+      return;
+    }
+
+    const result = await listLiveDnsZones(serverName, creds);
+    if (!result.ok) {
+      res.status(502).json({
+        error: formatDnsFriendlyError(
+          result.exec.stderr,
+          `Failed to query DNS zones on ${displayServer}.`
+        ),
+        command: result.exec.command,
+      });
+      return;
+    }
+
+    const payload: DnsServerOverview = {
+      serverName: displayServer,
+      mode: system.mode,
+      role: system.role,
+      realm: system.realm,
+      dnsBackend: system.dnsBackend,
+      dnsForwarder: system.dnsForwarder,
+      zones: result.zones,
+      canManage: canManageDns(req.auth!),
+      usingMachineAuth: !creds,
+      commandPreview: result.exec.command,
+      checkedAt: new Date().toISOString(),
+    };
+    res.json(payload);
+  } catch (err) {
+    sendError(res, err, 500);
+  }
+});
+
+app.post('/api/dns/zones', requireAuth, requireCapability('manageDomain'), async (req: AuthedRequest, res) => {
+  try {
+    const system = await inspectSystemStatus();
+    if (system.role === 'standalone') {
+      res.status(400).json({ error: 'Domain DNS management is only available on Active Directory domains.' });
+      return;
+    }
+    const rawZone = String(req.body?.name || '').trim();
+    if (!isValidDnsZone(rawZone)) {
+      res.status(400).json({ error: 'Enter a valid DNS zone name (e.g., corp.example.com or 44.168.192.in-addr.arpa).' });
+      return;
+    }
+    const zoneName = normalizeZoneName(rawZone);
+    const creds = getDnsCredentialsFromRequest(req, system);
+    const serverName = await resolveDnsTargetServer(
+      system,
+      typeof req.body?.server === 'string' ? req.body.server : undefined
+    );
+    const displayServer = serverName === '127.0.0.1' ? system.hostname || serverName : serverName;
+    const started = Date.now();
+
+    if (system.mode === 'simulator') {
+      const sim = ensureSimDnsData(store, system.realm, system.hostname);
+      if (sim.zones.some((z) => normalizeZoneName(z.name) === zoneName)) {
+        res.status(409).json({ error: `DNS zone "${zoneName}" already exists.` });
+        return;
+      }
+      const newZone: DnsZoneInfo = {
+        name: zoneName,
+        zoneType: 'primary',
+        isReverse: isReverseZoneName(zoneName),
+        isMsdcs: isMsdcsZoneName(zoneName),
+        adIntegrated: true,
+        dynamicUpdate: 'secure',
+        version: 50,
+        recordCount: 1,
+      };
+      sim.zones.push(newZone);
+      const dcFqdn = `${(system.hostname || 'dc1').split('.')[0].toLowerCase()}.${normalizeZoneName(system.realm || 'corp.example.com')}`;
+      sim.recordsByZone[zoneName] = [
+        {
+          id: makeDnsRecordId(zoneName, '@', 'NS', dcFqdn),
+          zone: zoneName,
+          name: '@',
+          fqdn: zoneName,
+          type: 'NS',
+          data: dcFqdn,
+          ttl: 900,
+          flags: '600000f0',
+          serial: 1,
+          isSystemRecord: true,
+          parsed: { target: dcFqdn },
+        },
+      ];
+      store.save();
+
+      store.appendAudit({
+        actor: req.auth!.username,
+        actorType: req.auth!.accountType,
+        category: 'dns',
+        summary: `Created DNS zone "${zoneName}"`,
+        command: `samba-tool dns zonecreate ${displayServer} ${zoneName}`,
+        mode: system.mode,
+        exitCode: 0,
+        durationMs: Date.now() - started,
+        stdout: `Zone ${zoneName} created successfully`,
+        stderr: '',
+      });
+      res.status(201).json({ ok: true, zone: newZone });
+      return;
+    }
+
+    const exec = await createLiveDnsZone(serverName, zoneName, creds);
+    store.appendAudit({
+      actor: req.auth!.username,
+      actorType: req.auth!.accountType,
+      category: 'dns',
+      summary: exec.exitCode === 0 ? `Created DNS zone "${zoneName}"` : `Failed to create DNS zone "${zoneName}"`,
+      command: exec.command,
+      mode: system.mode,
+      exitCode: exec.exitCode,
+      durationMs: exec.durationMs,
+      stdout: exec.stdout.slice(0, 500),
+      stderr: exec.stderr.slice(0, 500),
+    });
+
+    if (exec.exitCode !== 0) {
+      res.status(502).json({
+        error: formatDnsFriendlyError(exec.stderr, `Failed to create DNS zone "${zoneName}".`),
+        command: exec.command,
+      });
+      return;
+    }
+    res.status(201).json({
+      ok: true,
+      zone: {
+        name: zoneName,
+        zoneType: 'primary',
+        isReverse: isReverseZoneName(zoneName),
+        isMsdcs: isMsdcsZoneName(zoneName),
+        adIntegrated: true,
+      },
+    });
+  } catch (err) {
+    sendError(res, err, 500);
+  }
+});
+
+app.delete('/api/dns/zones/:zone', requireAuth, requireCapability('manageDomain'), async (req: AuthedRequest, res) => {
+  try {
+    const system = await inspectSystemStatus();
+    if (system.role === 'standalone') {
+      res.status(400).json({ error: 'Domain DNS management is only available on Active Directory domains.' });
+      return;
+    }
+    const rawZone = String(req.params.zone || '').trim();
+    if (!isValidDnsZone(rawZone)) {
+      res.status(400).json({ error: 'Invalid DNS zone name.' });
+      return;
+    }
+    const zoneName = normalizeZoneName(rawZone);
+    const realmLower = normalizeZoneName(system.realm || '');
+    if (realmLower && (zoneName === realmLower || zoneName === `_msdcs.${realmLower}`)) {
+      res.status(400).json({
+        error: `Refusing to delete core Active Directory zone "${zoneName}".`,
+      });
+      return;
+    }
+
+    const creds = getDnsCredentialsFromRequest(req, system);
+    const serverName = await resolveDnsTargetServer(
+      system,
+      typeof req.query.server === 'string' ? req.query.server : undefined
+    );
+    const displayServer = serverName === '127.0.0.1' ? system.hostname || serverName : serverName;
+    const started = Date.now();
+
+    if (system.mode === 'simulator') {
+      const sim = ensureSimDnsData(store, system.realm, system.hostname);
+      const state = store.get();
+      const idx = sim.zones.findIndex((z) => normalizeZoneName(z.name) === zoneName);
+      if (idx < 0) {
+        res.status(404).json({ error: `DNS zone "${zoneName}" not found.` });
+        return;
+      }
+      sim.zones.splice(idx, 1);
+      if (state.simDnsRecords) {
+        delete state.simDnsRecords[zoneName];
+      }
+      store.save();
+
+      store.appendAudit({
+        actor: req.auth!.username,
+        actorType: req.auth!.accountType,
+        category: 'dns',
+        summary: `Deleted DNS zone "${zoneName}"`,
+        command: `samba-tool dns zonedelete ${displayServer} ${zoneName}`,
+        mode: system.mode,
+        exitCode: 0,
+        durationMs: Date.now() - started,
+        stdout: `Zone ${zoneName} deleted successfully`,
+        stderr: '',
+      });
+      res.json({ ok: true, deletedZone: zoneName });
+      return;
+    }
+
+    const exec = await deleteLiveDnsZone(serverName, zoneName, creds);
+    store.appendAudit({
+      actor: req.auth!.username,
+      actorType: req.auth!.accountType,
+      category: 'dns',
+      summary: exec.exitCode === 0 ? `Deleted DNS zone "${zoneName}"` : `Failed to delete DNS zone "${zoneName}"`,
+      command: exec.command,
+      mode: system.mode,
+      exitCode: exec.exitCode,
+      durationMs: exec.durationMs,
+      stdout: exec.stdout.slice(0, 500),
+      stderr: exec.stderr.slice(0, 500),
+    });
+
+    if (exec.exitCode !== 0) {
+      res.status(502).json({
+        error: formatDnsFriendlyError(exec.stderr, `Failed to delete DNS zone "${zoneName}".`),
+        command: exec.command,
+      });
+      return;
+    }
+    res.json({ ok: true, deletedZone: zoneName });
+  } catch (err) {
+    sendError(res, err, 500);
+  }
+});
+
+app.get('/api/dns/zones/:zone/records', requireAuth, async (req: AuthedRequest, res) => {
+  try {
+    const system = await inspectSystemStatus();
+    if (system.role === 'standalone') {
+      res.status(400).json({ error: 'Domain DNS management is only available on Active Directory domains.' });
+      return;
+    }
+    const rawZone = String(req.params.zone || '').trim();
+    if (!isValidDnsZone(rawZone)) {
+      res.status(400).json({ error: 'Invalid DNS zone name.' });
+      return;
+    }
+    const zoneName = normalizeZoneName(rawZone);
+    const creds = getDnsCredentialsFromRequest(req, system);
+    const serverName = await resolveDnsTargetServer(
+      system,
+      typeof req.query.server === 'string' ? req.query.server : undefined
+    );
+    const displayServer = serverName === '127.0.0.1' ? system.hostname || serverName : serverName;
+
+    if (system.mode === 'simulator') {
+      const sim = ensureSimDnsData(store, system.realm, system.hostname);
+      if (!sim.zones.some((z) => normalizeZoneName(z.name) === zoneName)) {
+        res.status(404).json({ error: `DNS zone "${zoneName}" not found.` });
+        return;
+      }
+      const records = [...(sim.recordsByZone[zoneName] || [])].sort((a, b) => {
+        if (a.name === '@' && b.name !== '@') return -1;
+        if (a.name !== '@' && b.name === '@') return 1;
+        const nameCmp = a.name.localeCompare(b.name, undefined, { numeric: true, sensitivity: 'base' });
+        if (nameCmp !== 0) return nameCmp;
+        return a.type.localeCompare(b.type);
+      });
+      const payload: DnsZoneRecordsResponse = {
+        serverName: displayServer,
+        zone: zoneName,
+        records,
+        total: records.length,
+        checkedAt: new Date().toISOString(),
+        commandPreview: `samba-tool dns query ${displayServer} ${zoneName} @ ALL`,
+      };
+      res.json(payload);
+      return;
+    }
+
+    const result = await queryLiveDnsRecords(serverName, zoneName, creds);
+    if (!result.ok) {
+      res.status(502).json({
+        error: formatDnsFriendlyError(
+          result.exec.stderr,
+          `Failed to query DNS records in "${zoneName}".`
+        ),
+        command: result.exec.command,
+      });
+      return;
+    }
+    const payload: DnsZoneRecordsResponse = {
+      serverName: displayServer,
+      zone: zoneName,
+      records: result.records,
+      total: result.records.length,
+      checkedAt: new Date().toISOString(),
+      commandPreview: result.exec.command,
+    };
+    res.json(payload);
+  } catch (err) {
+    sendError(res, err, 500);
+  }
+});
+
+app.post(
+  '/api/dns/zones/:zone/records',
+  requireAuth,
+  requireCapability('manageDomain'),
+  async (req: AuthedRequest, res) => {
+    try {
+      const system = await inspectSystemStatus();
+      if (system.role === 'standalone') {
+        res.status(400).json({ error: 'Domain DNS management is only available on Active Directory domains.' });
+        return;
+      }
+      const rawZone = String(req.params.zone || '').trim();
+      if (!isValidDnsZone(rawZone)) {
+        res.status(400).json({ error: 'Invalid DNS zone name.' });
+        return;
+      }
+      const zoneName = normalizeZoneName(rawZone);
+      const body = (req.body || {}) as Record<string, unknown>;
+      const rawName = String(body.name ?? '').trim();
+      const rawType = String(body.type ?? '').trim().toUpperCase();
+      const createPtr = Boolean(body.createPtr);
+
+      if (!isValidDnsRecordName(rawName)) {
+        res.status(400).json({ error: 'Enter a valid DNS record name (use @ for the zone apex).' });
+        return;
+      }
+      if (!isValidDnsRecordType(rawType)) {
+        res.status(400).json({ error: 'Unsupported DNS record type.' });
+        return;
+      }
+
+      const recordName = normalizeRecordName(rawName);
+      const recordType: DnsRecordType = rawType;
+      const validated = validateAndFormatDnsData(recordType, {
+        data: typeof body.data === 'string' ? body.data : undefined,
+        ip: typeof body.ip === 'string' ? body.ip : undefined,
+        target: typeof body.target === 'string' ? body.target : undefined,
+        priority: body.priority !== undefined ? Number(body.priority) : undefined,
+        weight: body.weight !== undefined ? Number(body.weight) : undefined,
+        port: body.port !== undefined ? Number(body.port) : undefined,
+        text: typeof body.text === 'string' ? body.text : undefined,
+      });
+      if (!validated.ok) {
+        res.status(400).json({ error: validated.error });
+        return;
+      }
+
+      const creds = getDnsCredentialsFromRequest(req, system);
+      const serverName = await resolveDnsTargetServer(
+        system,
+        typeof body.server === 'string' ? body.server : undefined
+      );
+      const displayServer = serverName === '127.0.0.1' ? system.hostname || serverName : serverName;
+      const started = Date.now();
+      let ptrCreated: { zone: string; name: string; target: string } | null = null;
+      let ptrWarning: string | null = null;
+
+      if (system.mode === 'simulator') {
+        const sim = ensureSimDnsData(store, system.realm, system.hostname);
+        if (!sim.zones.some((z) => normalizeZoneName(z.name) === zoneName)) {
+          res.status(404).json({ error: `DNS zone "${zoneName}" not found.` });
+          return;
+        }
+        const list = (sim.recordsByZone[zoneName] = sim.recordsByZone[zoneName] || []);
+        if (
+          list.some(
+            (r) =>
+              r.name.toLowerCase() === recordName.toLowerCase() &&
+              r.type === recordType &&
+              r.data.toLowerCase() === validated.data.toLowerCase()
+          )
+        ) {
+          res.status(409).json({ error: 'A matching DNS record already exists in this zone.' });
+          return;
+        }
+
+        const newRec: DnsRecordEntry = {
+          id: makeDnsRecordId(zoneName, recordName, recordType, validated.data),
+          zone: zoneName,
+          name: recordName,
+          fqdn: computeRecordFqdn(recordName, zoneName),
+          type: recordType,
+          data: validated.data,
+          ttl: 900,
+          flags: 'f0',
+          serial: 100,
+          isSystemRecord: isSystemDnsRecord(zoneName, recordName, recordType),
+          parsed: validated.parsed,
+        };
+        list.push(newRec);
+
+        if (createPtr && recordType === 'A') {
+          const match = findMatchingReverseZoneForIpv4(validated.data, sim.zones);
+          if (match) {
+            const ptrTarget = computeRecordFqdn(recordName, zoneName);
+            const ptrList = (sim.recordsByZone[match.zone] = sim.recordsByZone[match.zone] || []);
+            const exists = ptrList.some(
+              (r) =>
+                r.name.toLowerCase() === match.recordName.toLowerCase() &&
+                r.type === 'PTR' &&
+                r.data.toLowerCase() === ptrTarget.toLowerCase()
+            );
+            if (!exists) {
+              ptrList.push({
+                id: makeDnsRecordId(match.zone, match.recordName, 'PTR', ptrTarget),
+                zone: match.zone,
+                name: match.recordName,
+                fqdn: computeRecordFqdn(match.recordName, match.zone),
+                type: 'PTR',
+                data: ptrTarget,
+                ttl: 900,
+                flags: 'f0',
+                serial: 100,
+                isSystemRecord: false,
+                parsed: { target: ptrTarget },
+              });
+            }
+            ptrCreated = { zone: match.zone, name: match.recordName, target: ptrTarget };
+          } else {
+            ptrWarning = `No matching reverse lookup zone exists for ${validated.data}.`;
+          }
+        }
+        store.save();
+
+        store.appendAudit({
+          actor: req.auth!.username,
+          actorType: req.auth!.accountType,
+          category: 'dns',
+          summary: `Added DNS ${recordType} record "${recordName}" → "${validated.data}" in ${zoneName}${ptrCreated ? ` (+ PTR in ${ptrCreated.zone})` : ''}`,
+          command: `samba-tool dns add ${displayServer} ${zoneName} ${recordName} ${recordType} ${validated.data}`,
+          mode: system.mode,
+          exitCode: 0,
+          durationMs: Date.now() - started,
+          stdout: 'Record added successfully',
+          stderr: '',
+        });
+
+        res.status(201).json({ ok: true, record: newRec, ptrCreated, ptrWarning });
+        return;
+      }
+
+      const exec = await addLiveDnsRecord(
+        serverName,
+        zoneName,
+        recordName,
+        recordType,
+        validated.data,
+        creds
+      );
+
+      if (exec.exitCode === 0 && createPtr && recordType === 'A') {
+        const zonesRes = await listLiveDnsZones(serverName, creds);
+        if (zonesRes.ok) {
+          const match = findMatchingReverseZoneForIpv4(validated.data, zonesRes.zones);
+          if (match) {
+            const ptrTarget = computeRecordFqdn(recordName, zoneName);
+            const ptrExec = await addLiveDnsRecord(
+              serverName,
+              match.zone,
+              match.recordName,
+              'PTR',
+              ptrTarget,
+              creds
+            );
+            if (ptrExec.exitCode === 0) {
+              ptrCreated = { zone: match.zone, name: match.recordName, target: ptrTarget };
+            } else {
+              ptrWarning = formatDnsFriendlyError(
+                ptrExec.stderr,
+                `Record created, but PTR record could not be added in ${match.zone}.`
+              );
+            }
+          } else {
+            ptrWarning = `Record created, but no matching reverse lookup zone exists for ${validated.data}.`;
+          }
+        }
+      }
+
+      store.appendAudit({
+        actor: req.auth!.username,
+        actorType: req.auth!.accountType,
+        category: 'dns',
+        summary:
+          exec.exitCode === 0
+            ? `Added DNS ${recordType} record "${recordName}" → "${validated.data}" in ${zoneName}${ptrCreated ? ` (+ PTR in ${ptrCreated.zone})` : ''}`
+            : `Failed to add DNS ${recordType} record "${recordName}" in ${zoneName}`,
+        command: exec.command,
+        mode: system.mode,
+        exitCode: exec.exitCode,
+        durationMs: exec.durationMs,
+        stdout: exec.stdout.slice(0, 500),
+        stderr: exec.stderr.slice(0, 500),
+      });
+
+      if (exec.exitCode !== 0) {
+        res.status(502).json({
+          error: formatDnsFriendlyError(
+            exec.stderr,
+            `Failed to add ${recordType} record "${recordName}" in ${zoneName}.`
+          ),
+          command: exec.command,
+        });
+        return;
+      }
+
+      res.status(201).json({
+        ok: true,
+        record: {
+          id: makeDnsRecordId(zoneName, recordName, recordType, validated.data),
+          zone: zoneName,
+          name: recordName,
+          fqdn: computeRecordFqdn(recordName, zoneName),
+          type: recordType,
+          data: validated.data,
+          ttl: 900,
+          isSystemRecord: isSystemDnsRecord(zoneName, recordName, recordType),
+          parsed: validated.parsed,
+        },
+        ptrCreated,
+        ptrWarning,
+      });
+    } catch (err) {
+      sendError(res, err, 500);
+    }
+  }
+);
+
+app.put(
+  '/api/dns/zones/:zone/records',
+  requireAuth,
+  requireCapability('manageDomain'),
+  async (req: AuthedRequest, res) => {
+    try {
+      const system = await inspectSystemStatus();
+      if (system.role === 'standalone') {
+        res.status(400).json({ error: 'Domain DNS management is only available on Active Directory domains.' });
+        return;
+      }
+      const rawZone = String(req.params.zone || '').trim();
+      if (!isValidDnsZone(rawZone)) {
+        res.status(400).json({ error: 'Invalid DNS zone name.' });
+        return;
+      }
+      const zoneName = normalizeZoneName(rawZone);
+      const body = (req.body || {}) as Record<string, unknown>;
+      const rawName = String(body.name ?? '').trim();
+      const rawType = String(body.type ?? '').trim().toUpperCase();
+      const oldData = String(body.oldData ?? '').trim();
+
+      if (!isValidDnsRecordName(rawName)) {
+        res.status(400).json({ error: 'Invalid DNS record name.' });
+        return;
+      }
+      if (!isValidDnsRecordType(rawType)) {
+        res.status(400).json({ error: 'Unsupported DNS record type.' });
+        return;
+      }
+      if (!oldData) {
+        res.status(400).json({ error: 'Original record value (oldData) is required to update.' });
+        return;
+      }
+
+      const recordName = normalizeRecordName(rawName);
+      const recordType: DnsRecordType = rawType;
+      const oldValidated = validateAndFormatDnsData(recordType, { data: oldData });
+      const newValidated = validateAndFormatDnsData(recordType, {
+        data: typeof body.data === 'string' ? body.data : undefined,
+        ip: typeof body.ip === 'string' ? body.ip : undefined,
+        target: typeof body.target === 'string' ? body.target : undefined,
+        priority: body.priority !== undefined ? Number(body.priority) : undefined,
+        weight: body.weight !== undefined ? Number(body.weight) : undefined,
+        port: body.port !== undefined ? Number(body.port) : undefined,
+        text: typeof body.text === 'string' ? body.text : undefined,
+      });
+      if (!oldValidated.ok) {
+        res.status(400).json({ error: `Invalid original record value: ${oldValidated.error}` });
+        return;
+      }
+      if (!newValidated.ok) {
+        res.status(400).json({ error: newValidated.error });
+        return;
+      }
+
+      const creds = getDnsCredentialsFromRequest(req, system);
+      const serverName = await resolveDnsTargetServer(
+        system,
+        typeof body.server === 'string' ? body.server : undefined
+      );
+      const displayServer = serverName === '127.0.0.1' ? system.hostname || serverName : serverName;
+      const started = Date.now();
+
+      if (system.mode === 'simulator') {
+        const sim = ensureSimDnsData(store, system.realm, system.hostname);
+        const list = sim.recordsByZone[zoneName];
+        if (!list) {
+          res.status(404).json({ error: `DNS zone "${zoneName}" not found.` });
+          return;
+        }
+        const idx = list.findIndex(
+          (r) =>
+            r.name.toLowerCase() === recordName.toLowerCase() &&
+            r.type === recordType &&
+            r.data.toLowerCase() === oldValidated.data.toLowerCase()
+        );
+        if (idx < 0) {
+          res.status(404).json({ error: 'The original DNS record could not be found.' });
+          return;
+        }
+        const updated: DnsRecordEntry = {
+          ...list[idx],
+          id: makeDnsRecordId(zoneName, recordName, recordType, newValidated.data),
+          data: newValidated.data,
+          parsed: newValidated.parsed,
+          serial: (list[idx].serial ?? 1) + 1,
+        };
+        list[idx] = updated;
+        store.save();
+
+        store.appendAudit({
+          actor: req.auth!.username,
+          actorType: req.auth!.accountType,
+          category: 'dns',
+          summary: `Updated DNS ${recordType} record "${recordName}" in ${zoneName}: "${oldValidated.data}" → "${newValidated.data}"`,
+          command: `samba-tool dns update ${displayServer} ${zoneName} ${recordName} ${recordType} ${oldValidated.data} ${newValidated.data}`,
+          mode: system.mode,
+          exitCode: 0,
+          durationMs: Date.now() - started,
+          stdout: 'Record updated successfully',
+          stderr: '',
+        });
+        res.json({ ok: true, record: updated });
+        return;
+      }
+
+      const exec = await updateLiveDnsRecord(
+        serverName,
+        zoneName,
+        recordName,
+        recordType,
+        oldValidated.data,
+        newValidated.data,
+        creds
+      );
+
+      store.appendAudit({
+        actor: req.auth!.username,
+        actorType: req.auth!.accountType,
+        category: 'dns',
+        summary:
+          exec.exitCode === 0
+            ? `Updated DNS ${recordType} record "${recordName}" in ${zoneName}: "${oldValidated.data}" → "${newValidated.data}"`
+            : `Failed to update DNS ${recordType} record "${recordName}" in ${zoneName}`,
+        command: exec.command,
+        mode: system.mode,
+        exitCode: exec.exitCode,
+        durationMs: exec.durationMs,
+        stdout: exec.stdout.slice(0, 500),
+        stderr: exec.stderr.slice(0, 500),
+      });
+
+      if (exec.exitCode !== 0) {
+        res.status(502).json({
+          error: formatDnsFriendlyError(
+            exec.stderr,
+            `Failed to update ${recordType} record "${recordName}" in ${zoneName}.`
+          ),
+          command: exec.command,
+        });
+        return;
+      }
+
+      res.json({
+        ok: true,
+        record: {
+          id: makeDnsRecordId(zoneName, recordName, recordType, newValidated.data),
+          zone: zoneName,
+          name: recordName,
+          fqdn: computeRecordFqdn(recordName, zoneName),
+          type: recordType,
+          data: newValidated.data,
+          ttl: 900,
+          isSystemRecord: isSystemDnsRecord(zoneName, recordName, recordType),
+          parsed: newValidated.parsed,
+        },
+      });
+    } catch (err) {
+      sendError(res, err, 500);
+    }
+  }
+);
+
+app.delete(
+  '/api/dns/zones/:zone/records',
+  requireAuth,
+  requireCapability('manageDomain'),
+  async (req: AuthedRequest, res) => {
+    try {
+      const system = await inspectSystemStatus();
+      if (system.role === 'standalone') {
+        res.status(400).json({ error: 'Domain DNS management is only available on Active Directory domains.' });
+        return;
+      }
+      const rawZone = String(req.params.zone || '').trim();
+      if (!isValidDnsZone(rawZone)) {
+        res.status(400).json({ error: 'Invalid DNS zone name.' });
+        return;
+      }
+      const zoneName = normalizeZoneName(rawZone);
+      const body = (req.body || {}) as Record<string, unknown>;
+      const rawName = String(body.name ?? req.query.name ?? '').trim();
+      const rawType = String(body.type ?? req.query.type ?? '').trim().toUpperCase();
+      const rawData = String(body.data ?? req.query.data ?? '').trim();
+
+      if (!isValidDnsRecordName(rawName)) {
+        res.status(400).json({ error: 'Invalid DNS record name.' });
+        return;
+      }
+      if (!isValidDnsRecordType(rawType)) {
+        res.status(400).json({ error: 'Unsupported DNS record type.' });
+        return;
+      }
+      if (!rawData) {
+        res.status(400).json({ error: 'Record data is required to delete a specific DNS record.' });
+        return;
+      }
+
+      const recordName = normalizeRecordName(rawName);
+      const recordType: DnsRecordType = rawType;
+      const validated = validateAndFormatDnsData(recordType, { data: rawData });
+      if (!validated.ok) {
+        res.status(400).json({ error: validated.error });
+        return;
+      }
+
+      const creds = getDnsCredentialsFromRequest(req, system);
+      const serverName = await resolveDnsTargetServer(
+        system,
+        typeof body.server === 'string'
+          ? body.server
+          : typeof req.query.server === 'string'
+            ? req.query.server
+            : undefined
+      );
+      const displayServer = serverName === '127.0.0.1' ? system.hostname || serverName : serverName;
+      const started = Date.now();
+
+      if (system.mode === 'simulator') {
+        const sim = ensureSimDnsData(store, system.realm, system.hostname);
+        const list = sim.recordsByZone[zoneName];
+        if (!list) {
+          res.status(404).json({ error: `DNS zone "${zoneName}" not found.` });
+          return;
+        }
+        const idx = list.findIndex(
+          (r) =>
+            r.name.toLowerCase() === recordName.toLowerCase() &&
+            r.type === recordType &&
+            r.data.toLowerCase() === validated.data.toLowerCase()
+        );
+        if (idx < 0) {
+          res.status(404).json({ error: 'DNS record not found in this zone.' });
+          return;
+        }
+        list.splice(idx, 1);
+        store.save();
+
+        store.appendAudit({
+          actor: req.auth!.username,
+          actorType: req.auth!.accountType,
+          category: 'dns',
+          summary: `Deleted DNS ${recordType} record "${recordName}" → "${validated.data}" from ${zoneName}`,
+          command: `samba-tool dns delete ${displayServer} ${zoneName} ${recordName} ${recordType} ${validated.data}`,
+          mode: system.mode,
+          exitCode: 0,
+          durationMs: Date.now() - started,
+          stdout: 'Record deleted successfully',
+          stderr: '',
+        });
+        res.json({ ok: true });
+        return;
+      }
+
+      const exec = await deleteLiveDnsRecord(
+        serverName,
+        zoneName,
+        recordName,
+        recordType,
+        validated.data,
+        creds
+      );
+
+      store.appendAudit({
+        actor: req.auth!.username,
+        actorType: req.auth!.accountType,
+        category: 'dns',
+        summary:
+          exec.exitCode === 0
+            ? `Deleted DNS ${recordType} record "${recordName}" → "${validated.data}" from ${zoneName}`
+            : `Failed to delete DNS ${recordType} record "${recordName}" from ${zoneName}`,
+        command: exec.command,
+        mode: system.mode,
+        exitCode: exec.exitCode,
+        durationMs: exec.durationMs,
+        stdout: exec.stdout.slice(0, 500),
+        stderr: exec.stderr.slice(0, 500),
+      });
+
+      if (exec.exitCode !== 0) {
+        res.status(502).json({
+          error: formatDnsFriendlyError(
+            exec.stderr,
+            `Failed to delete ${recordType} record "${recordName}" from ${zoneName}.`
+          ),
+          command: exec.command,
+        });
+        return;
+      }
+
+      res.json({ ok: true });
+    } catch (err) {
       sendError(res, err, 500);
     }
   }

@@ -123,6 +123,8 @@ export function AuditLogView() {
           <option value="user">AD Users</option>
           <option value="group">AD Groups</option>
           <option value="ou">OU Tree</option>
+          <option value="dns">Domain DNS</option>
+          <option value="nextcloud">Nextcloud</option>
           <option value="rbac">UI Access Control</option>
           <option value="config">smb.conf</option>
           <option value="session">Sessions &amp; Locks</option>

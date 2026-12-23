@@ -222,6 +222,7 @@ export type AuditCategory =
   | 'sysvol'
   | 'peer'
   | 'nextcloud'
+  | 'dns'
   | 'system';
 
 export interface AuditEntry {
@@ -282,6 +283,7 @@ export type ViewId =
   | 'users'
   | 'groups'
   | 'ous'
+  | 'dns'
   | 'gpo'
   | 'policy'
   | 'access'
@@ -991,5 +993,65 @@ export interface NextcloudProgressEvent {
   ok?: boolean;
   error?: string;
 }
+
+export type DnsRecordType = 'A' | 'AAAA' | 'CNAME' | 'MX' | 'TXT' | 'SRV' | 'PTR' | 'NS';
+
+export interface DnsZoneInfo {
+  name: string;
+  zoneType: 'primary' | 'secondary' | 'stub' | 'forwarder';
+  isReverse: boolean;
+  isMsdcs: boolean;
+  adIntegrated?: boolean;
+  dynamicUpdate?: string;
+  version?: number;
+  recordCount?: number;
+}
+
+export interface DnsRecordParsed {
+  ip?: string;
+  target?: string;
+  priority?: number;
+  weight?: number;
+  port?: number;
+  text?: string;
+}
+
+export interface DnsRecordEntry {
+  id: string;
+  zone: string;
+  name: string;
+  fqdn: string;
+  type: DnsRecordType;
+  data: string;
+  ttl: number;
+  flags?: string;
+  serial?: number;
+  isSystemRecord: boolean;
+  parsed: DnsRecordParsed;
+}
+
+export interface DnsServerOverview {
+  serverName: string;
+  mode: ServerMode;
+  role: SambaRole;
+  realm: string | null;
+  dnsBackend: DnsBackend | null;
+  dnsForwarder: string | null;
+  zones: DnsZoneInfo[];
+  canManage: boolean;
+  usingMachineAuth: boolean;
+  commandPreview: string;
+  checkedAt: string;
+}
+
+export interface DnsZoneRecordsResponse {
+  serverName: string;
+  zone: string;
+  records: DnsRecordEntry[];
+  total: number;
+  checkedAt: string;
+  commandPreview: string;
+}
+
 
 
