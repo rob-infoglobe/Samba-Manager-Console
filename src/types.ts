@@ -1297,3 +1297,27 @@ export interface LocalSambaUser {
   flags: string;
 }
 
+export type SmbConfOptionScope = 'G' | 'S' | 'G/S';
+
+export interface SmbConfOptionDoc {
+  name: string;
+  normalizedName: string;
+  scope: SmbConfOptionScope;
+  anchorId: string;
+  url: string;
+  defaultValue: string | null;
+  examples: string[];
+  description: string;
+  paragraphs: string[];
+  synonymOf: string | null;
+  deprecated: boolean;
+  valueType: 'boolean' | 'integer' | 'enum' | 'string';
+  enumValues?: string[];
+}
+
+export interface SmbConfManpageCatalog {
+  sourceUrl: string;
+  fetchedAt: string;
+  count: number;
+  options: SmbConfOptionDoc[];
+}

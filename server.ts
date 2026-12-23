@@ -209,6 +209,7 @@ import {
   upsertShareInSmbConf,
   validateSmbConfLocally,
 } from './server/smbConf.ts';
+import { getManpageCatalog, refreshManpageCatalog } from './server/smbConfManpage.ts';
 import { createAuditEntry, StateStore } from './server/store.ts';
 import {
   assertValid,
@@ -3800,6 +3801,37 @@ app.delete('/api/access-rules/:id', requireAuth, requireCapability('manageAccess
 });
 
 // smb.conf Live Viewer & Syntax Validator
+app.get('/api/config/manpage', requireAuth, async (_req, res) => {
+  try {
+    const catalog = await getManpageCatalog();
+    res.json(catalog);
+  } catch (err) {
+    sendError(res, err, 502);
+  }
+});
+
+app.post('/api/config/manpage/refresh', requireAuth, requireCapability('editConfig'), async (req: AuthedRequest, res) => {
+  try {
+    const catalog = await refreshManpageCatalog();
+    store.appendAudit(
+      createAuditEntry({
+        actor: req.auth!.username,
+        actorType: req.auth!.accountType,
+        category: 'config',
+        summary: `Refreshed smb.conf(5) manpage catalog (${catalog.count} options)`,
+        command: `curl -fsSL ${catalog.sourceUrl}`,
+        mode: detectActiveMode().mode,
+        exitCode: 0,
+        durationMs: 0,
+        stdout: `Parsed ${catalog.count} options from ${catalog.sourceUrl}.`,
+      })
+    );
+    res.json(catalog);
+  } catch (err) {
+    sendError(res, err, 502);
+  }
+});
+
 app.get('/api/config', requireAuth, async (_req, res) => {
   const raw = getActiveSmbConf();
   const { mode } = detectActiveMode();
