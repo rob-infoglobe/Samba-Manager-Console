@@ -1055,5 +1055,46 @@ export interface DnsZoneRecordsResponse {
   commandPreview: string;
 }
 
+export interface DnsAutoUpdateSettings {
+  enabled: boolean;
+  intervalMinutes: number;
+  allNames: boolean;
+  tsigFallback: boolean;
+  preferSambaTool: boolean;
+}
 
+export interface DnsUpdateSummary {
+  updatesNeeded: number;
+  updatesSucceeded: number;
+  updatesFailed: number;
+  tsigErrorDetected: boolean;
+  fallbackUsed: boolean;
+}
 
+export interface DnsUpdateRunResult {
+  ok: boolean;
+  mode: ServerMode;
+  role: SambaRole;
+  command: string;
+  fallbackCommand?: string | null;
+  fallbackUsed: boolean;
+  tsigErrorDetected: boolean;
+  exitCode: number;
+  durationMs: number;
+  summary: string;
+  counts: DnsUpdateSummary;
+  stdout: string;
+  stderr: string;
+  ranAt: string;
+  trigger: 'manual' | 'scheduled';
+}
+
+export interface DnsAutoUpdateStatusResponse {
+  settings: DnsAutoUpdateSettings;
+  role: SambaRole;
+  mode: ServerMode;
+  running: boolean;
+  lastRun: DnsUpdateRunResult | null;
+  nextRunAt: string | null;
+  canManage: boolean;
+}

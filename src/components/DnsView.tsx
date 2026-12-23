@@ -9,13 +9,16 @@ import {
   Pencil,
   Plus,
   RefreshCw,
+  RotateCw,
   Trash2,
 } from 'lucide-react';
 import type {
   AuthUser,
+  DnsAutoUpdateStatusResponse,
   DnsRecordEntry,
   DnsRecordType,
   DnsServerOverview,
+  DnsUpdateRunResult,
   DnsZoneInfo,
   DnsZoneRecordsResponse,
   SystemStatus,
@@ -266,6 +269,32 @@ export function DnsView({
   const [deleteZoneTarget, setDeleteZoneTarget] = useState<DnsZoneInfo | null>(null);
   const [deletingZone, setDeletingZone] = useState(false);
 
+  // DNS auto-update drawer & schedule
+  const [updateStatus, setUpdateStatus] = useState<DnsAutoUpdateStatusResponse | null>(null);
+  const [updateDrawerOpen, setUpdateDrawerOpen] = useState(false);
+  const [updateEnabled, setUpdateEnabled] = useState(false);
+  const [updateIntervalMinutes, setUpdateIntervalMinutes] = useState(60);
+  const [updateAllNames, setUpdateAllNames] = useState(false);
+  const [updateTsigFallback, setUpdateTsigFallback] = useState(true);
+  const [updatePreferSambaTool, setUpdatePreferSambaTool] = useState(false);
+  const [runningUpdate, setRunningUpdate] = useState(false);
+  const [savingUpdateSettings, setSavingUpdateSettings] = useState(false);
+  const [updateError, setUpdateError] = useState<string | null>(null);
+
+  const loadUpdateStatus = useCallback(async () => {
+    try {
+      const data = await apiFetch<DnsAutoUpdateStatusResponse>('/api/dns/update');
+      setUpdateStatus(data);
+      setUpdateEnabled(data.settings.enabled);
+      setUpdateIntervalMinutes(data.settings.intervalMinutes);
+      setUpdateAllNames(data.settings.allNames);
+      setUpdateTsigFallback(data.settings.tsigFallback);
+      setUpdatePreferSambaTool(data.settings.preferSambaTool);
+    } catch {
+      // Non-fatal if peer server does not yet support auto-update
+    }
+  }, []);
+
   const loadZones = useCallback(async (preferredZone?: string) => {
     setLoadingZones(true);
     setError(null);
@@ -307,7 +336,8 @@ export function DnsView({
 
   useEffect(() => {
     void loadZones();
-  }, [loadZones, status.hostname, status.realm]);
+    void loadUpdateStatus();
+  }, [loadZones, loadUpdateStatus, status.hostname, status.realm]);
 
   useEffect(() => {
     if (selectedZone) {
@@ -601,6 +631,71 @@ export function DnsView({
     }
   };
 
+  const isMemberRole = (overview?.role || status.role) === 'member';
+  const updateCommandPreview = isMemberRole
+    ? 'net ads dns register -P'
+    : `samba_dnsupdate --verbose${updateAllNames ? ' --all-names' : ''}${updatePreferSambaTool ? ' --use-samba-tool' : ''}`;
+  const updateFallbackPreview =
+    !isMemberRole && !updatePreferSambaTool && updateTsigFallback
+      ? `samba_dnsupdate --verbose${updateAllNames ? ' --all-names' : ''} --use-samba-tool`
+      : null;
+
+  const handleSaveUpdateSettings = async () => {
+    setUpdateError(null);
+    setSavingUpdateSettings(true);
+    try {
+      const next = await apiFetch<DnsAutoUpdateStatusResponse>('/api/dns/update/settings', {
+        method: 'PUT',
+        body: JSON.stringify({
+          enabled: updateEnabled,
+          intervalMinutes: updateIntervalMinutes,
+          allNames: updateAllNames,
+          tsigFallback: updateTsigFallback,
+          preferSambaTool: updatePreferSambaTool,
+        }),
+      });
+      setUpdateStatus(next);
+      onNotify(
+        next.settings.enabled
+          ? `Saved automatic DNS updates (every ${next.settings.intervalMinutes} min).`
+          : 'Automatic DNS updates disabled.'
+      );
+    } catch (err) {
+      setUpdateError(err instanceof Error ? err.message : 'Unable to save DNS update settings.');
+    } finally {
+      setSavingUpdateSettings(false);
+    }
+  };
+
+  const handleRunDnsUpdate = async () => {
+    setUpdateError(null);
+    setRunningUpdate(true);
+    try {
+      const res = await apiFetch<{
+        result: DnsUpdateRunResult;
+        status: DnsAutoUpdateStatusResponse;
+      }>('/api/dns/update/run', {
+        method: 'POST',
+        body: JSON.stringify({
+          allNames: updateAllNames,
+          tsigFallback: updateTsigFallback,
+          preferSambaTool: updatePreferSambaTool,
+        }),
+      });
+      setUpdateStatus(res.status);
+      if (res.result.ok) {
+        onNotify(res.result.summary);
+        await Promise.all([loadZones(selectedZone), selectedZone ? loadRecords(selectedZone) : Promise.resolve()]);
+      } else {
+        setUpdateError(res.result.summary);
+      }
+    } catch (err) {
+      setUpdateError(err instanceof Error ? err.message : 'Unable to run DNS update.');
+    } finally {
+      setRunningUpdate(false);
+    }
+  };
+
   return (
     <div className="space-y-5">
       {/* Header */}
@@ -618,6 +713,20 @@ export function DnsView({
         </div>
 
         <div className="flex flex-wrap items-center gap-2 shrink-0">
+          {canManage ? (
+            <Button
+              variant="secondary"
+              size="sm"
+              onClick={() => {
+                setUpdateError(null);
+                setUpdateDrawerOpen(true);
+                void loadUpdateStatus();
+              }}
+            >
+              <RotateCw className={`h-3.5 w-3.5 ${runningUpdate ? 'animate-spin' : ''}`} />
+              DNS Update
+            </Button>
+          ) : null}
           {canManage ? (
             <Button
               variant="secondary"
@@ -669,6 +778,47 @@ export function DnsView({
         <NoticeBanner tone="info">
           Querying Samba DNS using the host machine account (<span className="font-mono">-P</span>). If creating or editing records returns access denied, sign in with an Active Directory account in <span className="font-medium">Domain Admins</span> or <span className="font-medium">DnsAdmins</span>.
         </NoticeBanner>
+      ) : null}
+
+      {updateStatus && (updateStatus.settings.enabled || updateStatus.lastRun) ? (
+        <div className="flex flex-wrap items-center justify-between gap-2 rounded-lg border border-[#E2E8F0] bg-[#F8FAFC] px-4 py-2.5 text-xs text-[#334155]">
+          <div className="flex flex-wrap items-center gap-x-3 gap-y-1">
+            <span className="font-medium text-[#0F172A]">
+              Auto-Update:{' '}
+              {updateStatus.settings.enabled
+                ? `Every ${updateStatus.settings.intervalMinutes} min`
+                : 'Manual only'}
+            </span>
+            {updateStatus.settings.tsigFallback && !isMemberRole ? (
+              <span className="text-[#64748B]">TSIG fallback enabled</span>
+            ) : null}
+            {updateStatus.lastRun ? (
+              <span
+                className={
+                  !updateStatus.lastRun.ok
+                    ? 'text-[#B91C1C]'
+                    : updateStatus.lastRun.fallbackUsed
+                      ? 'text-[#B45309]'
+                      : 'text-[#15803D]'
+                }
+              >
+                Last run {formatDateTime(updateStatus.lastRun.ranAt)} · {updateStatus.lastRun.summary}
+              </span>
+            ) : null}
+          </div>
+          {canManage ? (
+            <button
+              type="button"
+              onClick={() => {
+                setUpdateError(null);
+                setUpdateDrawerOpen(true);
+              }}
+              className="font-medium text-[#0066CC] hover:text-[#0052A3] cursor-pointer shrink-0"
+            >
+              Configure / Run
+            </button>
+          ) : null}
+        </div>
       ) : null}
 
       {/* Flat Summary Bar */}
@@ -1464,6 +1614,241 @@ export function DnsView({
             />
           </div>
         </form>
+      </Drawer>
+
+      {/* DNS Auto-Update Drawer */}
+      <Drawer
+        open={updateDrawerOpen}
+        onClose={() => setUpdateDrawerOpen(false)}
+        title="Samba DNS Auto-Update"
+        subtitle={
+          isMemberRole
+            ? 'Registers this member server A/AAAA record with Active Directory DNS.'
+            : 'Triggers samba_dnsupdate with automatic --use-samba-tool fallback on GSS-TSIG errors.'
+        }
+        widthClass="max-w-xl"
+        footer={
+          <div className="flex flex-wrap items-center justify-between gap-2">
+            <Button
+              variant="secondary"
+              size="sm"
+              onClick={() => setUpdateDrawerOpen(false)}
+              disabled={runningUpdate || savingUpdateSettings}
+            >
+              Close
+            </Button>
+            <div className="flex items-center gap-2">
+              <Button
+                variant="secondary"
+                size="sm"
+                onClick={() => void handleSaveUpdateSettings()}
+                disabled={savingUpdateSettings || runningUpdate}
+              >
+                {savingUpdateSettings ? 'Saving...' : 'Save Schedule'}
+              </Button>
+              <Button
+                variant="primary"
+                size="sm"
+                onClick={() => void handleRunDnsUpdate()}
+                disabled={runningUpdate}
+              >
+                <RotateCw className={`h-3.5 w-3.5 ${runningUpdate ? 'animate-spin' : ''}`} />
+                {runningUpdate ? 'Running...' : 'Run Update Now'}
+              </Button>
+            </div>
+          </div>
+        }
+      >
+        <div className="space-y-5">
+          {updateError ? (
+            <NoticeBanner tone="error" onDismiss={() => setUpdateError(null)}>
+              {updateError}
+            </NoticeBanner>
+          ) : null}
+
+          {/* Options */}
+          <div className="space-y-3">
+            <p className="text-xs font-semibold uppercase tracking-wider text-[#64748B]">
+              Update Method
+            </p>
+            {isMemberRole ? (
+              <p className="rounded-md border border-[#E2E8F0] bg-[#F8FAFC] px-3 py-2.5 text-xs text-[#334155]">
+                This host is joined as a domain member. Updates run{' '}
+                <span className="font-mono font-medium text-[#0F172A]">net ads dns register -P</span>{' '}
+                to refresh its host record on the domain controller.
+              </p>
+            ) : (
+              <div className="space-y-2.5 rounded-md border border-[#E2E8F0] bg-[#F8FAFC] p-3.5 text-xs text-[#334155]">
+                <label className="flex items-start gap-2.5 cursor-pointer">
+                  <input
+                    type="checkbox"
+                    checked={updateTsigFallback}
+                    disabled={updatePreferSambaTool}
+                    onChange={(e) => setUpdateTsigFallback(e.target.checked)}
+                    className="mt-0.5 rounded border-[#CBD5E1] accent-[#0066CC]"
+                  />
+                  <span>
+                    <span className="font-medium text-[#0F172A]">
+                      Automatic TSIG error fallback (<span className="font-mono">--use-samba-tool</span>)
+                    </span>
+                    <span className="block mt-0.5 text-[#64748B]">
+                      If GSS-TSIG dynamic updates fail (e.g. TSIG verify failure, BADKEY, or NOTAUTH), automatically retry using RPC via <span className="font-mono">samba-tool dns</span>.
+                    </span>
+                  </span>
+                </label>
+
+                <label className="flex items-start gap-2.5 cursor-pointer">
+                  <input
+                    type="checkbox"
+                    checked={updateAllNames}
+                    onChange={(e) => setUpdateAllNames(e.target.checked)}
+                    className="mt-0.5 rounded border-[#CBD5E1] accent-[#0066CC]"
+                  />
+                  <span>
+                    <span className="font-medium text-[#0F172A]">
+                      Check all AD names (<span className="font-mono">--all-names</span>)
+                    </span>
+                    <span className="block mt-0.5 text-[#64748B]">
+                      Verify every record in <span className="font-mono">dns_update_list</span>, useful after IP changes or joining a new DC.
+                    </span>
+                  </span>
+                </label>
+
+                <label className="flex items-start gap-2.5 cursor-pointer">
+                  <input
+                    type="checkbox"
+                    checked={updatePreferSambaTool}
+                    onChange={(e) => setUpdatePreferSambaTool(e.target.checked)}
+                    className="mt-0.5 rounded border-[#CBD5E1] accent-[#0066CC]"
+                  />
+                  <span>
+                    <span className="font-medium text-[#0F172A]">
+                      Always use <span className="font-mono">--use-samba-tool</span>
+                    </span>
+                    <span className="block mt-0.5 text-[#64748B]">
+                      Skip GSS-TSIG nsupdate completely and apply missing records directly via RPC.
+                    </span>
+                  </span>
+                </label>
+              </div>
+            )}
+
+            <div className="space-y-1.5">
+              <p className="text-[11px] font-medium text-[#64748B]">Primary Command</p>
+              <CommandPreview command={updateCommandPreview} />
+              {updateFallbackPreview ? (
+                <>
+                  <p className="text-[11px] font-medium text-[#64748B] pt-1">
+                    Automatic Fallback (if TSIG / nsupdate fails)
+                  </p>
+                  <CommandPreview command={updateFallbackPreview} />
+                </>
+              ) : null}
+            </div>
+          </div>
+
+          {/* Schedule */}
+          <div className="space-y-3 border-t border-[#E2E8F0] pt-4">
+            <p className="text-xs font-semibold uppercase tracking-wider text-[#64748B]">
+              Automatic Schedule
+            </p>
+            <div className="rounded-md border border-[#E2E8F0] bg-white p-3.5 space-y-3">
+              <label className="flex items-center justify-between gap-3 cursor-pointer text-xs">
+                <span className="font-medium text-[#0F172A]">
+                  Run DNS update automatically in the background
+                </span>
+                <input
+                  type="checkbox"
+                  checked={updateEnabled}
+                  onChange={(e) => setUpdateEnabled(e.target.checked)}
+                  className="rounded border-[#CBD5E1] accent-[#0066CC]"
+                />
+              </label>
+
+              <div className="grid grid-cols-1 sm:grid-cols-2 gap-3 items-center">
+                <Field label="Interval">
+                  <select
+                    value={updateIntervalMinutes}
+                    onChange={(e) => setUpdateIntervalMinutes(Number(e.target.value))}
+                    disabled={!updateEnabled}
+                    className={inputCls}
+                  >
+                    <option value={15}>Every 15 minutes</option>
+                    <option value={30}>Every 30 minutes</option>
+                    <option value={60}>Every hour</option>
+                    <option value={360}>Every 6 hours</option>
+                    <option value={1440}>Daily (24 hours)</option>
+                  </select>
+                </Field>
+                <div className="text-xs text-[#64748B] sm:pt-5">
+                  {updateStatus?.settings.enabled && updateStatus.nextRunAt ? (
+                    <span className="tabular-nums">
+                      Next run: <span className="text-[#0F172A]">{formatDateTime(updateStatus.nextRunAt)}</span>
+                    </span>
+                  ) : (
+                    <span>Schedule currently disabled</span>
+                  )}
+                </div>
+              </div>
+            </div>
+          </div>
+
+          {/* Last Run Output */}
+          {updateStatus?.lastRun ? (
+            <div className="space-y-2.5 border-t border-[#E2E8F0] pt-4">
+              <div className="flex items-center justify-between gap-2">
+                <p className="text-xs font-semibold uppercase tracking-wider text-[#64748B]">
+                  Last Run Result
+                </p>
+                <span className="text-[11px] text-[#64748B] tabular-nums">
+                  {formatDateTime(updateStatus.lastRun.ranAt)} · {updateStatus.lastRun.trigger} ·{' '}
+                  {updateStatus.lastRun.durationMs}ms
+                </span>
+              </div>
+
+              <div
+                className={`rounded-md border px-3 py-2 text-xs ${
+                  !updateStatus.lastRun.ok
+                    ? 'border-[#FECACA] bg-[#FEF2F2] text-[#991B1B]'
+                    : updateStatus.lastRun.fallbackUsed
+                      ? 'border-[#FDE68A] bg-[#FFFBEB] text-[#92400E]'
+                      : 'border-[#BBF7D0] bg-[#F0FDF4] text-[#166534]'
+                }`}
+              >
+                {updateStatus.lastRun.summary}
+              </div>
+
+              <div className="grid grid-cols-3 divide-x divide-[#E2E8F0] rounded-md border border-[#E2E8F0] bg-[#F8FAFC] text-center py-2">
+                <div>
+                  <p className="text-[11px] text-[#64748B]">Needed</p>
+                  <p className="font-mono text-sm font-semibold text-[#0F172A] tabular-nums">
+                    {updateStatus.lastRun.counts.updatesNeeded}
+                  </p>
+                </div>
+                <div>
+                  <p className="text-[11px] text-[#64748B]">Applied</p>
+                  <p className="font-mono text-sm font-semibold text-[#15803D] tabular-nums">
+                    {updateStatus.lastRun.counts.updatesSucceeded}
+                  </p>
+                </div>
+                <div>
+                  <p className="text-[11px] text-[#64748B]">Failed</p>
+                  <p className="font-mono text-sm font-semibold text-[#B91C1C] tabular-nums">
+                    {updateStatus.lastRun.counts.updatesFailed}
+                  </p>
+                </div>
+              </div>
+
+              {updateStatus.lastRun.stdout || updateStatus.lastRun.stderr ? (
+                <pre className="max-h-56 overflow-auto rounded-md border border-[#E2E8F0] bg-[#0F172A] p-3 font-mono text-[11px] leading-relaxed text-[#E2E8F0] whitespace-pre-wrap break-words">
+                  {[updateStatus.lastRun.stdout, updateStatus.lastRun.stderr]
+                    .filter(Boolean)
+                    .join('\n\n')}
+                </pre>
+              ) : null}
+            </div>
+          ) : null}
+        </div>
       </Drawer>
 
       {/* Delete Record Confirm Modal */}

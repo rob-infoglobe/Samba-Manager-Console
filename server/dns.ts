@@ -9,7 +9,10 @@ import type {
   DnsRecordEntry,
   DnsRecordParsed,
   DnsRecordType,
+  DnsUpdateRunResult,
+  DnsUpdateSummary,
   DnsZoneInfo,
+  SambaRole,
 } from '../src/types.ts';
 import { resolveBinary } from './cli.ts';
 import { formatCommandPreview } from './validation.ts';
@@ -884,5 +887,325 @@ export function ensureSimDnsData(
   return {
     zones: state.simDnsZones,
     recordsByZone: state.simDnsRecords,
+  };
+}
+
+const TSIG_ERROR_PATTERN =
+  /TSIG|GSSAPI|GSS-TSIG|tkey|BADKEY|BADSIG|NOTAUTH|REFUSED|dns_tkey|kinit|no credentials|update failed|failed nsupdate/i;
+
+export function isTsigOrDynamicUpdateError(output: string): boolean {
+  return TSIG_ERROR_PATTERN.test(output || '');
+}
+
+export function summarizeDnsUpdateOutput(
+  output: string,
+  fallbackUsed: boolean,
+  tsigErrorDetected: boolean
+): DnsUpdateSummary {
+  const text = output || '';
+  const needMatch = text.match(/(\d+)\s+DNS updates and\s+(\d+)\s+DNS deletes needed/i);
+  let updatesNeeded = 0;
+  if (needMatch) {
+    updatesNeeded = Number(needMatch[1]) + Number(needMatch[2]);
+  }
+  const failedMatch = text.match(/Failed update of\s+(\d+)\s+entries/i);
+  const updatesFailed = failedMatch ? Number(failedMatch[1]) : 0;
+
+  let updatesSucceeded = 0;
+  if (needMatch && !failedMatch) {
+    if (/No DNS updates needed/i.test(text)) {
+      updatesSucceeded = 0;
+    } else {
+      updatesSucceeded = updatesNeeded;
+    }
+  } else if (needMatch && failedMatch) {
+    updatesSucceeded = Math.max(0, updatesNeeded - updatesFailed);
+  } else {
+    const addedMatches = text.match(/Record added successfully|Successfully registered DNS/gi);
+    updatesSucceeded = addedMatches ? addedMatches.length : 0;
+  }
+
+  return {
+    updatesNeeded,
+    updatesSucceeded,
+    updatesFailed,
+    tsigErrorDetected,
+    fallbackUsed,
+  };
+}
+
+function truncateLog(text: string, maxChars = 16000): string {
+  const s = (text || '').trim();
+  if (s.length <= maxChars) return s;
+  return `${s.slice(0, maxChars)}\n... (output truncated)`;
+}
+
+async function execAllowlistedDnsUpdateBinary(
+  binaryName: 'samba_dnsupdate' | 'net',
+  args: string[],
+  timeoutMs = 60000
+): Promise<DnsExecResult> {
+  const binPath = resolveBinary(binaryName);
+  const command = formatCommandPreview(binaryName, args);
+  const started = Date.now();
+  if (!binPath) {
+    return {
+      exitCode: 127,
+      stdout: '',
+      stderr: `Binary "${binaryName}" not found on host.`,
+      durationMs: Date.now() - started,
+      command,
+    };
+  }
+  try {
+    const result = await execFileAsync(binPath, args, {
+      shell: false,
+      timeout: timeoutMs,
+      maxBuffer: 4 * 1024 * 1024,
+      env: { ...process.env, LC_ALL: 'C', LANG: 'C' },
+    });
+    return {
+      exitCode: 0,
+      stdout: String(result.stdout || ''),
+      stderr: String(result.stderr || ''),
+      durationMs: Date.now() - started,
+      command,
+    };
+  } catch (err: unknown) {
+    const e = err as { code?: number; stdout?: string; stderr?: string; message?: string };
+    return {
+      exitCode: typeof e.code === 'number' ? e.code : 1,
+      stdout: String(e.stdout || ''),
+      stderr: String(e.stderr || e.message || `${binaryName} failed`),
+      durationMs: Date.now() - started,
+      command,
+    };
+  }
+}
+
+export async function runLiveSambaDnsUpdate(options: {
+  role: SambaRole;
+  allNames: boolean;
+  tsigFallback: boolean;
+  preferSambaTool: boolean;
+  trigger: 'manual' | 'scheduled';
+}): Promise<DnsUpdateRunResult> {
+  const ranAt = new Date().toISOString();
+  const started = Date.now();
+
+  if (options.role === 'member') {
+    const exec = await execAllowlistedDnsUpdateBinary('net', ['ads', 'dns', 'register', '-P']);
+    const combined = `${exec.stdout}\n${exec.stderr}`;
+    const tsigErrorDetected = exec.exitCode !== 0 && isTsigOrDynamicUpdateError(combined);
+    const counts = summarizeDnsUpdateOutput(combined, false, tsigErrorDetected);
+    const ok = exec.exitCode === 0;
+    const summary = ok
+      ? 'Member server DNS record registered with the AD domain controller.'
+      : tsigErrorDetected
+        ? 'DNS registration failed due to a TSIG/Kerberos authentication error.'
+        : 'Member server DNS registration failed.';
+    return {
+      ok,
+      mode: 'live',
+      role: options.role,
+      command: exec.command,
+      fallbackCommand: null,
+      fallbackUsed: false,
+      tsigErrorDetected,
+      exitCode: exec.exitCode,
+      durationMs: Date.now() - started,
+      summary,
+      counts,
+      stdout: truncateLog(exec.stdout),
+      stderr: truncateLog(exec.stderr),
+      ranAt,
+      trigger: options.trigger,
+    };
+  }
+
+  const primaryArgs = ['--verbose'];
+  if (options.allNames) primaryArgs.push('--all-names');
+  if (options.preferSambaTool) primaryArgs.push('--use-samba-tool');
+
+  const primaryExec = await execAllowlistedDnsUpdateBinary('samba_dnsupdate', primaryArgs);
+  const primaryCombined = `${primaryExec.stdout}\n${primaryExec.stderr}`;
+  const tsigErrorDetected = isTsigOrDynamicUpdateError(primaryCombined);
+  const shouldFallback =
+    !options.preferSambaTool &&
+    options.tsigFallback &&
+    primaryExec.exitCode !== 127 &&
+    (tsigErrorDetected || primaryExec.exitCode !== 0);
+
+  if (!shouldFallback) {
+    const counts = summarizeDnsUpdateOutput(primaryCombined, false, tsigErrorDetected);
+    const ok = primaryExec.exitCode === 0 && counts.updatesFailed === 0;
+    const summary = ok
+      ? /No DNS updates needed/i.test(primaryCombined)
+        ? 'All Active Directory DNS records are already up to date.'
+        : counts.updatesNeeded > 0
+          ? `Applied ${counts.updatesSucceeded} of ${counts.updatesNeeded} DNS update(s) successfully.`
+          : 'Samba DNS update completed successfully.'
+      : tsigErrorDetected
+        ? 'DNS update encountered a TSIG/GSSAPI error. Enable fallback to --use-samba-tool or run it directly.'
+        : `Samba DNS update finished with exit code ${primaryExec.exitCode}.`;
+    return {
+      ok,
+      mode: 'live',
+      role: options.role,
+      command: primaryExec.command,
+      fallbackCommand: null,
+      fallbackUsed: false,
+      tsigErrorDetected,
+      exitCode: primaryExec.exitCode,
+      durationMs: Date.now() - started,
+      summary,
+      counts,
+      stdout: truncateLog(primaryExec.stdout),
+      stderr: truncateLog(primaryExec.stderr),
+      ranAt,
+      trigger: options.trigger,
+    };
+  }
+
+  // Automatic fallback to --use-samba-tool (RPC) after TSIG/dynamic update failure
+  const fallbackArgs = ['--verbose'];
+  if (options.allNames) fallbackArgs.push('--all-names');
+  fallbackArgs.push('--use-samba-tool');
+
+  const fallbackExec = await execAllowlistedDnsUpdateBinary('samba_dnsupdate', fallbackArgs);
+  const fallbackCombined = `${fallbackExec.stdout}\n${fallbackExec.stderr}`;
+  const fallbackCounts = summarizeDnsUpdateOutput(fallbackCombined, true, tsigErrorDetected);
+  const ok = fallbackExec.exitCode === 0 && fallbackCounts.updatesFailed === 0;
+
+  const combinedStdout = [
+    '=== Primary attempt (GSS-TSIG) ===',
+    primaryExec.stdout.trim() || '(no stdout)',
+    '',
+    '=== Automatic fallback (--use-samba-tool) ===',
+    fallbackExec.stdout.trim() || '(no stdout)',
+  ].join('\n');
+
+  const combinedStderr = [
+    primaryExec.stderr.trim() ? `[Primary] ${primaryExec.stderr.trim()}` : '',
+    fallbackExec.stderr.trim() ? `[Fallback] ${fallbackExec.stderr.trim()}` : '',
+  ]
+    .filter(Boolean)
+    .join('\n');
+
+  const summary = ok
+    ? tsigErrorDetected
+      ? 'TSIG error detected — recovered automatically via --use-samba-tool.'
+      : 'Primary DNS update failed — recovered automatically via --use-samba-tool.'
+    : 'Both primary DNS update and --use-samba-tool fallback reported errors.';
+
+  return {
+    ok,
+    mode: 'live',
+    role: options.role,
+    command: primaryExec.command,
+    fallbackCommand: fallbackExec.command,
+    fallbackUsed: true,
+    tsigErrorDetected,
+    exitCode: fallbackExec.exitCode,
+    durationMs: Date.now() - started,
+    summary,
+    counts: fallbackCounts,
+    stdout: truncateLog(combinedStdout),
+    stderr: truncateLog(combinedStderr),
+    ranAt,
+    trigger: options.trigger,
+  };
+}
+
+export function runSimulatedDnsUpdate(options: {
+  role: SambaRole;
+  hostname: string;
+  realm: string | null;
+  allNames: boolean;
+  tsigFallback: boolean;
+  preferSambaTool: boolean;
+  trigger: 'manual' | 'scheduled';
+}): DnsUpdateRunResult {
+  const ranAt = new Date().toISOString();
+  const domain = normalizeZoneName(options.realm || 'corp.example.com');
+  const host = (options.hostname || 'dc1').split('.')[0].toLowerCase();
+
+  if (options.role === 'member') {
+    const command = 'net ads dns register -P';
+    return {
+      ok: true,
+      mode: 'simulator',
+      role: options.role,
+      command,
+      fallbackCommand: null,
+      fallbackUsed: false,
+      tsigErrorDetected: false,
+      exitCode: 0,
+      durationMs: 145,
+      summary: `Registered ${host}.${domain} in AD DNS (simulator).`,
+      counts: {
+        updatesNeeded: 1,
+        updatesSucceeded: 1,
+        updatesFailed: 0,
+        tsigErrorDetected: false,
+        fallbackUsed: false,
+      },
+      stdout: `Successfully registered DNS name ${host}.${domain}`,
+      stderr: '',
+      ranAt,
+      trigger: options.trigger,
+    };
+  }
+
+  const primaryArgs = ['--verbose'];
+  if (options.allNames) primaryArgs.push('--all-names');
+  if (options.preferSambaTool) primaryArgs.push('--use-samba-tool');
+  const command = `samba_dnsupdate ${primaryArgs.join(' ')}`;
+  const simulateTsigRecovery = !options.preferSambaTool && options.tsigFallback;
+  const fallbackCommand = simulateTsigRecovery
+    ? `samba_dnsupdate --verbose${options.allNames ? ' --all-names' : ''} --use-samba-tool`
+    : null;
+
+  return {
+    ok: true,
+    mode: 'simulator',
+    role: options.role,
+    command,
+    fallbackCommand,
+    fallbackUsed: simulateTsigRecovery,
+    tsigErrorDetected: simulateTsigRecovery,
+    exitCode: 0,
+    durationMs: simulateTsigRecovery ? 620 : 340,
+    summary: simulateTsigRecovery
+      ? 'TSIG error detected — recovered automatically via --use-samba-tool (simulator).'
+      : 'All Active Directory DNS records are up to date (simulator).',
+    counts: {
+      updatesNeeded: options.allNames ? 18 : 2,
+      updatesSucceeded: options.allNames ? 18 : 2,
+      updatesFailed: 0,
+      tsigErrorDetected: simulateTsigRecovery,
+      fallbackUsed: simulateTsigRecovery,
+    },
+    stdout: simulateTsigRecovery
+      ? [
+          '=== Primary attempt (GSS-TSIG) ===',
+          'IPs: [\'192.168.44.10\']',
+          `2 DNS updates and 0 DNS deletes needed for ${domain}`,
+          'update (nsupdate): A ' + `${host}.${domain} 192.168.44.10`,
+          'TSIG error with server: tsig verify failure',
+          'Failed nsupdate: 2',
+          '',
+          '=== Automatic fallback (--use-samba-tool) ===',
+          'Calling samba_dnsupdate with --use-samba-tool',
+          `Successfully verified SRV and A records for ${host}.${domain}.`,
+        ].join('\n')
+      : [
+          `IPs: ['192.168.44.10']`,
+          `No DNS updates needed for ${domain}`,
+          `Verified ${host}.${domain} and _msdcs.${domain} records.`,
+        ].join('\n'),
+    stderr: simulateTsigRecovery ? '[Primary] ; TSIG error with server: tsig verify failure' : '',
+    ranAt,
+    trigger: options.trigger,
   };
 }

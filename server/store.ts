@@ -8,8 +8,10 @@ import type {
   AdUser,
   AuditCategory,
   AuditEntry,
+  DnsAutoUpdateSettings,
   DnsBackend,
   DnsRecordEntry,
+  DnsUpdateRunResult,
   DnsZoneInfo,
   GpoObject,
   GpoSettingsDocument,
@@ -93,6 +95,10 @@ export interface PersistedState {
     autoCheck: boolean;
     repoUrl: string;
     branch: string;
+  };
+  dnsAutoUpdate?: {
+    settings: DnsAutoUpdateSettings;
+    lastRun?: DnsUpdateRunResult | null;
   };
 }
 

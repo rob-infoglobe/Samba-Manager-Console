@@ -31,6 +31,12 @@ export interface ExecResult {
 
 const KNOWN_BIN_PATHS: Record<string, string[]> = {
   'samba-tool': ['/usr/bin/samba-tool', '/usr/local/bin/samba-tool', '/usr/sbin/samba-tool'],
+  samba_dnsupdate: [
+    '/usr/sbin/samba_dnsupdate',
+    '/usr/local/sbin/samba_dnsupdate',
+    '/usr/bin/samba_dnsupdate',
+    '/usr/local/bin/samba_dnsupdate',
+  ],
   testparm: ['/usr/bin/testparm', '/usr/local/bin/testparm'],
   net: ['/usr/bin/net', '/usr/local/bin/net'],
   smbstatus: ['/usr/bin/smbstatus', '/usr/local/bin/smbstatus'],

@@ -47,9 +47,12 @@ import type {
   FsBrowseEntry,
   FsBrowseResponse,
   AppUpdateSettings,
+  DnsAutoUpdateSettings,
+  DnsAutoUpdateStatusResponse,
   DnsRecordEntry,
   DnsRecordType,
   DnsServerOverview,
+  DnsUpdateRunResult,
   DnsZoneInfo,
   DnsZoneRecordsResponse,
   NextcloudProgressEvent,
@@ -100,6 +103,8 @@ import {
   normalizeRecordName,
   normalizeZoneName,
   queryLiveDnsRecords,
+  runLiveSambaDnsUpdate,
+  runSimulatedDnsUpdate,
   updateLiveDnsRecord,
   validateAndFormatDnsData,
   type DnsToolCredentials,
@@ -9855,6 +9860,280 @@ app.delete(
       }
 
       res.json({ ok: true });
+    } catch (err) {
+      sendError(res, err, 500);
+    }
+  }
+);
+
+// ---------------- DNS Auto-Update (samba_dnsupdate / net ads dns register) ----------------
+
+const DEFAULT_DNS_AUTO_UPDATE_SETTINGS: DnsAutoUpdateSettings = {
+  enabled: false,
+  intervalMinutes: 60,
+  allNames: false,
+  tsigFallback: true,
+  preferSambaTool: false,
+};
+
+let dnsAutoUpdateRunning = false;
+let dnsAutoUpdateNextRunAt: string | null = null;
+
+function resolveDnsAutoUpdateSettings(): DnsAutoUpdateSettings {
+  const saved = store.get().dnsAutoUpdate?.settings;
+  if (!saved || typeof saved !== 'object') {
+    return { ...DEFAULT_DNS_AUTO_UPDATE_SETTINGS };
+  }
+  const rawInterval = Number(saved.intervalMinutes);
+  const intervalMinutes = Number.isFinite(rawInterval)
+    ? Math.max(5, Math.min(1440, Math.round(rawInterval)))
+    : DEFAULT_DNS_AUTO_UPDATE_SETTINGS.intervalMinutes;
+  return {
+    enabled: Boolean(saved.enabled),
+    intervalMinutes,
+    allNames: Boolean(saved.allNames),
+    tsigFallback: saved.tsigFallback !== false,
+    preferSambaTool: Boolean(saved.preferSambaTool),
+  };
+}
+
+function scheduleNextDnsAutoUpdate(settings: DnsAutoUpdateSettings, baseTimeMs = Date.now()): void {
+  if (!settings.enabled) {
+    dnsAutoUpdateNextRunAt = null;
+    return;
+  }
+  dnsAutoUpdateNextRunAt = new Date(baseTimeMs + settings.intervalMinutes * 60_000).toISOString();
+}
+
+function buildDnsAutoUpdateStatus(
+  system: SystemStatus,
+  user: AuthUser
+): DnsAutoUpdateStatusResponse {
+  const settings = resolveDnsAutoUpdateSettings();
+  const lastRun = store.get().dnsAutoUpdate?.lastRun ?? null;
+  return {
+    settings,
+    role: system.role,
+    mode: system.mode,
+    running: dnsAutoUpdateRunning,
+    lastRun,
+    nextRunAt: settings.enabled ? dnsAutoUpdateNextRunAt : null,
+    canManage: canManageDns(user),
+  };
+}
+
+async function executeDnsAutoUpdate(params: {
+  trigger: 'manual' | 'scheduled';
+  actor: string;
+  actorType: 'unix' | 'ad' | 'system';
+  overrides?: Partial<Pick<DnsAutoUpdateSettings, 'allNames' | 'tsigFallback' | 'preferSambaTool'>>;
+}): Promise<DnsUpdateRunResult> {
+  const settings = resolveDnsAutoUpdateSettings();
+  const allNames =
+    params.overrides?.allNames !== undefined ? Boolean(params.overrides.allNames) : settings.allNames;
+  const tsigFallback =
+    params.overrides?.tsigFallback !== undefined
+      ? Boolean(params.overrides.tsigFallback)
+      : settings.tsigFallback;
+  const preferSambaTool =
+    params.overrides?.preferSambaTool !== undefined
+      ? Boolean(params.overrides.preferSambaTool)
+      : settings.preferSambaTool;
+
+  dnsAutoUpdateRunning = true;
+  try {
+    const system = await inspectSystemStatus();
+    if (system.role === 'standalone') {
+      throw new Error('Domain DNS updates are only available on Active Directory domains.');
+    }
+
+    const result =
+      system.mode === 'simulator'
+        ? runSimulatedDnsUpdate({
+            role: system.role,
+            hostname: system.hostname,
+            realm: system.realm,
+            allNames,
+            tsigFallback,
+            preferSambaTool,
+            trigger: params.trigger,
+          })
+        : await runLiveSambaDnsUpdate({
+            role: system.role,
+            allNames,
+            tsigFallback,
+            preferSambaTool,
+            trigger: params.trigger,
+          });
+
+    const state = store.get();
+    state.dnsAutoUpdate = {
+      settings,
+      lastRun: result,
+    };
+    store.save();
+
+    if (settings.enabled) {
+      scheduleNextDnsAutoUpdate(settings);
+    }
+
+    const triggerLabel = params.trigger === 'scheduled' ? 'Scheduled' : 'Manual';
+    store.appendAudit({
+      actor: params.actor,
+      actorType: params.actorType,
+      category: 'dns',
+      summary: `${triggerLabel} DNS update: ${result.summary}`,
+      command: result.fallbackCommand ? `${result.command} -> ${result.fallbackCommand}` : result.command,
+      mode: result.mode,
+      exitCode: result.exitCode,
+      durationMs: result.durationMs,
+      stdout: result.stdout.slice(0, 1000),
+      stderr: result.stderr.slice(0, 500),
+    });
+
+    return result;
+  } finally {
+    dnsAutoUpdateRunning = false;
+  }
+}
+
+// Initialize schedule on server boot
+{
+  const initialDnsSettings = resolveDnsAutoUpdateSettings();
+  if (initialDnsSettings.enabled) {
+    const lastRanMs = store.get().dnsAutoUpdate?.lastRun?.ranAt
+      ? Date.parse(store.get().dnsAutoUpdate!.lastRun!.ranAt)
+      : Date.now();
+    const baseMs = Number.isFinite(lastRanMs) ? lastRanMs : Date.now();
+    const dueMs = baseMs + initialDnsSettings.intervalMinutes * 60_000;
+    dnsAutoUpdateNextRunAt = new Date(Math.max(dueMs, Date.now() + 60_000)).toISOString();
+  }
+  const dnsScheduler = setInterval(() => {
+    void (async () => {
+      try {
+        if (dnsAutoUpdateRunning) return;
+        const settings = resolveDnsAutoUpdateSettings();
+        if (!settings.enabled || !dnsAutoUpdateNextRunAt) return;
+        if (Date.now() < Date.parse(dnsAutoUpdateNextRunAt)) return;
+        const system = await inspectSystemStatus();
+        if (system.role === 'standalone') return;
+        await executeDnsAutoUpdate({
+          trigger: 'scheduled',
+          actor: 'scheduler',
+          actorType: 'system',
+        });
+      } catch {
+        // reschedule on unexpected error
+        const settings = resolveDnsAutoUpdateSettings();
+        scheduleNextDnsAutoUpdate(settings);
+      }
+    })();
+  }, 60_000);
+  if (typeof dnsScheduler.unref === 'function') {
+    dnsScheduler.unref();
+  }
+}
+
+app.get('/api/dns/update', requireAuth, async (req: AuthedRequest, res) => {
+  try {
+    const system = await inspectSystemStatus();
+    if (system.role === 'standalone') {
+      res.status(400).json({ error: 'Domain DNS management is only available on Active Directory domains.' });
+      return;
+    }
+    res.json(buildDnsAutoUpdateStatus(system, req.auth!));
+  } catch (err) {
+    sendError(res, err, 500);
+  }
+});
+
+app.put(
+  '/api/dns/update/settings',
+  requireAuth,
+  requireCapability('manageDomain'),
+  async (req: AuthedRequest, res) => {
+    try {
+      const system = await inspectSystemStatus();
+      if (system.role === 'standalone') {
+        res.status(400).json({ error: 'Domain DNS management is only available on Active Directory domains.' });
+        return;
+      }
+      const body = (req.body || {}) as Record<string, unknown>;
+      const rawInterval = Number(body.intervalMinutes ?? 60);
+      if (!Number.isFinite(rawInterval) || rawInterval < 5 || rawInterval > 1440) {
+        res.status(400).json({ error: 'Update interval must be between 5 and 1440 minutes.' });
+        return;
+      }
+      const nextSettings: DnsAutoUpdateSettings = {
+        enabled: Boolean(body.enabled),
+        intervalMinutes: Math.round(rawInterval),
+        allNames: Boolean(body.allNames),
+        tsigFallback: body.tsigFallback !== false,
+        preferSambaTool: Boolean(body.preferSambaTool),
+      };
+      const state = store.get();
+      state.dnsAutoUpdate = {
+        settings: nextSettings,
+        lastRun: state.dnsAutoUpdate?.lastRun ?? null,
+      };
+      store.save();
+      scheduleNextDnsAutoUpdate(nextSettings);
+
+      store.appendAudit({
+        actor: req.auth!.username,
+        actorType: req.auth!.accountType,
+        category: 'dns',
+        summary: nextSettings.enabled
+          ? `Enabled automatic DNS updates every ${nextSettings.intervalMinutes} min (TSIG fallback ${nextSettings.tsigFallback ? 'on' : 'off'})`
+          : 'Disabled automatic DNS updates',
+        command: 'internal dns-auto-update config',
+        mode: system.mode,
+        exitCode: 0,
+        durationMs: 0,
+        stdout: JSON.stringify(nextSettings),
+        stderr: '',
+      });
+
+      res.json(buildDnsAutoUpdateStatus(system, req.auth!));
+    } catch (err) {
+      sendError(res, err, 500);
+    }
+  }
+);
+
+app.post(
+  '/api/dns/update/run',
+  requireAuth,
+  requireCapability('manageDomain'),
+  async (req: AuthedRequest, res) => {
+    try {
+      const system = await inspectSystemStatus();
+      if (system.role === 'standalone') {
+        res.status(400).json({ error: 'Domain DNS management is only available on Active Directory domains.' });
+        return;
+      }
+      if (dnsAutoUpdateRunning) {
+        res.status(409).json({ error: 'A DNS update is already running. Please wait for it to finish.' });
+        return;
+      }
+      const body = (req.body || {}) as Record<string, unknown>;
+      const overrides: Partial<
+        Pick<DnsAutoUpdateSettings, 'allNames' | 'tsigFallback' | 'preferSambaTool'>
+      > = {};
+      if (typeof body.allNames === 'boolean') overrides.allNames = body.allNames;
+      if (typeof body.tsigFallback === 'boolean') overrides.tsigFallback = body.tsigFallback;
+      if (typeof body.preferSambaTool === 'boolean') overrides.preferSambaTool = body.preferSambaTool;
+
+      const result = await executeDnsAutoUpdate({
+        trigger: 'manual',
+        actor: req.auth!.username,
+        actorType: req.auth!.accountType,
+        overrides,
+      });
+      res.json({
+        result,
+        status: buildDnsAutoUpdateStatus(system, req.auth!),
+      });
     } catch (err) {
       sendError(res, err, 500);
     }
