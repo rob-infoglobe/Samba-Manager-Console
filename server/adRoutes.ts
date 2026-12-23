@@ -17,6 +17,8 @@ import type { DnsToolCredentials } from './dns.ts';
 import {
   BACKUPS_DIR,
   buildSimFsmoRoles,
+  cleanSambaError,
+  compareDomainLevels,
   ensureSimBackups,
   ensureSimComputers,
   ensureSimLocalUsers,
@@ -1607,13 +1609,18 @@ export function registerAdOpsRoutes(deps: AdRoutesDeps): void {
     try {
       const system = await inspectSystemStatus();
       if (system.mode === 'simulator') {
-        const sim = store.get().simDomainLevel || { domainLevel: '2008_R2', forestLevel: '2008_R2' };
+        const sim = store.get().simDomainLevel || {
+          domainLevel: '2008_R2',
+          forestLevel: '2008_R2',
+          lowestDcLevel: '2016',
+        };
         res.json({
           mode: system.mode,
           role: system.role,
           realm: system.realm,
           domainLevel: sim.domainLevel,
           forestLevel: sim.forestLevel,
+          lowestDcLevel: sim.lowestDcLevel || sim.domainLevel,
           availableLevels: AVAILABLE_LEVELS,
         });
         return;
@@ -1630,13 +1637,17 @@ export function registerAdOpsRoutes(deps: AdRoutesDeps): void {
         return;
       }
       const exec = await runSambaToolAuth(['domain', 'level', 'show'], null, { appendAuth: false });
-      const parsed = exec.exitCode === 0 ? parseDomainLevelOutput(exec.stdout) : { domainLevel: 'Unknown', forestLevel: 'Unknown' };
+      const parsed =
+        exec.exitCode === 0
+          ? parseDomainLevelOutput(exec.stdout)
+          : { domainLevel: 'Unknown', forestLevel: 'Unknown', lowestDcLevel: 'Unknown' };
       res.json({
         mode: system.mode,
         role: system.role,
         realm: system.realm,
         domainLevel: parsed.domainLevel,
         forestLevel: parsed.forestLevel,
+        lowestDcLevel: parsed.lowestDcLevel,
         availableLevels: AVAILABLE_LEVELS,
         rawOutput: exec.stdout.trim(),
       });
@@ -1660,7 +1671,24 @@ export function registerAdOpsRoutes(deps: AdRoutesDeps): void {
         return;
       }
       if (system.mode === 'simulator') {
-        store.get().simDomainLevel = { domainLevel, forestLevel: forestLevel || domainLevel };
+        const current = store.get().simDomainLevel || {
+          domainLevel: '2008_R2',
+          forestLevel: '2008_R2',
+          lowestDcLevel: '2016',
+        };
+        const lowest = current.lowestDcLevel || current.domainLevel;
+        const cmp = compareDomainLevels(domainLevel, lowest);
+        if (cmp !== null && cmp > 0) {
+          res.status(400).json({
+            error: `Cannot raise domain level to ${domainLevel} because the lowest DC functional level is ${lowest}. Update "ad dc functional level = ${domainLevel}" in smb.conf and restart Samba on every DC first.`,
+          });
+          return;
+        }
+        store.get().simDomainLevel = {
+          domainLevel,
+          forestLevel: forestLevel || domainLevel,
+          lowestDcLevel: lowest,
+        };
         store.save();
         res.json({ ok: true, domainLevel, forestLevel: forestLevel || domainLevel });
         return;
@@ -1669,7 +1697,14 @@ export function registerAdOpsRoutes(deps: AdRoutesDeps): void {
       if (forestLevel) args.push(`--forest-level=${forestLevel}`);
       const exec = await runSambaToolAuth(args, null, { appendAuth: false });
       if (exec.exitCode !== 0) {
-        res.status(502).json({ error: exec.stderr || 'Failed to raise functional level.' });
+        const cleaned = cleanSambaError(exec.stderr || exec.stdout, 'Failed to raise functional level.');
+        if (/lowest function level of a dc/i.test(cleaned)) {
+          res.status(409).json({
+            error: `${cleaned} Set "ad dc functional level = ${domainLevel}" under [global] in smb.conf and restart Samba on every Domain Controller first (and run schema upgrade / functionalprep on the FSMO holder if moving from 2008_R2 to 2012+/2016).`,
+          });
+          return;
+        }
+        res.status(502).json({ error: cleaned });
         return;
       }
       res.json({ ok: true, domainLevel, forestLevel: forestLevel || domainLevel });

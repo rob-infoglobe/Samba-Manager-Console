@@ -1282,6 +1282,7 @@ export interface DomainLifecycleInfo {
   realm: string | null;
   domainLevel: string;
   forestLevel: string;
+  lowestDcLevel?: string;
   availableLevels: string[];
   rawOutput?: string;
 }

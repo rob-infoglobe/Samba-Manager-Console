@@ -118,7 +118,7 @@ export interface PersistedState {
   simDelegations?: Record<string, DelegationAccountInfo>;
   simBackups?: DomainBackupRecord[];
   simLocalUsers?: LocalSambaUser[];
-  simDomainLevel?: { domainLevel: string; forestLevel: string };
+  simDomainLevel?: { domainLevel: string; forestLevel: string; lowestDcLevel?: string };
 }
 
 const DATA_DIR = path.resolve(process.cwd(), 'data');

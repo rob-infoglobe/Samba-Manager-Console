@@ -438,33 +438,54 @@ export function DomainSecurityView({
 
       {tab === 'lifecycle' && lifecycle && (
         <div className="rounded-lg border border-[#E2E8F0] bg-white p-5 space-y-4 text-xs">
-          <div className="grid grid-cols-1 sm:grid-cols-2 gap-4">
+          <div className={`grid grid-cols-1 gap-4 ${lifecycle.lowestDcLevel ? 'sm:grid-cols-3' : 'sm:grid-cols-2'}`}>
             <div className="rounded-md border border-[#E2E8F0] bg-[#F8FAFC] p-3.5">
               <p className="text-[#64748B]">Domain Functional Level</p>
-              <p className="mt-1 font-mono text-base font-semibold text-[#0F172A]">{lifecycle.domainLevel}</p>
+              <p className="mt-1 font-mono text-base font-semibold text-[#0F172A] tabular-nums">{lifecycle.domainLevel}</p>
             </div>
             <div className="rounded-md border border-[#E2E8F0] bg-[#F8FAFC] p-3.5">
               <p className="text-[#64748B]">Forest Functional Level</p>
-              <p className="mt-1 font-mono text-base font-semibold text-[#0F172A]">{lifecycle.forestLevel}</p>
+              <p className="mt-1 font-mono text-base font-semibold text-[#0F172A] tabular-nums">{lifecycle.forestLevel}</p>
             </div>
+            {lifecycle.lowestDcLevel ? (
+              <div className="rounded-md border border-[#E2E8F0] bg-[#F8FAFC] p-3.5">
+                <p className="text-[#64748B]">Lowest DC Functional Level</p>
+                <p className="mt-1 font-mono text-base font-semibold text-[#0F172A] tabular-nums">{lifecycle.lowestDcLevel}</p>
+              </div>
+            ) : null}
           </div>
 
-          {canManage && lifecycle.role === 'ad_dc' ? (
-            <div className="flex flex-wrap items-end gap-3 border-t border-[#E2E8F0] pt-4">
-              <Field label="Raise Functional Level To">
-                <select value={targetLevel} onChange={(e) => setTargetLevel(e.target.value)} className={inputCls}>
-                  {lifecycle.availableLevels.map((lvl) => (
-                    <option key={lvl} value={lvl}>
-                      {lvl}
-                    </option>
-                  ))}
-                </select>
-              </Field>
-              <Button variant="danger" size="sm" onClick={() => setConfirmRaise(true)}>
-                Raise Level
-              </Button>
-            </div>
-          ) : null}
+          {canManage && lifecycle.role === 'ad_dc' ? (() => {
+            const rank: Record<string, number> = { '2008_R2': 4, '2012': 5, '2012_R2': 6, '2016': 7 };
+            const lowestRank = lifecycle.lowestDcLevel ? rank[lifecycle.lowestDcLevel] : undefined;
+            const targetRank = rank[targetLevel];
+            const blockedByDc = lowestRank !== undefined && targetRank !== undefined && targetRank > lowestRank;
+            return (
+              <div className="space-y-3 border-t border-[#E2E8F0] pt-4">
+                {blockedByDc ? (
+                  <NoticeBanner tone="warning">
+                    Lowest DC level is currently <span className="font-mono font-semibold">{lifecycle.lowestDcLevel}</span>. Before raising to{' '}
+                    <span className="font-mono font-semibold">{targetLevel}</span>, set{' '}
+                    <span className="font-mono">ad dc functional level = {targetLevel}</span> in <span className="font-mono">smb.conf</span> and restart Samba on every Domain Controller (and ensure schema upgrade and functionalprep are complete on the FSMO holder).
+                  </NoticeBanner>
+                ) : null}
+                <div className="flex flex-wrap items-end gap-3">
+                  <Field label="Raise Functional Level To">
+                    <select value={targetLevel} onChange={(e) => setTargetLevel(e.target.value)} className={inputCls}>
+                      {lifecycle.availableLevels.map((lvl) => (
+                        <option key={lvl} value={lvl}>
+                          {lvl}
+                        </option>
+                      ))}
+                    </select>
+                  </Field>
+                  <Button variant="danger" size="sm" onClick={() => setConfirmRaise(true)}>
+                    Raise Level
+                  </Button>
+                </div>
+              </div>
+            );
+          })() : null}
 
           {canManage && lifecycle.role === 'member' ? (
             <div className="flex items-center justify-between gap-3 border-t border-[#E2E8F0] pt-4">

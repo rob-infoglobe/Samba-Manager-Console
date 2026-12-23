@@ -456,9 +456,38 @@ export function parseDelegationOutput(account: string, stdout: string): Delegati
   return { account, anyService, anyProtocol, services, rawOutput: stdout.trim() };
 }
 
-export function parseDomainLevelOutput(stdout: string): { domainLevel: string; forestLevel: string } {
+const DOMAIN_LEVEL_RANK: Record<string, number> = {
+  '2008_R2': 4,
+  '2012': 5,
+  '2012_R2': 6,
+  '2016': 7,
+};
+
+export function compareDomainLevels(a: string, b: string): number | null {
+  const ra = DOMAIN_LEVEL_RANK[a];
+  const rb = DOMAIN_LEVEL_RANK[b];
+  if (ra === undefined || rb === undefined) return null;
+  return ra - rb;
+}
+
+export function cleanSambaError(raw: string, fallback = 'Command failed.'): string {
+  const cleanedLines = String(raw || '')
+    .split(/\r?\n/)
+    .map((line) => line.trim())
+    .filter(Boolean)
+    .map((line) => line.replace(/^\{"timestamp"\s*:\s*.*?\}\s*(?=ERROR:|WARNING:|INFO:|$)/i, '').trim())
+    .filter((line) => line && !/^\{"timestamp"\s*:\s*.*"dsdbTransaction"/i.test(line));
+  return cleanedLines.join(' ').trim() || fallback;
+}
+
+export function parseDomainLevelOutput(stdout: string): {
+  domainLevel: string;
+  forestLevel: string;
+  lowestDcLevel: string;
+} {
   const dMatch = stdout.match(/Domain function level:\s*\(?([A-Za-z0-9_ ()]+?)\)?$/im);
   const fMatch = stdout.match(/Forest function level:\s*\(?([A-Za-z0-9_ ()]+?)\)?$/im);
+  const lMatch = stdout.match(/Lowest function level of a DC:\s*\(?([A-Za-z0-9_ ()]+?)\)?$/im);
   const norm = (raw: string | undefined) => {
     const s = (raw || '').toUpperCase();
     if (s.includes('2016')) return '2016';
@@ -470,6 +499,7 @@ export function parseDomainLevelOutput(stdout: string): { domainLevel: string; f
   return {
     domainLevel: norm(dMatch?.[1]),
     forestLevel: norm(fMatch?.[1]),
+    lowestDcLevel: lMatch?.[1] ? norm(lMatch[1]) : 'Unknown',
   };
 }
 
