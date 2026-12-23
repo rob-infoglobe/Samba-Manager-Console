@@ -173,6 +173,7 @@ export function AccessControlView({ onNotify }: { onNotify: (msg: string) => voi
 
   const capLabels: Array<{ key: keyof CapabilitySet; label: string; desc: string }> = [
     { key: 'manageShares', label: 'Manage SMB shares & ACLs', desc: 'Create, edit, and delete shares.' },
+    { key: 'managePrinters', label: 'Manage printers & drivers', desc: 'Configure CUPS queues, install drivers in [print$], and set print privileges.' },
     { key: 'manageUsers', label: 'Manage AD users', desc: 'Create/edit users, reset passwords, move OUs.' },
     { key: 'manageGroups', label: 'Manage AD groups', desc: 'Edit group scopes and member rosters.' },
     { key: 'manageOus', label: 'Manage OU tree', desc: 'Create and remove organizational units.' },
@@ -415,7 +416,7 @@ export function AccessControlView({ onNotify }: { onNotify: (msg: string) => voi
               {capLabels.map((cap) => (
                 <ToggleSwitch
                   key={cap.key}
-                  checked={editing.capabilities[cap.key]}
+                  checked={Boolean(editing.capabilities[cap.key])}
                   onChange={(v) =>
                     setEditing({
                       ...editing,

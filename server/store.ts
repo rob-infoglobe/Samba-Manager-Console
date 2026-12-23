@@ -31,6 +31,7 @@ import type {
   SambaRole,
   ServiceStatus,
   SmbConfRevision,
+  SimPrintState,
   SmbLock,
   SmbShare,
   SmbSession,
@@ -119,6 +120,7 @@ export interface PersistedState {
   simBackups?: DomainBackupRecord[];
   simLocalUsers?: LocalSambaUser[];
   simDomainLevel?: { domainLevel: string; forestLevel: string; lowestDcLevel?: string };
+  simPrinting?: SimPrintState;
 }
 
 const DATA_DIR = path.resolve(process.cwd(), 'data');

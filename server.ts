@@ -111,6 +111,7 @@ import {
 } from './server/dns.ts';
 import { recordSmbConfRevision } from './server/adOps.ts';
 import { registerAdOpsRoutes } from './server/adRoutes.ts';
+import { registerPrintingRoutes } from './server/printingRoutes.ts';
 import {
   DEFAULT_GITHUB_REF,
   DEFAULT_GITHUB_URL,
@@ -10207,6 +10208,38 @@ registerAdOpsRoutes({
       return { ok: false, error: err instanceof Error ? err.message : 'Failed to write smb.conf' };
     }
   },
+});
+
+registerPrintingRoutes({
+  app,
+  store,
+  requireAuth,
+  requireCapability,
+  inspectSystemStatus,
+  getActiveSmbConf,
+  getDnsCredentialsFromRequest: (req, system) =>
+    getDnsCredentialsFromRequest(req as unknown as AuthedRequest, system),
+  applySmbConfUpdate: async (newContent, actor) => {
+    try {
+      const validation =
+        detectActiveMode().mode === 'live'
+          ? await validateWithLiveTestparm(newContent)
+          : validateSmbConfLocally(newContent);
+      if (!validation.valid) {
+        return {
+          ok: false,
+          error: validation.issues.find((i) => i.level === 'error')?.message || 'Configuration failed testparm validation.',
+        };
+      }
+      writeSmbConfSafely(newContent);
+      recordSmbConfRevision(store, newContent, actor, 'Configured CUPS + [print$] printing stanzas');
+      store.save();
+      return { ok: true };
+    } catch (err) {
+      return { ok: false, error: err instanceof Error ? err.message : 'Failed to write smb.conf' };
+    }
+  },
+  sendError,
 });
 
 function resolveUpdateSettings(): AppUpdateSettings {

@@ -59,6 +59,20 @@ const KNOWN_BIN_PATHS: Record<string, string[]> = {
   pdbedit: ['/usr/bin/pdbedit', '/usr/local/bin/pdbedit', '/usr/sbin/pdbedit'],
   timedatectl: ['/usr/bin/timedatectl', '/bin/timedatectl'],
   chronyc: ['/usr/bin/chronyc', '/usr/local/bin/chronyc'],
+  lpstat: ['/usr/bin/lpstat', '/usr/local/bin/lpstat'],
+  lpadmin: ['/usr/sbin/lpadmin', '/usr/local/sbin/lpadmin', '/usr/bin/lpadmin'],
+  lp: ['/usr/bin/lp', '/usr/local/bin/lp'],
+  lpq: ['/usr/bin/lpq', '/usr/local/bin/lpq'],
+  lprm: ['/usr/bin/lprm', '/usr/local/bin/lprm'],
+  cupsenable: ['/usr/sbin/cupsenable', '/usr/bin/cupsenable'],
+  cupsdisable: ['/usr/sbin/cupsdisable', '/usr/bin/cupsdisable'],
+  cupsaccept: ['/usr/sbin/cupsaccept', '/usr/bin/cupsaccept'],
+  cupsreject: ['/usr/sbin/cupsreject', '/usr/bin/cupsreject'],
+  rpcclient: ['/usr/bin/rpcclient', '/usr/local/bin/rpcclient'],
+  'apt-get': ['/usr/bin/apt-get'],
+  dnf: ['/usr/bin/dnf'],
+  yum: ['/usr/bin/yum'],
+  zypper: ['/usr/bin/zypper'],
 };
 
 export function resolveBinary(name: string): string | null {

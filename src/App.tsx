@@ -33,6 +33,7 @@ import { NextcloudView } from './components/NextcloudView.tsx';
 import { UsersView } from './components/UsersView.tsx';
 import { LocalUsersView } from './components/LocalUsersView.tsx';
 import { GroupsView } from './components/GroupsView.tsx';
+import { PrintersView } from './components/PrintersView.tsx';
 import { OuTreeView } from './components/OuTreeView.tsx';
 import { ComputersView } from './components/ComputersView.tsx';
 import { DnsView } from './components/DnsView.tsx';
@@ -55,6 +56,7 @@ const VALID_VIEWS: ReadonlySet<ViewId> = new Set<ViewId>([
   'overview',
   'domain',
   'shares',
+  'printers',
   'nextcloud',
   'users',
   'local_users',
@@ -586,6 +588,8 @@ export default function App() {
             onOpenNextcloudSettings={openNextcloudSettings}
             onNotify={showToast}
           />
+        ) : activeView === 'printers' ? (
+          <PrintersView status={status} user={user} onNotify={showToast} />
         ) : activeView === 'users' && isDomainActive ? (
           <UsersView user={user} baseDn={status.baseDn} onNotify={showToast} />
         ) : activeView === 'local_users' && status.role === 'standalone' ? (

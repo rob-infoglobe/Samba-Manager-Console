@@ -16,6 +16,7 @@ export interface CapabilitySet {
   manageSessions: boolean;
   viewAudit: boolean;
   manageAccessControl: boolean;
+  managePrinters?: boolean;
 }
 
 export interface ServiceStatus {
@@ -279,6 +280,7 @@ export type ViewId =
   | 'overview'
   | 'domain'
   | 'shares'
+  | 'printers'
   | 'nextcloud'
   | 'users'
   | 'local_users'
@@ -1321,3 +1323,140 @@ export interface SmbConfManpageCatalog {
   count: number;
   options: SmbConfOptionDoc[];
 }
+
+export interface CupsInstallStatus {
+  installed: boolean;
+  running: boolean;
+  enabled: boolean;
+  packageManager: 'apt-get' | 'dnf' | 'yum' | 'zypper' | 'unknown';
+  missingPackages: string[];
+  installCommand: string;
+  canAutoInstall: boolean;
+}
+
+export interface DiscoveredTcpPrinter {
+  host: string;
+  port: 9100 | 631 | 515;
+  protocol: 'socket' | 'ipp' | 'lpd';
+  suggestedUri: string;
+  latencyMs: number;
+  reachable: boolean;
+}
+
+export interface PrintQueue {
+  name: string;
+  description: string;
+  location: string;
+  deviceUri: string;
+  mode: 'raw' | 'ppd';
+  enabled: boolean;
+  acceptingJobs: boolean;
+  shared: boolean;
+  publishInAd: boolean;
+  state: 'idle' | 'printing' | 'stopped';
+  stateReason: string;
+  boundDriver: string | null;
+  activeJobs: number;
+}
+
+export interface PrintJob {
+  id: string;
+  printer: string;
+  owner: string;
+  title: string;
+  sizeBytes: number;
+  submittedAt: string;
+  status: 'queued' | 'printing' | 'held';
+}
+
+export interface WindowsPrintDriver {
+  name: string;
+  architecture: 'Windows x64' | 'Windows NT x86' | 'Windows ARM64';
+  version: 'v3' | 'v4';
+  environment: string;
+  driverFile: string;
+  configFile: string;
+  dataFile: string;
+  helpFile?: string;
+  assignedQueues: string[];
+}
+
+export interface ParsedInfModel {
+  name: string;
+  installSection: string;
+  driverFile: string;
+  configFile: string;
+  dataFile: string;
+  helpFile: string;
+  dependentFiles: string[];
+}
+
+export interface ParsedInfDriver {
+  infFile: string;
+  manufacturer: string;
+  classType: string;
+  architecture: 'Windows x64' | 'Windows NT x86' | 'Windows ARM64' | 'Unknown';
+  version: 'v3' | 'v4';
+  models: ParsedInfModel[];
+  referencedFiles: string[];
+  warnings: string[];
+}
+
+export interface StagedDriverPackage {
+  id: string;
+  infFile: string;
+  manufacturer: string;
+  architecture: 'Windows x64' | 'Windows NT x86' | 'Windows ARM64' | 'Unknown';
+  version: 'v3' | 'v4';
+  stagedDir: string;
+  fileCount: number;
+  totalBytes: number;
+  files: string[];
+  models: ParsedInfModel[];
+  warnings: string[];
+  stagedAt: string;
+  registeredModels: string[];
+}
+
+export interface PrintPrivilegeEntry {
+  account: string;
+  privilege: string;
+}
+
+export interface PrintReadinessCheck {
+  id: string;
+  label: string;
+  status: 'ok' | 'warning' | 'error';
+  detail: string;
+  fixHint?: string;
+}
+
+export interface PrintReadinessReport {
+  mode: ServerMode;
+  role: SambaRole;
+  serverHostname: string;
+  realm: string | null;
+  cups: CupsInstallStatus;
+  sambaPrintingMode: string | null;
+  hasPrintersSection: boolean;
+  hasPrintDollarSection: boolean;
+  printDollarPath: string;
+  spoolPath: string;
+  directoriesReady: boolean;
+  privileges: PrintPrivilegeEntry[];
+  checks: PrintReadinessCheck[];
+  recommendedSmbConfSnippet: string;
+}
+
+export interface SimPrintState {
+  cupsInstalled: boolean;
+  cupsRunning: boolean;
+  cupsEnabled: boolean;
+  directoriesReady: boolean;
+  queues: PrintQueue[];
+  jobs: PrintJob[];
+  drivers: WindowsPrintDriver[];
+  stagedPackages: StagedDriverPackage[];
+  privileges: string[];
+}
+

@@ -17,6 +17,7 @@ import {
   Menu,
   Monitor,
   Network,
+  Printer,
   RefreshCw,
   ScrollText,
   Server,
@@ -41,6 +42,7 @@ const VIEW_TITLES: Record<ViewId, string> = {
   overview: 'Overview',
   domain: 'Domain & Role Setup',
   shares: 'Shares & Permissions',
+  printers: 'Printers & Drivers',
   nextcloud: 'Nextcloud Share Sync',
   users: 'AD Users',
   local_users: 'Local Samba Users',
@@ -103,6 +105,7 @@ export function AppShell({
     { id: 'overview', label: 'Overview', icon: LayoutDashboard, section: 'core', visible: true },
     { id: 'domain', label: 'Domain Setup', icon: Globe, section: 'core', visible: isRoot || user.capabilities.manageDomain },
     { id: 'shares', label: 'Shares', icon: HardDrive, section: 'core', visible: true },
+    { id: 'printers', label: 'Printers', icon: Printer, section: 'core', visible: true },
     { id: 'nextcloud', label: 'Nextcloud', icon: Cloud, section: 'core', visible: nextcloudCount > 0 },
     { id: 'users', label: 'AD Users', icon: Users, section: 'directory', visible: isDomainActive },
     {
