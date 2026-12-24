@@ -40,6 +40,8 @@ function computeSimpleDiff(before: string, after: string) {
   return rows;
 }
 
+let cachedManpageCatalog: SmbConfManpageCatalog | null = null;
+
 export function ConfigView({
   user,
   onStatusRefresh,
@@ -61,7 +63,7 @@ export function ConfigView({
   const [error, setError] = useState<string | null>(null);
 
   // Manpage catalog state
-  const [manpage, setManpage] = useState<SmbConfManpageCatalog | null>(null);
+  const [manpage, setManpage] = useState<SmbConfManpageCatalog | null>(() => cachedManpageCatalog);
   const [manpageBusy, setManpageBusy] = useState(false);
   const [selectedSection, setSelectedSection] = useState('global');
   const [selectedOptionKey, setSelectedOptionKey] = useState<string | null>(null);
@@ -76,13 +78,18 @@ export function ConfigView({
     try {
       const [res, cat] = await Promise.all([
         apiFetch<{ path: string; raw: string; validation: ConfigValidationResult }>('/api/config'),
-        apiFetch<SmbConfManpageCatalog>('/api/config/manpage').catch(() => null),
+        cachedManpageCatalog
+          ? Promise.resolve(cachedManpageCatalog)
+          : apiFetch<SmbConfManpageCatalog>('/api/config/manpage').catch(() => null),
       ]);
       setConfigPath(res.path);
       setOriginal(res.raw);
       setDraft(res.raw);
       setValidation(res.validation);
-      if (cat) setManpage(cat);
+      if (cat) {
+        cachedManpageCatalog = cat;
+        setManpage(cat);
+      }
     } catch (err) {
       setError(err instanceof Error ? err.message : 'Unable to load smb.conf.');
     } finally {
@@ -147,7 +154,10 @@ export function ConfigView({
   }, [selectedOptionKey, activeSection, optionMap]);
 
   const dirty = draft !== original;
-  const diffRows = useMemo(() => computeSimpleDiff(original, draft), [original, draft]);
+  const diffRows = useMemo(
+    () => (viewMode === 'diff' ? computeSimpleDiff(original, draft) : []),
+    [original, draft, viewMode]
+  );
 
   const handleValidate = async () => {
     setBusy(true);
@@ -205,6 +215,7 @@ export function ConfigView({
     setError(null);
     try {
       const cat = await apiFetch<SmbConfManpageCatalog>('/api/config/manpage/refresh', { method: 'POST' });
+      cachedManpageCatalog = cat;
       setManpage(cat);
       onNotify(`Updated manpage catalog (${cat.count} options from samba.org)`);
     } catch (err) {

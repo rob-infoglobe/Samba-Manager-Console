@@ -75,19 +75,40 @@ const KNOWN_BIN_PATHS: Record<string, string[]> = {
   zypper: ['/usr/bin/zypper'],
 };
 
+const BINARY_CACHE_TTL_MS = 60_000;
+const binaryPathCache = new Map<string, { path: string | null; expiresAt: number }>();
+let binaryProbeCache: { smbConfPath: string; probe: BinaryProbe; expiresAt: number } | null = null;
+
+export function clearBinaryProbeCache(): void {
+  binaryPathCache.clear();
+  binaryProbeCache = null;
+}
+
 export function resolveBinary(name: string): string | null {
+  const now = Date.now();
+  const cached = binaryPathCache.get(name);
+  if (cached && cached.expiresAt > now) {
+    return cached.path;
+  }
   const candidates = KNOWN_BIN_PATHS[name] || [];
+  let found: string | null = null;
   for (const candidate of candidates) {
     if (fs.existsSync(candidate)) {
-      return candidate;
+      found = candidate;
+      break;
     }
   }
-  return null;
+  binaryPathCache.set(name, { path: found, expiresAt: now + BINARY_CACHE_TTL_MS });
+  return found;
 }
 
 export function probeHostBinaries(smbConfPath: string): BinaryProbe {
+  const now = Date.now();
+  if (binaryProbeCache && binaryProbeCache.smbConfPath === smbConfPath && binaryProbeCache.expiresAt > now) {
+    return binaryProbeCache.probe;
+  }
   const isRootProcess = typeof process.getuid === 'function' ? process.getuid() === 0 : false;
-  return {
+  const probe: BinaryProbe = {
     sambaTool: resolveBinary('samba-tool') !== null,
     testparm: resolveBinary('testparm') !== null,
     net: resolveBinary('net') !== null,
@@ -97,6 +118,8 @@ export function probeHostBinaries(smbConfPath: string): BinaryProbe {
     smbConfPath,
     isRootProcess,
   };
+  binaryProbeCache = { smbConfPath, probe, expiresAt: now + BINARY_CACHE_TTL_MS };
+  return probe;
 }
 
 export async function runSafeCommand(

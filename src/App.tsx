@@ -3,7 +3,7 @@
  * SPDX-License-Identifier: Apache-2.0
  */
 
-import { useCallback, useEffect, useRef, useState } from 'react';
+import { lazy, Suspense, useCallback, useEffect, useRef, useState } from 'react';
 import type {
   AppUpdateCheckResult,
   AppUpdateSettings,
@@ -27,28 +27,30 @@ import {
 import { AppShell } from './components/AppShell.tsx';
 import { LoginView } from './components/LoginView.tsx';
 import { OverviewView } from './components/OverviewView.tsx';
-import { DomainSetupView } from './components/DomainSetupView.tsx';
-import { SharesView } from './components/SharesView.tsx';
-import { NextcloudView } from './components/NextcloudView.tsx';
-import { UsersView } from './components/UsersView.tsx';
-import { LocalUsersView } from './components/LocalUsersView.tsx';
-import { GroupsView } from './components/GroupsView.tsx';
-import { PrintersView } from './components/PrintersView.tsx';
-import { OuTreeView } from './components/OuTreeView.tsx';
-import { ComputersView } from './components/ComputersView.tsx';
-import { DnsView } from './components/DnsView.tsx';
-import { DcHealthView } from './components/DcHealthView.tsx';
-import { DomainSecurityView } from './components/DomainSecurityView.tsx';
-import { GroupPolicyView } from './components/GroupPolicyView.tsx';
-import { PolicySysvolView } from './components/PolicySysvolView.tsx';
-import { AccessControlView } from './components/AccessControlView.tsx';
-import { ConfigView } from './components/ConfigView.tsx';
-import { SessionsView } from './components/SessionsView.tsx';
-import { AuditLogView } from './components/AuditLogView.tsx';
-import { SettingsView, type PeerWithSession } from './components/SettingsView.tsx';
+import type { PeerWithSession } from './components/SettingsView.tsx';
 import { ChangePasswordModal } from './components/ChangePasswordModal.tsx';
 import { PeerAuthModal } from './components/PeerAuthModal.tsx';
 import { NoticeBanner } from './components/UiPrimitives.tsx';
+
+const DomainSetupView = lazy(() => import('./components/DomainSetupView.tsx').then((m) => ({ default: m.DomainSetupView })));
+const SharesView = lazy(() => import('./components/SharesView.tsx').then((m) => ({ default: m.SharesView })));
+const NextcloudView = lazy(() => import('./components/NextcloudView.tsx').then((m) => ({ default: m.NextcloudView })));
+const UsersView = lazy(() => import('./components/UsersView.tsx').then((m) => ({ default: m.UsersView })));
+const LocalUsersView = lazy(() => import('./components/LocalUsersView.tsx').then((m) => ({ default: m.LocalUsersView })));
+const GroupsView = lazy(() => import('./components/GroupsView.tsx').then((m) => ({ default: m.GroupsView })));
+const PrintersView = lazy(() => import('./components/PrintersView.tsx').then((m) => ({ default: m.PrintersView })));
+const OuTreeView = lazy(() => import('./components/OuTreeView.tsx').then((m) => ({ default: m.OuTreeView })));
+const ComputersView = lazy(() => import('./components/ComputersView.tsx').then((m) => ({ default: m.ComputersView })));
+const DnsView = lazy(() => import('./components/DnsView.tsx').then((m) => ({ default: m.DnsView })));
+const DcHealthView = lazy(() => import('./components/DcHealthView.tsx').then((m) => ({ default: m.DcHealthView })));
+const DomainSecurityView = lazy(() => import('./components/DomainSecurityView.tsx').then((m) => ({ default: m.DomainSecurityView })));
+const GroupPolicyView = lazy(() => import('./components/GroupPolicyView.tsx').then((m) => ({ default: m.GroupPolicyView })));
+const PolicySysvolView = lazy(() => import('./components/PolicySysvolView.tsx').then((m) => ({ default: m.PolicySysvolView })));
+const AccessControlView = lazy(() => import('./components/AccessControlView.tsx').then((m) => ({ default: m.AccessControlView })));
+const ConfigView = lazy(() => import('./components/ConfigView.tsx').then((m) => ({ default: m.ConfigView })));
+const SessionsView = lazy(() => import('./components/SessionsView.tsx').then((m) => ({ default: m.SessionsView })));
+const AuditLogView = lazy(() => import('./components/AuditLogView.tsx').then((m) => ({ default: m.AuditLogView })));
+const SettingsView = lazy(() => import('./components/SettingsView.tsx').then((m) => ({ default: m.SettingsView })));
 
 const APP_TITLE_BASE = 'Samba & AD Console';
 
@@ -558,6 +560,13 @@ export default function App() {
           </div>
         ) : null}
 
+        <Suspense
+          fallback={
+            <div className="rounded-lg border border-[#E2E8F0] bg-white p-8 text-sm text-[#64748B]">
+              Loading view...
+            </div>
+          }
+        >
         {activeView === 'overview' && overview ? (
           <OverviewView data={overview} user={user} onNavigate={navigateView} />
         ) : activeView === 'domain' && (user.role === 'root' || user.capabilities.manageDomain) ? (
@@ -657,6 +666,7 @@ export default function App() {
             Loading workspace...
           </div>
         )}
+        </Suspense>
       </AppShell>
 
       <ChangePasswordModal

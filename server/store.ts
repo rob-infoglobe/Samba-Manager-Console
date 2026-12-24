@@ -286,11 +286,16 @@ export class StateStore {
     return this.state;
   }
 
+  private dataDirReady = false;
+
   save(next?: PersistedState): PersistedState {
     if (next) this.state = next;
-    fs.mkdirSync(DATA_DIR, { recursive: true });
+    if (!this.dataDirReady) {
+      fs.mkdirSync(DATA_DIR, { recursive: true });
+      this.dataDirReady = true;
+    }
     const tmp = `${STATE_FILE}.tmp`;
-    fs.writeFileSync(tmp, JSON.stringify(this.state, null, 2), { mode: 0o600 });
+    fs.writeFileSync(tmp, JSON.stringify(this.state), { mode: 0o600 });
     fs.renameSync(tmp, STATE_FILE);
     return this.state;
   }

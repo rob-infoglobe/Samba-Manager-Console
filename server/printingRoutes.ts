@@ -11,6 +11,7 @@ import type {
 } from '../src/types.ts';
 import type { StateStore } from './store.ts';
 import { createAuditEntry } from './store.ts';
+import { clearBinaryProbeCache } from './cli.ts';
 import type { DnsToolCredentials } from './dns.ts';
 import {
   buildDeviceUri,
@@ -324,6 +325,7 @@ export function registerPrintingRoutes(deps: {
 
       const svc = await runPrintBinary('systemctl', ['enable', '--now', 'cups'], 20_000);
       outputs.push(`$ ${svc.command}\n${svc.stdout || svc.stderr || 'Enabled and started cups.service.'}`.trim());
+      clearBinaryProbeCache();
 
       // Ensure spool and driver dirs
       const dirsToCreate = [

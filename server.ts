@@ -4,6 +4,7 @@ import http from 'node:http';
 import https from 'node:https';
 import os from 'node:os';
 import path from 'node:path';
+import compression from 'compression';
 import dotenv from 'dotenv';
 import express, { type NextFunction, type Request, type Response } from 'express';
 import type {
@@ -187,6 +188,7 @@ import {
   resolveLiveAdmxTargetDir,
   resolveLiveSysvolRealmDir,
   resolveRemoteDcHost,
+  clearBinaryProbeCache,
   runLiveSysvolReset,
   runSafeCommand,
   safeJoinUnderRoot,
@@ -210,7 +212,7 @@ import {
   upsertShareInSmbConf,
   validateSmbConfLocally,
 } from './server/smbConf.ts';
-import { getManpageCatalog, refreshManpageCatalog } from './server/smbConfManpage.ts';
+import { getManpageCatalogPayload, refreshManpageCatalog } from './server/smbConfManpage.ts';
 import { createAuditEntry, StateStore } from './server/store.ts';
 import {
   assertValid,
@@ -344,20 +346,57 @@ function detectActiveMode(): { mode: ServerMode; binaries: ReturnType<typeof pro
   return { mode: hasLiveStack ? 'live' : 'simulator', binaries };
 }
 
+let cachedOsLabel: string | null = null;
+
 function readOsLabel(): string {
+  if (cachedOsLabel) return cachedOsLabel;
   try {
     if (fs.existsSync('/etc/os-release')) {
       const content = fs.readFileSync('/etc/os-release', 'utf8');
       const m = content.match(/^PRETTY_NAME="?([^"\n]+)"?/m);
-      if (m) return m[1];
+      if (m) {
+        cachedOsLabel = m[1];
+        return cachedOsLabel;
+      }
     }
   } catch {
     // ignore
   }
-  return `${os.platform()} ${os.release()}`;
+  cachedOsLabel = `${os.platform()} ${os.release()}`;
+  return cachedOsLabel;
 }
 
-async function inspectSystemStatus(): Promise<SystemStatus> {
+const SYSTEM_STATUS_CACHE_TTL_MS = 5_000;
+let cachedSystemStatus: { value: SystemStatus; expiresAt: number } | null = null;
+let systemStatusInFlight: Promise<SystemStatus> | null = null;
+
+function clearSystemStatusCache(): void {
+  cachedSystemStatus = null;
+}
+
+async function inspectSystemStatus(force = false): Promise<SystemStatus> {
+  const now = Date.now();
+  if (!force && cachedSystemStatus && cachedSystemStatus.expiresAt > now) {
+    return cachedSystemStatus.value;
+  }
+  if (!force && systemStatusInFlight) {
+    return systemStatusInFlight;
+  }
+  const task = computeSystemStatus().then((value) => {
+    cachedSystemStatus = { value, expiresAt: Date.now() + SYSTEM_STATUS_CACHE_TTL_MS };
+    return value;
+  });
+  systemStatusInFlight = task;
+  try {
+    return await task;
+  } finally {
+    if (systemStatusInFlight === task) {
+      systemStatusInFlight = null;
+    }
+  }
+}
+
+async function computeSystemStatus(): Promise<SystemStatus> {
   const { mode, binaries } = detectActiveMode();
   const state = store.get();
   const envAdminConfigured = getEnvAdminPassword().length > 0;
@@ -528,6 +567,7 @@ function writeSmbConfSafely(nextRaw: string): void {
   state.dnsForwarder = detected.dnsForwarder;
   state.detectedAt = new Date().toISOString();
   store.save();
+  clearSystemStatusCache();
 }
 
 function readUnixGroupsHint(): string[] {
@@ -610,6 +650,7 @@ const networkGuard = createNetworkGuard();
 const app = express();
 app.set('etag', false);
 app.use(networkGuard.middleware);
+app.use(compression({ threshold: 1024 }));
 app.use('/api', (_req, res, next) => {
   res.setHeader('Cache-Control', 'no-store, no-cache, must-revalidate, proxy-revalidate');
   res.setHeader('Pragma', 'no-cache');
@@ -1389,7 +1430,9 @@ app.get('/api/overview', requireAuth, async (_req, res) => {
 app.post('/api/system/redetect', requireAuth, async (req: AuthedRequest, res) => {
   try {
     clearLiveAdCache();
-    const status = await inspectSystemStatus();
+    clearBinaryProbeCache();
+    clearSystemStatusCache();
+    const status = await inspectSystemStatus(true);
     ensureDefaultDomainAdminsRule(status.role, status.baseDn);
     store.appendAudit(
       createAuditEntry({
@@ -3802,10 +3845,21 @@ app.delete('/api/access-rules/:id', requireAuth, requireCapability('manageAccess
 });
 
 // smb.conf Live Viewer & Syntax Validator
-app.get('/api/config/manpage', requireAuth, async (_req, res) => {
+app.get('/api/config/manpage', requireAuth, async (req, res) => {
   try {
-    const catalog = await getManpageCatalog();
-    res.json(catalog);
+    const payload = await getManpageCatalogPayload();
+    res.setHeader('Content-Type', 'application/json; charset=utf-8');
+    res.setHeader('Cache-Control', 'private, max-age=3600');
+    res.setHeader('Vary', 'Accept-Encoding');
+    const acceptsGzip = String(req.headers['accept-encoding'] || '').includes('gzip');
+    if (acceptsGzip) {
+      res.setHeader('Content-Encoding', 'gzip');
+      res.setHeader('Content-Length', String(payload.gzip.length));
+      res.end(payload.gzip);
+      return;
+    }
+    res.setHeader('Content-Length', String(payload.json.length));
+    res.end(payload.json);
   } catch (err) {
     sendError(res, err, 502);
   }
@@ -10671,6 +10725,8 @@ async function startServer(): Promise<void> {
         setHeaders: (res, filePath) => {
           if (filePath.endsWith('.html')) {
             res.setHeader('Cache-Control', 'no-store, no-cache, must-revalidate');
+          } else if (filePath.includes(`${path.sep}assets${path.sep}`)) {
+            res.setHeader('Cache-Control', 'public, max-age=31536000, immutable');
           }
         },
       })

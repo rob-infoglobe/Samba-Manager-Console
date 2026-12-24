@@ -1,5 +1,6 @@
 import fs from 'node:fs';
 import path from 'node:path';
+import zlib from 'node:zlib';
 import type { SmbConfManpageCatalog, SmbConfOptionDoc, SmbConfOptionScope } from '../src/types.ts';
 
 export const SAMBA_MANPAGE_URL = 'https://www.samba.org/samba/docs/current/man-html/smb.conf.5.html';
@@ -10,6 +11,14 @@ const MAX_HTML_BYTES = 5 * 1024 * 1024;
 const FETCH_TIMEOUT_MS = 20_000;
 
 let memoryCatalog: SmbConfManpageCatalog | null = null;
+let memoryJsonBuffer: Buffer | null = null;
+let memoryGzipBuffer: Buffer | null = null;
+
+function setMemoryCatalog(catalog: SmbConfManpageCatalog): void {
+  memoryCatalog = catalog;
+  memoryJsonBuffer = Buffer.from(JSON.stringify(catalog), 'utf8');
+  memoryGzipBuffer = zlib.gzipSync(memoryJsonBuffer, { level: 6 });
+}
 
 function decodeHtmlEntities(input: string): string {
   return input
@@ -233,17 +242,24 @@ export async function getManpageCatalog(): Promise<SmbConfManpageCatalog> {
 
   const cached = readCatalogFile(CACHE_FILE);
   if (cached) {
-    memoryCatalog = cached;
+    setMemoryCatalog(cached);
     return cached;
   }
 
   const bundled = readCatalogFile(BUNDLED_FILE);
   if (bundled) {
-    memoryCatalog = bundled;
+    setMemoryCatalog(bundled);
     return bundled;
   }
 
   return refreshManpageCatalog();
+}
+
+export async function getManpageCatalogPayload(): Promise<{ json: Buffer; gzip: Buffer }> {
+  if (!memoryJsonBuffer || !memoryGzipBuffer) {
+    await getManpageCatalog();
+  }
+  return { json: memoryJsonBuffer!, gzip: memoryGzipBuffer! };
 }
 
 export async function refreshManpageCatalog(): Promise<SmbConfManpageCatalog> {
@@ -275,7 +291,7 @@ export async function refreshManpageCatalog(): Promise<SmbConfManpageCatalog> {
     fs.writeFileSync(tmp, JSON.stringify(catalog), 'utf8');
     fs.renameSync(tmp, CACHE_FILE);
 
-    memoryCatalog = catalog;
+    setMemoryCatalog(catalog);
     return catalog;
   } finally {
     clearTimeout(timeout);
