@@ -1,5 +1,5 @@
 import React, { useEffect, useRef, useState } from 'react';
-import { KeyRound, Server, ShieldCheck } from 'lucide-react';
+import { KeyRound, LogIn, Server, ShieldCheck } from 'lucide-react';
 import type { AuthUser, SystemStatus } from '../types.ts';
 import { apiFetch, formatRoleLabel } from '../api.ts';
 import { Button, Field, inputCls, monoInputCls, NoticeBanner } from './UiPrimitives.tsx';
@@ -14,12 +14,87 @@ export function LoginView({
   const isDomainServer = status.role === 'ad_dc' || status.role === 'member';
   const defaultAd = status.adLoginAvailable && isDomainServer;
   const userTouchedRef = useRef(false);
+  const popupRef = useRef<Window | null>(null);
+  const pollTimerRef = useRef<number | null>(null);
   const [accountType, setAccountType] = useState<'unix' | 'ad'>(defaultAd ? 'ad' : 'unix');
   const [username, setUsername] = useState(defaultAd ? '' : 'root');
   const [password, setPassword] = useState('');
   const [confirmPassword, setConfirmPassword] = useState('');
   const [error, setError] = useState<string | null>(null);
   const [busy, setBusy] = useState(false);
+  const [oidcBusy, setOidcBusy] = useState(false);
+
+  const oidcEnabled = Boolean(status.oidc?.enabled && status.oidc?.configured);
+  const localLoginDisabled = Boolean(oidcEnabled && status.oidc?.localLoginDisabled);
+  const oidcProviderName = status.oidc?.providerName || 'SSO (OIDC)';
+
+  const onAuthenticatedRef = useRef(onAuthenticated);
+  useEffect(() => {
+    onAuthenticatedRef.current = onAuthenticated;
+  }, [onAuthenticated]);
+
+  const stopOidcPolling = () => {
+    if (pollTimerRef.current !== null) {
+      window.clearInterval(pollTimerRef.current);
+      pollTimerRef.current = null;
+    }
+  };
+
+  const completeOidcSession = async () => {
+    try {
+      const resp = await fetch('/api/auth/oidc/session', {
+        method: 'POST',
+        credentials: 'include',
+        headers: { 'Content-Type': 'application/json' },
+      });
+      const data = (await resp.json().catch(() => null)) as { token?: string; user?: AuthUser; error?: string } | null;
+      if (!resp.ok || !data?.token || !data?.user) {
+        if (resp.status !== 401) {
+          setError(data?.error || 'Unable to complete SSO sign-in.');
+        }
+        return false;
+      }
+      onAuthenticatedRef.current(data.token, data.user);
+      return true;
+    } catch (err) {
+      setError(err instanceof Error ? err.message : 'Unable to complete SSO sign-in.');
+      return false;
+    }
+  };
+
+  useEffect(() => {
+    if (typeof window === 'undefined') return;
+    const url = new URL(window.location.href);
+    const oidcError = url.searchParams.get('oidc_error');
+    if (oidcError) {
+      setError(oidcError);
+      url.searchParams.delete('oidc_error');
+      window.history.replaceState(null, '', `${url.pathname}${url.search}${url.hash}`);
+    }
+  }, []);
+
+  useEffect(() => {
+    const handleMessage = (event: MessageEvent) => {
+      if (event.origin !== window.location.origin) return;
+      if (!popupRef.current || event.source !== popupRef.current) return;
+      if (event.data?.type === 'OAUTH_AUTH_SUCCESS') {
+        stopOidcPolling();
+        popupRef.current = null;
+        setError(null);
+        void completeOidcSession().finally(() => setOidcBusy(false));
+      } else if (event.data?.type === 'OAUTH_AUTH_ERROR') {
+        stopOidcPolling();
+        popupRef.current = null;
+        setOidcBusy(false);
+        setError(typeof event.data.error === 'string' ? event.data.error : 'SSO authentication failed.');
+      }
+    };
+    window.addEventListener('message', handleMessage);
+    return () => {
+      window.removeEventListener('message', handleMessage);
+      stopOidcPolling();
+    };
+  }, []);
 
   useEffect(() => {
     if (userTouchedRef.current) return;
@@ -28,7 +103,39 @@ export function LoginView({
     setUsername(shouldUseAd ? '' : 'root');
   }, [status.adLoginAvailable, status.role]);
 
-  const showBootstrap = status.rootSetupRequired && !status.envAdminConfigured;
+  const showBootstrap = status.rootSetupRequired && !status.envAdminConfigured && !localLoginDisabled;
+
+  const handleOidcLogin = async () => {
+    setError(null);
+    setOidcBusy(true);
+    try {
+      const resp = await fetch('/api/auth/oidc/url', { credentials: 'include' });
+      const data = (await resp.json().catch(() => null)) as { url?: string; error?: string } | null;
+      if (!resp.ok || !data?.url) {
+        throw new Error(data?.error || 'Failed to initialize SSO login.');
+      }
+
+      const popup = window.open(data.url, 'oidc_popup', 'width=600,height=720');
+      if (!popup) {
+        setOidcBusy(false);
+        setError('Popups were blocked by your browser. Please allow popups for this site and try again.');
+        return;
+      }
+
+      popupRef.current = popup;
+      stopOidcPolling();
+      pollTimerRef.current = window.setInterval(() => {
+        if (!popup.closed) return;
+        stopOidcPolling();
+        popupRef.current = null;
+        // Re-check handoff cookie in case a COOP policy severed window.opener
+        void completeOidcSession().finally(() => setOidcBusy(false));
+      }, 500);
+    } catch (err) {
+      setOidcBusy(false);
+      setError(err instanceof Error ? err.message : 'Unable to start SSO login.');
+    }
+  };
 
   const handleBootstrap = async (e: React.FormEvent) => {
     e.preventDefault();
@@ -80,7 +187,12 @@ export function LoginView({
               Directory &amp; File Server Administration
             </h1>
             <p className="mt-3 text-sm text-[#475569] leading-relaxed">
-              {defaultAd ? (
+              {localLoginDisabled ? (
+                <>
+                  Sign in with your <span className="font-medium text-[#0F172A]">{oidcProviderName}</span> Single
+                  Sign-On account to manage Samba roles, Active Directory domains, shares, and policies.
+                </>
+              ) : defaultAd ? (
                 <>
                   Sign in with your <span className="font-mono text-[#0F172A]">{status.workgroup}</span> Active
                   Directory account for unified share and Group Policy management, or use Unix{' '}
@@ -172,7 +284,49 @@ export function LoginView({
               <Button type="submit" variant="primary" className="w-full" disabled={busy}>
                 {busy ? 'Saving...' : 'Save Password and Sign In'}
               </Button>
+
+              {oidcEnabled ? (
+                <div className="pt-2 space-y-3 border-t border-[#E2E8F0]">
+                  <Button
+                    type="button"
+                    variant="secondary"
+                    className="w-full"
+                    onClick={() => void handleOidcLogin()}
+                    disabled={oidcBusy || busy}
+                  >
+                    <LogIn className="h-4 w-4" />
+                    {oidcBusy ? 'Waiting for SSO...' : `Sign in with ${oidcProviderName}`}
+                  </Button>
+                </div>
+              ) : null}
             </form>
+          ) : localLoginDisabled ? (
+            <div className="space-y-5">
+              <div>
+                <h2 className="text-xl font-semibold text-[#0F172A]">Sign in to {status.hostname}</h2>
+                <p className="mt-1 text-sm text-[#64748B]">
+                  Single Sign-On via {oidcProviderName} is required for this console.
+                </p>
+              </div>
+
+              {error ? <NoticeBanner tone="error">{error}</NoticeBanner> : null}
+
+              <Button
+                type="button"
+                variant="primary"
+                className="w-full"
+                onClick={() => void handleOidcLogin()}
+                disabled={oidcBusy}
+              >
+                <LogIn className="h-4 w-4" />
+                {oidcBusy ? 'Waiting for SSO...' : `Sign in with ${oidcProviderName}`}
+              </Button>
+
+              <div className="flex items-center gap-2 pt-2 text-xs text-[#64748B]">
+                <ShieldCheck className="h-3.5 w-3.5 shrink-0 text-[#475569]" />
+                <span>Local password login is disabled by server policy (OIDC_DISABLE_LOCAL_LOGIN=true).</span>
+              </div>
+            </div>
           ) : (
             <form onSubmit={handleLogin} className="space-y-5">
               <div>
@@ -183,6 +337,26 @@ export function LoginView({
                     : 'Authenticate as Unix root or a member of the samba-console group.'}
                 </p>
               </div>
+
+              {oidcEnabled ? (
+                <div className="space-y-4">
+                  <Button
+                    type="button"
+                    variant="secondary"
+                    className="w-full"
+                    onClick={() => void handleOidcLogin()}
+                    disabled={oidcBusy || busy}
+                  >
+                    <LogIn className="h-4 w-4 text-[#0066CC]" />
+                    {oidcBusy ? 'Waiting for SSO...' : `Sign in with ${oidcProviderName}`}
+                  </Button>
+                  <div className="flex items-center gap-3 text-[11px] uppercase tracking-wider text-[#94A3B8]">
+                    <span className="h-px flex-1 bg-[#E2E8F0]" />
+                    <span>or use password</span>
+                    <span className="h-px flex-1 bg-[#E2E8F0]" />
+                  </div>
+                </div>
+              ) : null}
 
               {status.adLoginAvailable ? (
                 <div className="flex items-center gap-1 rounded-md bg-[#F1F5F9] p-1">
@@ -243,7 +417,7 @@ export function LoginView({
                 />
               </Field>
 
-              <Button type="submit" variant="primary" className="w-full" disabled={busy}>
+              <Button type="submit" variant="primary" className="w-full" disabled={busy || oidcBusy}>
                 {busy ? 'Signing in...' : 'Sign In'}
               </Button>
 

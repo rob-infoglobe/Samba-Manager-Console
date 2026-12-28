@@ -91,8 +91,17 @@ export function ChangePasswordModal({
           <div className="rounded-md border border-[#E2E8F0] bg-[#F9FAFB] px-3.5 py-2.5 text-xs text-[#475569] flex items-center gap-2.5">
             <KeyRound className="h-4 w-4 text-[#0066CC] shrink-0" />
             <span>
-              Updating password for <strong className="font-mono text-[#0F172A]">{user.username}</strong>{' '}
-              ({user.accountType === 'unix' ? 'Unix system account' : `Active Directory · ${user.domain}`}).
+              {user.accountType === 'oidc' ? (
+                <>
+                  Account <strong className="font-mono text-[#0F172A]">{user.username}</strong> is authenticated via
+                  SSO ({user.domain}). Manage your password in your identity provider.
+                </>
+              ) : (
+                <>
+                  Updating password for <strong className="font-mono text-[#0F172A]">{user.username}</strong>{' '}
+                  ({user.accountType === 'unix' ? 'Unix system account' : `Active Directory · ${user.domain}`}).
+                </>
+              )}
             </span>
           </div>
 

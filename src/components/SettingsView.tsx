@@ -4,6 +4,7 @@ import {
   Cloud,
   Download,
   ExternalLink,
+  KeyRound,
   LogOut,
   Pencil,
   Plus,
@@ -25,6 +26,7 @@ import type {
   PeerSessionStatus,
 } from '../types.ts';
 import { NextcloudSettingsPanel } from './NextcloudSettingsPanel.tsx';
+import { OidcSettingsPanel } from './OidcSettingsPanel.tsx';
 import { apiFetch, formatDateTime, formatRelativeTime, formatRoleLabel } from '../api.ts';
 import { Button, Field, inputCls, NoticeBanner, StatusText } from './UiPrimitives.tsx';
 import {
@@ -36,10 +38,11 @@ import {
 
 export type PeerWithSession = PeerServer & { session: PeerSessionStatus; canAutoAuth?: boolean };
 
-type SettingsTab = 'peers' | 'nextcloud' | 'network' | 'updates';
+type SettingsTab = 'peers' | 'nextcloud' | 'oidc' | 'network' | 'updates';
 const VALID_SETTINGS_TABS: ReadonlySet<SettingsTab> = new Set<SettingsTab>([
   'peers',
   'nextcloud',
+  'oidc',
   'network',
   'updates',
 ]);
@@ -510,6 +513,18 @@ export function SettingsView({
         </button>
         <button
           type="button"
+          onClick={() => setTab('oidc')}
+          className={`inline-flex items-center gap-2 px-4 py-2.5 text-sm font-medium border-b-2 transition-colors cursor-pointer whitespace-nowrap shrink-0 ${
+            tab === 'oidc'
+              ? 'border-[#0066CC] text-[#0052A3]'
+              : 'border-transparent text-[#64748B] hover:text-[#0F172A]'
+          }`}
+        >
+          <KeyRound className="h-4 w-4" />
+          SSO (OIDC)
+        </button>
+        <button
+          type="button"
           onClick={() => setTab('network')}
           className={`inline-flex items-center gap-2 px-4 py-2.5 text-sm font-medium border-b-2 transition-colors cursor-pointer whitespace-nowrap shrink-0 ${
             tab === 'network'
@@ -819,6 +834,8 @@ export function SettingsView({
           onOpenNextcloudView={onOpenNextcloud}
           onNotify={onNotify}
         />
+      ) : tab === 'oidc' ? (
+        <OidcSettingsPanel onNotify={onNotify} />
       ) : (
         <section className="rounded-lg border border-[#E2E8F0] bg-white overflow-hidden">
           <div className="flex flex-wrap items-center justify-between gap-3 border-b border-[#E2E8F0] bg-[#F9FAFB] px-5 py-3.5">

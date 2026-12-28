@@ -61,12 +61,31 @@ export interface SystemStatus {
   services: ServiceStatus[];
   version?: string;
   commitSha?: string | null;
+  oidc?: OidcPublicStatus;
+}
+
+export interface OidcPublicStatus {
+  enabled: boolean;
+  configured: boolean;
+  providerName: string;
+  issuer: string | null;
+  clientId: string | null;
+  redirectUri: string;
+  scopes: string;
+  groupsClaim: string;
+  usernameClaim: string;
+  adminGroups: string[];
+  allowedGroups: string[];
+  defaultRole: 'none' | 'readonly' | 'operator' | 'admin';
+  tokenAuthMethod: 'client_secret_post' | 'client_secret_basic' | 'none';
+  localLoginDisabled: boolean;
+  usesClientSecret: boolean;
 }
 
 export interface AuthUser {
   username: string;
   displayName: string;
-  accountType: 'unix' | 'ad';
+  accountType: 'unix' | 'ad' | 'oidc';
   domain: string;
   role: UiRole;
   groups: string[];
@@ -230,7 +249,7 @@ export interface AuditEntry {
   id: string;
   timestamp: string;
   actor: string;
-  actorType: 'unix' | 'ad' | 'system';
+  actorType: 'unix' | 'ad' | 'oidc' | 'system';
   category: AuditCategory;
   summary: string;
   command: string;

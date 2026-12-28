@@ -1386,7 +1386,7 @@ export class StateStore {
 
 export function createAuditEntry(params: {
   actor: string;
-  actorType: 'unix' | 'ad' | 'system';
+  actorType: 'unix' | 'ad' | 'oidc' | 'system';
   category: AuditCategory;
   summary: string;
   command: string;

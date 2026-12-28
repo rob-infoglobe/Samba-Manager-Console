@@ -30,3 +30,4 @@ sudo bash deploy/install-ubuntu.sh
 5. **Firewall stealth (optional)**: When run interactively, the installer prompts whether to add persistent `iptables`/`ip6tables` `DROP` rules (saved via `netfilter-persistent`) on the console port so non-allowed hosts receive no TCP replies during port scans.
 6. **Enable HTTPS proxy**: Copy `deploy/nginx-samba-console.conf` to `/etc/nginx/sites-available/samba-console`, update certificate paths and admin subnet allowlist, enable it, and reload Nginx.
 7. **Verify auto-detection**: Open the console URL and sign in as `root` or any user in the `samba-console` group—the server inspects `/etc/samba/smb.conf` with `testparm -s` automatically on boot.
+8. **Enable OIDC Single Sign-On (optional)**: Follow `deploy/OIDC_SETUP.md` and run `deploy/setup-oidc.sh` to automate OIDC configuration on one or multiple app servers.

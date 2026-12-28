@@ -246,20 +246,27 @@ export function AppShell({
         <div className="text-xs space-y-0.5">
           <p className="font-mono text-[#0F172A] truncate">{user.username}</p>
           <p className="text-[#64748B] truncate">
-            {user.accountType === 'unix' ? 'Unix user' : user.domain} · {user.role}
+            {user.accountType === 'unix'
+              ? 'Unix user'
+              : user.accountType === 'oidc'
+                ? `SSO · ${user.domain}`
+                : user.domain}{' '}
+            · {user.role}
           </p>
         </div>
         <div className="flex items-center gap-2">
-          <Button
-            variant="secondary"
-            size="sm"
-            className="flex-1"
-            onClick={onOpenUserSettings}
-            title="User Settings & Password"
-          >
-            <KeyRound className="h-3.5 w-3.5" />
-            Password
-          </Button>
+          {user.accountType !== 'oidc' ? (
+            <Button
+              variant="secondary"
+              size="sm"
+              className="flex-1"
+              onClick={onOpenUserSettings}
+              title="User Settings & Password"
+            >
+              <KeyRound className="h-3.5 w-3.5" />
+              Password
+            </Button>
+          ) : null}
           <Button
             variant="secondary"
             size="sm"

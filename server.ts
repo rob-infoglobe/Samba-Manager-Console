@@ -128,6 +128,22 @@ import {
   triggerSelfUpdate,
 } from './server/updates.ts';
 import {
+  OIDC_HANDOFF_COOKIE_NAME,
+  OIDC_STATE_COOKIE_NAME,
+  buildOidcAuthorizationUrl,
+  consumeOidcAuthState,
+  consumeOidcHandoff,
+  createOidcHandoff,
+  exchangeCodeAndValidateOidc,
+  getOidcConfig,
+  getOidcCookieOptions,
+  getOidcPublicStatus,
+  isAllowedRequestOrigin,
+  isLocalLoginDisabled,
+  parseCookieHeader,
+  renderOidcCallbackHtml,
+} from './server/oidc.ts';
+import {
   CSE_MACHINE_REGISTRY,
   CSE_MACHINE_SCRIPTS,
   CSE_MACHINE_SECURITY,
@@ -434,6 +450,7 @@ async function computeSystemStatus(): Promise<SystemStatus> {
         services,
         version: localVer.version,
         commitSha: localVer.commitSha,
+        oidc: getOidcPublicStatus(),
       };
     } catch {
       // fall through to stored state metadata
@@ -463,6 +480,7 @@ async function computeSystemStatus(): Promise<SystemStatus> {
     services: state.services,
     version: localVer.version,
     commitSha: localVer.commitSha,
+    oidc: getOidcPublicStatus(),
   };
 }
 
@@ -648,6 +666,7 @@ function parseDnsBackend(value: unknown): DnsBackend {
 
 const networkGuard = createNetworkGuard();
 const app = express();
+app.set('trust proxy', 1);
 app.set('etag', false);
 app.use(networkGuard.middleware);
 app.use(compression({ threshold: 1024 }));
@@ -795,6 +814,12 @@ app.post('/api/auth/setup-root', (req, res) => {
 // Unified login for Unix system users (root) and authorized AD domain users
 app.post('/api/auth/login', async (req, res) => {
   try {
+    if (isLocalLoginDisabled()) {
+      res.status(403).json({
+        error: 'Local password sign-in is disabled. Please sign in using SSO (OIDC).',
+      });
+      return;
+    }
     const rawUsername = cleanText(req.body?.username, 128);
     const password = String(req.body?.password || '');
     const loginType = req.body?.accountType === 'ad' ? 'ad' : 'unix';
@@ -1181,6 +1206,227 @@ app.post('/api/auth/logout', requireAuth, (req: AuthedRequest, res) => {
   res.json({ ok: true });
 });
 
+// --- OpenID Connect (OIDC) Single Sign-On routes ---
+function resolveOidcRoleAndCapabilities(
+  groups: string[],
+  cfg: ReturnType<typeof getOidcConfig>
+): { role: 'admin' | 'operator' | 'readonly'; capabilities: CapabilitySet; matchedRuleName: string } | null {
+  const normalizeGroup = (name: string): string => {
+    const trimmed = name.trim();
+    const idx = trimmed.indexOf('\\');
+    return (idx >= 0 ? trimmed.slice(idx + 1) : trimmed).toLowerCase();
+  };
+  const userGroupsLower = new Set(groups.map(normalizeGroup));
+  const adminGroupsLower = new Set(cfg.adminGroups.map(normalizeGroup));
+  const allowedGroupsLower = new Set(cfg.allowedGroups.map(normalizeGroup));
+
+  if (allowedGroupsLower.size > 0) {
+    const inAllowed = Array.from(userGroupsLower).some((g) => allowedGroupsLower.has(g));
+    const inAdmin = Array.from(userGroupsLower).some((g) => adminGroupsLower.has(g));
+    if (!inAllowed && !inAdmin) {
+      return null;
+    }
+  }
+
+  for (const adminGroup of cfg.adminGroups) {
+    if (userGroupsLower.has(normalizeGroup(adminGroup))) {
+      return {
+        role: 'admin',
+        capabilities: makeRootCapabilities(),
+        matchedRuleName: `OIDC Admin Group (${adminGroup})`,
+      };
+    }
+  }
+
+  const matchedRules = store
+    .get()
+    .accessRules.filter((rule) => rule.enabled && userGroupsLower.has(normalizeGroup(rule.groupName)));
+  if (matchedRules.length > 0) {
+    return mergeCapabilities(matchedRules);
+  }
+
+  if (cfg.defaultRole !== 'none') {
+    return {
+      role: cfg.defaultRole,
+      capabilities: cfg.defaultRole === 'admin' ? makeRootCapabilities() : makePresetCapabilities(cfg.defaultRole),
+      matchedRuleName: `OIDC Default Role (${cfg.defaultRole})`,
+    };
+  }
+
+  return null;
+}
+
+app.get('/api/auth/oidc/status', (_req, res) => {
+  res.json(getOidcPublicStatus());
+});
+
+app.get('/api/auth/oidc/url', async (_req, res) => {
+  try {
+    const cfg = getOidcConfig();
+    if (!cfg.enabled) {
+      res.status(404).json({ error: 'OIDC sign-in is disabled.' });
+      return;
+    }
+    if (!cfg.configured) {
+      res.status(500).json({ error: 'OIDC is not fully configured (OIDC_ISSUER and OIDC_CLIENT_ID are required).' });
+      return;
+    }
+    const { url, cookieNonce } = await buildOidcAuthorizationUrl(cfg);
+    res.cookie(OIDC_STATE_COOKIE_NAME, cookieNonce, getOidcCookieOptions('/auth/callback', 10 * 60 * 1000));
+    res.json({ url });
+  } catch (err) {
+    sendError(res, err, 500);
+  }
+});
+
+app.get(['/auth/callback', '/auth/callback/'], async (req, res) => {
+  const cookies = parseCookieHeader(req.headers.cookie);
+  const stateNonce = cookies[OIDC_STATE_COOKIE_NAME];
+  res.clearCookie(OIDC_STATE_COOKIE_NAME, getOidcCookieOptions('/auth/callback'));
+
+  const providerError = typeof req.query['error'] === 'string' ? req.query['error'] : undefined;
+  const providerErrorDesc =
+    typeof req.query['error_description'] === 'string' ? req.query['error_description'] : undefined;
+  const code = typeof req.query['code'] === 'string' ? req.query['code'] : undefined;
+  const state = typeof req.query['state'] === 'string' ? req.query['state'] : undefined;
+
+  if (providerError) {
+    res
+      .status(400)
+      .type('html')
+      .send(renderOidcCallbackHtml(false, providerErrorDesc || providerError));
+    return;
+  }
+
+  const pending = consumeOidcAuthState(state, stateNonce);
+  if (!code || !pending) {
+    res
+      .status(400)
+      .type('html')
+      .send(renderOidcCallbackHtml(false, 'Invalid or expired SSO state. Please try signing in again.'));
+    return;
+  }
+
+  const { mode } = detectActiveMode();
+  try {
+    const cfg = getOidcConfig();
+    if (!cfg.enabled || !cfg.configured) {
+      res
+        .status(400)
+        .type('html')
+        .send(renderOidcCallbackHtml(false, 'OIDC authentication is not configured on this server.'));
+      return;
+    }
+
+    const identity = await exchangeCodeAndValidateOidc({
+      cfg,
+      code,
+      codeVerifier: pending.codeVerifier,
+      expectedNonce: pending.idTokenNonce,
+    });
+
+    const effective = resolveOidcRoleAndCapabilities(identity.groups, cfg);
+    if (!effective) {
+      store.appendAudit(
+        createAuditEntry({
+          actor: identity.username,
+          actorType: 'oidc',
+          category: 'auth',
+          summary: `Denied OIDC sign-in for ${identity.username} (no authorized group or default role)`,
+          command: `oidc rbac-check ${identity.username}`,
+          mode,
+          exitCode: 1,
+          durationMs: 0,
+          stderr: `Groups claim (${cfg.groupsClaim}): ${identity.groups.join(', ') || '(none)'}`,
+        })
+      );
+      res
+        .status(403)
+        .type('html')
+        .send(
+          renderOidcCallbackHtml(
+            false,
+            'Your SSO account is not a member of any group authorized to access this console.'
+          )
+        );
+      return;
+    }
+
+    let issuerHost = cfg.providerName;
+    try {
+      issuerHost = new URL(identity.issuer).hostname;
+    } catch {
+      // keep providerName fallback
+    }
+
+    const user: AuthUser = {
+      username: identity.username,
+      displayName: identity.displayName,
+      accountType: 'oidc',
+      domain: issuerHost,
+      role: effective.role,
+      groups: identity.groups,
+      matchedRuleName: effective.matchedRuleName,
+      capabilities: effective.capabilities,
+    };
+
+    const token = issueSession(user);
+    const handoffId = createOidcHandoff(token, user);
+    res.cookie(OIDC_HANDOFF_COOKIE_NAME, handoffId, getOidcCookieOptions('/api/auth/oidc/session', 2 * 60 * 1000));
+
+    store.appendAudit(
+      createAuditEntry({
+        actor: user.username,
+        actorType: 'oidc',
+        category: 'auth',
+        summary: `Signed in via OIDC (${cfg.providerName}) as ${user.username} (${effective.role})`,
+        command: `oidc callback ${issuerHost}`,
+        mode,
+        exitCode: 0,
+        durationMs: 0,
+        stdout: `Authorized via: ${effective.matchedRuleName}`,
+      })
+    );
+
+    res.type('html').send(renderOidcCallbackHtml(true));
+  } catch (err) {
+    console.error('OIDC callback error:', err);
+    const message = err instanceof Error ? err.message : 'OIDC authentication failed.';
+    store.appendAudit(
+      createAuditEntry({
+        actor: 'oidc-callback',
+        actorType: 'oidc',
+        category: 'auth',
+        summary: 'Failed OIDC sign-in callback',
+        command: 'oidc callback',
+        mode,
+        exitCode: 1,
+        durationMs: 0,
+        stderr: message,
+      })
+    );
+    // Avoid 502/503/504: AI Studio's Nginx proxy intercepts them with warmup.html.
+    res.status(500).type('html').send(renderOidcCallbackHtml(false, message));
+  }
+});
+
+app.post('/api/auth/oidc/session', (req, res) => {
+  if (!isAllowedRequestOrigin(req.headers.origin)) {
+    res.status(403).json({ error: 'Forbidden origin.' });
+    return;
+  }
+  const cookies = parseCookieHeader(req.headers.cookie);
+  const handoffId = cookies[OIDC_HANDOFF_COOKIE_NAME];
+  res.clearCookie(OIDC_HANDOFF_COOKIE_NAME, getOidcCookieOptions('/api/auth/oidc/session'));
+
+  const handoff = consumeOidcHandoff(handoffId);
+  if (!handoff) {
+    res.status(401).json({ error: 'No pending OIDC sign-in session found or it expired.' });
+    return;
+  }
+  res.json({ token: handoff.sessionToken, user: handoff.user });
+});
+
 app.post('/api/auth/change-password', requireAuth, async (req: AuthedRequest, res) => {
   try {
     const currentPassword = String(req.body?.currentPassword || '');
@@ -1192,6 +1438,12 @@ app.post('/api/auth/change-password', requireAuth, async (req: AuthedRequest, re
     assertValid(newPassword !== currentPassword, 'New password must be different from your current password.');
 
     const authUser = req.auth!;
+    if (authUser.accountType === 'oidc') {
+      res.status(409).json({
+        error: 'Password changes for SSO (OIDC) accounts are managed by your identity provider.',
+      });
+      return;
+    }
     const state = store.get();
     const { mode } = detectActiveMode();
 
@@ -10028,7 +10280,7 @@ function buildDnsAutoUpdateStatus(
 async function executeDnsAutoUpdate(params: {
   trigger: 'manual' | 'scheduled';
   actor: string;
-  actorType: 'unix' | 'ad' | 'system';
+  actorType: 'unix' | 'ad' | 'oidc' | 'system';
   overrides?: Partial<Pick<DnsAutoUpdateSettings, 'allNames' | 'tsigFallback' | 'preferSambaTool'>>;
 }): Promise<DnsUpdateRunResult> {
   const settings = resolveDnsAutoUpdateSettings();

@@ -273,12 +273,47 @@ export default function App() {
   }, [loadLocalStatus]);
 
   useEffect(() => {
+    let cancelled = false;
+    const url = typeof window !== 'undefined' ? new URL(window.location.href) : null;
+    const oidcComplete = url?.searchParams.get('oidc') === 'complete';
+
+    if (oidcComplete && url) {
+      url.searchParams.delete('oidc');
+      window.history.replaceState(null, '', `${url.pathname}${url.search}${url.hash}`);
+      setCheckingSession(true);
+      fetch('/api/auth/oidc/session', {
+        method: 'POST',
+        credentials: 'include',
+        headers: { 'Content-Type': 'application/json' },
+      })
+        .then(async (resp) => {
+          if (!resp.ok) return null;
+          return (await resp.json()) as { token?: string; user?: AuthUser };
+        })
+        .then((data) => {
+          if (!cancelled && data?.token && data?.user) {
+            setAuthToken(data.token);
+            setUser(data.user);
+          }
+        })
+        .catch(() => {
+          // fall through to unauthenticated state
+        })
+        .finally(() => {
+          if (!cancelled) {
+            setCheckingSession(false);
+          }
+        });
+      return () => {
+        cancelled = true;
+      };
+    }
+
     const token = getAuthToken();
     if (!token) {
       setCheckingSession(false);
       return;
     }
-    let cancelled = false;
     apiFetch<{ user: AuthUser }>('/api/auth/me')
       .then((res) => {
         if (!cancelled) {
