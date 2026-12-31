@@ -10,12 +10,15 @@ set -euo pipefail
 # Optional flags:
 #   --repo <owner/repo>    GitHub repository (or set GITHUB_REPO env var)
 #   --ref <branch|tag|sha> Git branch, tag, or commit (default: main, or GITHUB_REF env var)
+#   --commit <sha>         Explicit commit SHA being installed
+#   --version <label>      Explicit version/tag label to record in .deploy-meta.json
 #   --force, -f            Force dependency reinstall, rebuild, and service restart
 #   --non-interactive, -y  Skip config prompts and use defaults for missing keys
 
 REPO="${GITHUB_REPO:-}"
 REF="${GITHUB_REF:-main}"
 COMMIT_SHA=""
+VERSION_LABEL="${DEPLOY_VERSION:-}"
 INSTALL_ARGS=()
 NON_INTERACTIVE=false
 
@@ -43,6 +46,14 @@ while [[ $# -gt 0 ]]; do
       ;;
     --commit=*)
       COMMIT_SHA="${1#*=}"
+      shift
+      ;;
+    --version)
+      VERSION_LABEL="${2:-}"
+      shift 2
+      ;;
+    --version=*)
+      VERSION_LABEL="${1#*=}"
       shift
       ;;
     --force|-f)
@@ -94,6 +105,11 @@ if [[ -n "${COMMIT_SHA}" && ! "${COMMIT_SHA}" =~ ^[0-9A-Fa-f]{7,40}$ ]]; then
   exit 1
 fi
 
+if [[ -n "${VERSION_LABEL}" && ! "${VERSION_LABEL}" =~ ^[A-Za-z0-9._+-]{1,64}$ ]]; then
+  echo "Invalid version label format: '${VERSION_LABEL}'." >&2
+  exit 1
+fi
+
 if ! command -v curl >/dev/null 2>&1 || ! command -v tar >/dev/null 2>&1; then
   echo "==> Installing curl and tar..."
   export DEBIAN_FRONTEND=noninteractive
@@ -106,6 +122,42 @@ if [[ -z "${COMMIT_SHA}" ]]; then
   RESOLVED_SHA="$(curl -fsSL -H 'Accept: application/vnd.github+json' -H 'User-Agent: Samba-Manager-Console' "https://api.github.com/repos/${REPO}/commits/${REF}" 2>/dev/null | grep -oE '"sha"[[:space:]]*:[[:space:]]*"[0-9a-f]{40}"' | head -n 1 | grep -oE '[0-9a-f]{40}' || true)"
   if [[ -n "${RESOLVED_SHA}" ]]; then
     COMMIT_SHA="${RESOLVED_SHA}"
+  fi
+fi
+
+# Resolve version label from --version, semver --ref, or GitHub tags matching commit/latest tag
+if [[ -z "${VERSION_LABEL}" ]]; then
+  if [[ "${REF}" =~ ^v?[0-9]+\.[0-9]+\.[0-9]+([.-][A-Za-z0-9._-]+)?$ ]]; then
+    VERSION_LABEL="${REF}"
+  elif command -v node >/dev/null 2>&1; then
+    TAGS_JSON="$(curl -fsSL -H 'Accept: application/vnd.github+json' -H 'User-Agent: Samba-Manager-Console' "https://api.github.com/repos/${REPO}/tags?per_page=20" 2>/dev/null || true)"
+    if [[ -n "${TAGS_JSON}" ]]; then
+      VERSION_LABEL="$(TAGS_JSON="${TAGS_JSON}" COMMIT_SHA="${COMMIT_SHA}" node --input-type=commonjs -e '
+        try {
+          const tags = JSON.parse(process.env.TAGS_JSON || "[]");
+          if (!Array.isArray(tags)) process.exit(0);
+          const commit = (process.env.COMMIT_SHA || "").toLowerCase();
+          const re = /^v?\d+\.\d+\.\d+/i;
+          const norm = (s) => s.replace(/^v/i, "").split("-")[0].split(".").map((n) => parseInt(n, 10) || 0);
+          const cmp = (a, b) => {
+            const pa = norm(a), pb = norm(b);
+            for (let i = 0; i < Math.max(pa.length, pb.length, 3); i++) {
+              if ((pa[i] || 0) !== (pb[i] || 0)) return (pa[i] || 0) - (pb[i] || 0);
+            }
+            return 0;
+          };
+          const valid = tags.filter((t) => t && typeof t.name === "string" && re.test(t.name) && t.commit && typeof t.commit.sha === "string");
+          if (commit) {
+            const exact = valid.find((t) => t.commit.sha.toLowerCase().startsWith(commit.slice(0, 7)));
+            if (exact) { process.stdout.write(exact.name); process.exit(0); }
+          }
+          valid.sort((a, b) => cmp(b.name, a.name));
+          if (valid.length > 0) {
+            process.stdout.write(commit ? `${valid[0].name}+${commit.slice(0, 7)}` : valid[0].name);
+          }
+        } catch {}
+      ' 2>/dev/null || true)"
+    fi
   fi
 fi
 
@@ -130,6 +182,13 @@ if [[ -z "${SRC_DIR}" || ! -f "${SRC_DIR}/deploy/install-ubuntu.sh" ]]; then
   exit 1
 fi
 
+INSTALLED_AT="$(date -u +"%Y-%m-%dT%H:%M:%SZ")"
+export DEPLOY_REPO="${REPO}"
+export DEPLOY_REF="${REF}"
+export DEPLOY_COMMIT="${COMMIT_SHA}"
+export DEPLOY_VERSION="${VERSION_LABEL}"
+export DEPLOY_INSTALLED_AT="${INSTALLED_AT}"
+
 echo "==> Launching Samba & AD Console installer..."
 # When run via `curl ... | sudo bash`, reconnect stdin to /dev/tty so config prompts work.
 if [[ "${NON_INTERACTIVE}" == false && ! -t 0 && -r /dev/tty ]]; then
@@ -139,12 +198,11 @@ else
 fi
 
 if [[ -d "/opt/samba-console" ]]; then
-  INSTALLED_AT="$(date -u +"%Y-%m-%dT%H:%M:%SZ")"
   if [[ -n "${COMMIT_SHA}" ]]; then
     printf '%s\n' "${COMMIT_SHA}" > /opt/samba-console/.deploy-commit
   fi
-  printf '{"repo":"%s","ref":"%s","commit":"%s","installedAt":"%s"}\n' \
-    "${REPO}" "${REF}" "${COMMIT_SHA}" "${INSTALLED_AT}" > /opt/samba-console/.deploy-meta.json
+  printf '{"repo":"%s","ref":"%s","commit":"%s","version":"%s","installedAt":"%s"}\n' \
+    "${REPO}" "${REF}" "${COMMIT_SHA}" "${VERSION_LABEL}" "${INSTALLED_AT}" > /opt/samba-console/.deploy-meta.json
   chmod 644 /opt/samba-console/.deploy-meta.json
   [[ -f /opt/samba-console/.deploy-commit ]] && chmod 644 /opt/samba-console/.deploy-commit || true
 fi

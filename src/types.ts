@@ -566,13 +566,20 @@ export interface AppUpdateInstallStatus {
   mode: ServerMode;
 }
 
+export type AppUpdateChannel = 'branch' | 'release';
+
 export interface AppUpdateCheckResult {
   repo: string;
   ref: string;
+  channel?: AppUpdateChannel;
   currentVersion: string;
   currentCommit: string | null;
+  currentRef?: string | null;
+  versionSource?: 'deploy-meta' | 'git-tag' | 'package';
   installedAt: string | null;
   latestVersion: string | null;
+  latestTag?: string | null;
+  latestTagCommit?: string | null;
   latestCommit: string | null;
   latestPublishedAt: string | null;
   releaseNotes: string | null;
@@ -611,8 +618,10 @@ export interface AppUpdateSettings {
   repoUrl: string;
   repo: string;
   branch: string;
+  channel: AppUpdateChannel;
   defaultRepoUrl: string;
   defaultBranch: string;
+  defaultChannel: AppUpdateChannel;
 }
 
 export type GpoStatusMode =

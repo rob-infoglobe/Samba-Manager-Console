@@ -2,15 +2,18 @@ import { spawn } from 'node:child_process';
 import fs from 'node:fs';
 import https from 'node:https';
 import path from 'node:path';
-import type { AppUpdateCheckResult, AppUpdateInstallStatus } from '../src/types.ts';
+import type { AppUpdateChannel, AppUpdateCheckResult, AppUpdateInstallStatus } from '../src/types.ts';
 
 export const DEFAULT_GITHUB_REPO = 'rob-infoglobe/Samba-Manager-Console';
 export const DEFAULT_GITHUB_URL = `https://github.com/${DEFAULT_GITHUB_REPO}`;
 export const DEFAULT_GITHUB_REF = 'main';
+export const DEFAULT_GITHUB_CHANNEL: AppUpdateChannel = 'branch';
 
 const REPO_RE = /^[A-Za-z0-9._-]+\/[A-Za-z0-9._-]+$/;
 const REF_RE = /^[A-Za-z0-9._/-]{1,64}$/;
 const SHA_RE = /^[0-9a-f]{7,40}$/i;
+const SEMVER_TAG_RE = /^v?\d+\.\d+\.\d+(?:[-+][A-Za-z0-9._-]+)?$/i;
+const VERSION_LABEL_RE = /^[A-Za-z0-9._+-]{1,64}$/;
 
 const UPDATE_STATUS_FILE = process.env.SAMBA_UPDATE_STATUS_FILE || '/var/lib/samba-console/update-status.json';
 const UPDATE_LOG_FILE = process.env.SAMBA_UPDATE_LOG_FILE || '/var/log/samba-console-update.log';
@@ -97,8 +100,68 @@ export function clearUpdateCheckCache(): void {
   cachedCheck = null;
 }
 
-export function readLocalAppVersion(): { version: string; commitSha: string | null; installedAt: string | null } {
+function isSemverTag(value: string): boolean {
+  return SEMVER_TAG_RE.test(value.trim());
+}
+
+function commitsMatch(a: string | null | undefined, b: string | null | undefined): boolean {
+  if (!a || !b) return false;
+  const na = a.trim().toLowerCase();
+  const nb = b.trim().toLowerCase();
+  if (na.length < 7 || nb.length < 7) return false;
+  return na === nb || na.startsWith(nb) || nb.startsWith(na);
+}
+
+function readGitTagForCommit(commitSha: string): string | null {
+  try {
+    const gitDir = path.resolve(process.cwd(), '.git');
+    if (!fs.existsSync(gitDir)) return null;
+    const matches: string[] = [];
+
+    const tagsDir = path.join(gitDir, 'refs', 'tags');
+    if (fs.existsSync(tagsDir)) {
+      const entries = fs.readdirSync(tagsDir);
+      for (const entry of entries) {
+        try {
+          const full = path.join(tagsDir, entry);
+          if (!fs.statSync(full).isFile()) continue;
+          const sha = fs.readFileSync(full, 'utf8').trim().toLowerCase();
+          if (commitsMatch(sha, commitSha)) matches.push(entry);
+        } catch {
+          // ignore unreadable tag file
+        }
+      }
+    }
+
+    const packedRefsPath = path.join(gitDir, 'packed-refs');
+    if (fs.existsSync(packedRefsPath)) {
+      const lines = fs.readFileSync(packedRefsPath, 'utf8').split(/\r?\n/);
+      for (const line of lines) {
+        if (!line || line.startsWith('#') || line.startsWith('^')) continue;
+        const m = line.match(/^([0-9a-f]{40})\s+refs\/tags\/([^\s]+)$/i);
+        if (m && commitsMatch(m[1], commitSha)) {
+          matches.push(m[2]);
+        }
+      }
+    }
+
+    if (matches.length === 0) return null;
+    matches.sort((a, b) => compareSemver(b, a));
+    return matches[0];
+  } catch {
+    return null;
+  }
+}
+
+export function readLocalAppVersion(): {
+  version: string;
+  commitSha: string | null;
+  deployedRef: string | null;
+  installedAt: string | null;
+  versionSource: 'deploy-meta' | 'git-tag' | 'package';
+} {
   let version = '0.0.0';
+  let versionSource: 'deploy-meta' | 'git-tag' | 'package' = 'package';
   try {
     const pkgRaw = fs.readFileSync(path.resolve(process.cwd(), 'package.json'), 'utf8');
     const pkg = JSON.parse(pkgRaw) as { version?: string };
@@ -110,6 +173,7 @@ export function readLocalAppVersion(): { version: string; commitSha: string | nu
   }
 
   let commitSha: string | null = null;
+  let deployedRef: string | null = null;
   let installedAt: string | null = null;
 
   try {
@@ -117,12 +181,28 @@ export function readLocalAppVersion(): { version: string; commitSha: string | nu
       const meta = JSON.parse(fs.readFileSync(DEPLOY_META_FILE, 'utf8')) as {
         commit?: string;
         installedAt?: string;
+        ref?: string;
+        version?: string;
+        tag?: string;
       };
       if (meta.commit && SHA_RE.test(meta.commit.trim())) {
         commitSha = meta.commit.trim().toLowerCase();
       }
+      if (typeof meta.ref === 'string' && meta.ref.trim()) {
+        deployedRef = meta.ref.trim();
+      }
       if (typeof meta.installedAt === 'string' && meta.installedAt.trim()) {
         installedAt = meta.installedAt.trim();
+      }
+      const metaVersion = (typeof meta.version === 'string' && meta.version.trim())
+        || (typeof meta.tag === 'string' && meta.tag.trim())
+        || '';
+      if (metaVersion && metaVersion !== '0.0.0') {
+        version = metaVersion;
+        versionSource = 'deploy-meta';
+      } else if (deployedRef && isSemverTag(deployedRef)) {
+        version = deployedRef;
+        versionSource = 'deploy-meta';
       }
     }
   } catch {
@@ -161,7 +241,15 @@ export function readLocalAppVersion(): { version: string; commitSha: string | nu
     }
   }
 
-  return { version, commitSha, installedAt };
+  if (commitSha && versionSource === 'package') {
+    const gitTag = readGitTagForCommit(commitSha);
+    if (gitTag) {
+      version = gitTag;
+      versionSource = 'git-tag';
+    }
+  }
+
+  return { version, commitSha, deployedRef, installedAt, versionSource };
 }
 
 function compareSemver(a: string, b: string): number {
@@ -244,10 +332,75 @@ function isLiveInstallHost(): boolean {
   }
 }
 
-export async function checkGithubForUpdates(options: { force?: boolean; ref?: string; repo?: string } = {}): Promise<AppUpdateCheckResult> {
+interface GithubTagEntry {
+  name?: string;
+  commit?: { sha?: string };
+}
+
+interface GithubReleaseEntry {
+  tag_name?: string;
+  name?: string;
+  body?: string;
+  html_url?: string;
+  published_at?: string;
+  target_commitish?: string;
+}
+
+async function fetchReleaseAndTagsMeta(repo: string): Promise<{
+  release: GithubReleaseEntry | null;
+  tags: Array<{ name: string; sha: string }>;
+  latestTag: string | null;
+  latestTagCommit: string | null;
+}> {
+  const [releaseResp, tagsResp] = await Promise.all([
+    fetchGithubJson<GithubReleaseEntry>(`/repos/${repo}/releases/latest`).catch(() => ({ status: 0, data: null })),
+    fetchGithubJson<GithubTagEntry[]>(`/repos/${repo}/tags?per_page=20`).catch(() => ({ status: 0, data: null })),
+  ]);
+
+  const release = releaseResp.status === 200 && releaseResp.data?.tag_name ? releaseResp.data : null;
+  const tags: Array<{ name: string; sha: string }> = [];
+  if (tagsResp.status === 200 && Array.isArray(tagsResp.data)) {
+    for (const t of tagsResp.data) {
+      if (typeof t.name === 'string' && t.name.trim() && typeof t.commit?.sha === 'string' && SHA_RE.test(t.commit.sha)) {
+        tags.push({ name: t.name.trim(), sha: t.commit.sha.trim().toLowerCase() });
+      }
+    }
+  }
+
+  const semverTags = tags.filter((t) => isSemverTag(t.name)).sort((a, b) => compareSemver(b.name, a.name));
+  const releaseTagName = release?.tag_name?.trim() || null;
+  const matchedReleaseTag = releaseTagName
+    ? tags.find((t) => t.name.toLowerCase() === releaseTagName.toLowerCase()) || null
+    : null;
+
+  let latestTag: string | null = null;
+  let latestTagCommit: string | null = null;
+  if (semverTags.length > 0 && releaseTagName) {
+    if (compareSemver(semverTags[0].name, releaseTagName) > 0) {
+      latestTag = semverTags[0].name;
+      latestTagCommit = semverTags[0].sha;
+    } else {
+      latestTag = releaseTagName;
+      latestTagCommit = matchedReleaseTag?.sha || null;
+    }
+  } else if (semverTags.length > 0) {
+    latestTag = semverTags[0].name;
+    latestTagCommit = semverTags[0].sha;
+  } else if (releaseTagName) {
+    latestTag = releaseTagName;
+    latestTagCommit = matchedReleaseTag?.sha || null;
+  }
+
+  return { release, tags, latestTag, latestTagCommit };
+}
+
+export async function checkGithubForUpdates(
+  options: { force?: boolean; ref?: string; repo?: string; channel?: AppUpdateChannel } = {}
+): Promise<AppUpdateCheckResult> {
   const repo = options.repo && isValidGithubRepo(options.repo) ? options.repo : getConfiguredGithubRepo();
   const ref = options.ref && isValidGithubRef(options.ref) ? options.ref : getConfiguredGithubRef();
-  const cacheKey = `${repo}@${ref}`;
+  const channel: AppUpdateChannel = options.channel === 'release' ? 'release' : DEFAULT_GITHUB_CHANNEL;
+  const cacheKey = `${repo}@${ref}:${channel}`;
   const now = Date.now();
   if (!options.force && cachedCheck && cachedCheck.key === cacheKey && cachedCheck.expiresAt > now) {
     return cachedCheck.value;
@@ -260,10 +413,15 @@ export async function checkGithubForUpdates(options: { force?: boolean; ref?: st
   const base: AppUpdateCheckResult = {
     repo,
     ref,
+    channel,
     currentVersion: local.version,
     currentCommit: local.commitSha,
+    currentRef: local.deployedRef,
+    versionSource: local.versionSource,
     installedAt: local.installedAt,
     latestVersion: null,
+    latestTag: null,
+    latestTagCommit: null,
     latestCommit: null,
     latestPublishedAt: null,
     releaseNotes: null,
@@ -276,74 +434,116 @@ export async function checkGithubForUpdates(options: { force?: boolean; ref?: st
   };
 
   try {
-    // 1. Prefer formal GitHub Release if one is published
-    const releaseResp = await fetchGithubJson<{
-      tag_name?: string;
-      name?: string;
-      body?: string;
-      html_url?: string;
-      published_at?: string;
-      target_commitish?: string;
-    }>(`/repos/${repo}/releases/latest`);
+    if (channel === 'release') {
+      const meta = await fetchReleaseAndTagsMeta(repo);
+      if (meta.release?.tag_name) {
+        const latestTag = meta.release.tag_name.trim();
+        let releaseCommit =
+          meta.tags.find((t) => t.name.toLowerCase() === latestTag.toLowerCase())?.sha || null;
+        if (!releaseCommit) {
+          const tagCommitResp = await fetchGithubJson<{ sha?: string }>(
+            `/repos/${repo}/commits/${encodeURIComponent(latestTag)}`
+          ).catch(() => ({ status: 0, data: null }));
+          if (tagCommitResp.status === 200 && tagCommitResp.data?.sha && SHA_RE.test(tagCommitResp.data.sha)) {
+            releaseCommit = tagCommitResp.data.sha.trim().toLowerCase();
+          }
+        }
 
-    if (releaseResp.status === 200 && releaseResp.data?.tag_name) {
-      const latestTag = releaseResp.data.tag_name.trim();
-      const cmp = compareSemver(latestTag, local.version);
-      const result: AppUpdateCheckResult = {
-        ...base,
-        source: 'release',
-        latestVersion: latestTag,
-        latestPublishedAt: releaseResp.data.published_at || null,
-        releaseNotes: typeof releaseResp.data.body === 'string' ? releaseResp.data.body.slice(0, 2000) : null,
-        releaseUrl:
-          typeof releaseResp.data.html_url === 'string' && releaseResp.data.html_url.startsWith('https://github.com/')
-            ? releaseResp.data.html_url
-            : `https://github.com/${repo}/releases/latest`,
-        updateAvailable: cmp > 0,
-      };
-      cachedCheck = { key: cacheKey, expiresAt: now + 60_000, value: result };
-      return result;
+        const matchedLocalTag =
+          local.commitSha && local.versionSource === 'package'
+            ? meta.tags.find((t) => commitsMatch(t.sha, local.commitSha))?.name || null
+            : null;
+        const effectiveLocalVersion = matchedLocalTag || local.version;
+        const effectiveVersionSource = matchedLocalTag ? 'git-tag' : local.versionSource;
+
+        let updateAvailable: boolean;
+        if (local.commitSha && releaseCommit) {
+          updateAvailable = !commitsMatch(releaseCommit, local.commitSha);
+        } else {
+          updateAvailable = compareSemver(latestTag, effectiveLocalVersion) > 0;
+        }
+
+        const result: AppUpdateCheckResult = {
+          ...base,
+          currentVersion: effectiveLocalVersion,
+          versionSource: effectiveVersionSource,
+          source: 'release',
+          latestVersion: latestTag,
+          latestTag,
+          latestTagCommit: releaseCommit,
+          latestCommit: releaseCommit,
+          latestPublishedAt: meta.release.published_at || null,
+          releaseNotes: typeof meta.release.body === 'string' ? meta.release.body.slice(0, 2000) : null,
+          releaseUrl:
+            typeof meta.release.html_url === 'string' && meta.release.html_url.startsWith('https://github.com/')
+              ? meta.release.html_url
+              : `https://github.com/${repo}/releases/latest`,
+          updateAvailable,
+        };
+        cachedCheck = { key: cacheKey, expiresAt: now + 60_000, value: result };
+        return result;
+      }
+      // If no formal GitHub release exists, fall through to branch commit checking.
     }
 
-    // 2. Fall back to latest commit on the configured branch/ref
-    const commitResp = await fetchGithubJson<{
-      sha?: string;
-      html_url?: string;
-      commit?: {
-        message?: string;
-        committer?: { date?: string };
-      };
-    }>(`/repos/${repo}/commits/${encodeURIComponent(ref)}`);
+    // Default ('branch' channel): always check the latest commit on the configured branch/ref
+    // and attach latest tag/release metadata so updates don't stall waiting for a GitHub Release.
+    const [commitResp, meta] = await Promise.all([
+      fetchGithubJson<{
+        sha?: string;
+        html_url?: string;
+        commit?: {
+          message?: string;
+          committer?: { date?: string };
+        };
+      }>(`/repos/${repo}/commits/${encodeURIComponent(ref)}`),
+      fetchReleaseAndTagsMeta(repo),
+    ]);
 
     if (commitResp.status === 200 && commitResp.data?.sha) {
       const latestSha = commitResp.data.sha.trim().toLowerCase();
       const shortLatest = latestSha.slice(0, 7);
-      const localMatches =
-        Boolean(local.commitSha) &&
-        (latestSha.startsWith(local.commitSha!) || local.commitSha!.startsWith(shortLatest));
+      const localMatchesCommit = commitsMatch(latestSha, local.commitSha);
+      const matchedLocalTag =
+        local.commitSha && (local.versionSource === 'package' || local.version === '0.0.0')
+          ? meta.tags.find((t) => commitsMatch(t.sha, local.commitSha))?.name || null
+          : null;
+      const effectiveLocalVersion = matchedLocalTag || local.version;
+      const effectiveVersionSource = matchedLocalTag ? 'git-tag' : local.versionSource;
+
+      const latestTagMatchesHead = Boolean(meta.latestTag && meta.latestTagCommit && commitsMatch(meta.latestTagCommit, latestSha));
+      const latestVersionLabel = meta.latestTag
+        ? latestTagMatchesHead
+          ? meta.latestTag
+          : `${meta.latestTag}+${shortLatest}`
+        : shortLatest;
+
       const msg = commitResp.data.commit?.message || '';
       const result: AppUpdateCheckResult = {
         ...base,
+        currentVersion: effectiveLocalVersion,
+        versionSource: effectiveVersionSource,
         source: 'commit',
         latestCommit: latestSha,
-        latestVersion: shortLatest,
+        latestTag: meta.latestTag,
+        latestTagCommit: meta.latestTagCommit,
+        latestVersion: latestVersionLabel,
         latestPublishedAt: commitResp.data.commit?.committer?.date || null,
-        releaseNotes: msg ? msg.slice(0, 1200) : null,
+        releaseNotes: msg ? msg.slice(0, 1200) : (meta.release?.body ? meta.release.body.slice(0, 1200) : null),
         releaseUrl:
           typeof commitResp.data.html_url === 'string' && commitResp.data.html_url.startsWith('https://github.com/')
             ? commitResp.data.html_url
             : `https://github.com/${repo}/commits/${ref}`,
-        updateAvailable: local.commitSha ? !localMatches : true,
+        updateAvailable: local.commitSha ? !localMatchesCommit : true,
       };
       cachedCheck = { key: cacheKey, expiresAt: now + 60_000, value: result };
       return result;
     }
 
-    const errResult: AppUpdateCheckResult = {
+    return {
       ...base,
-      error: `GitHub API returned HTTP ${commitResp.status || releaseResp.status}.`,
+      error: `GitHub API returned HTTP ${commitResp.status || 0}.`,
     };
-    return errResult;
   } catch (err) {
     return {
       ...base,
@@ -408,14 +608,17 @@ export function triggerSelfUpdate(options: {
   repo?: string;
   ref?: string;
   targetLabel?: string;
+  versionLabel?: string | null;
   commitSha?: string | null;
   forceLiveMode: boolean;
 }): AppUpdateInstallStatus {
   const repo = options.repo && isValidGithubRepo(options.repo) ? options.repo : getConfiguredGithubRepo();
   const ref = options.ref && isValidGithubRef(options.ref) ? options.ref : getConfiguredGithubRef();
   const commitSha = options.commitSha && SHA_RE.test(options.commitSha) ? options.commitSha.toLowerCase() : null;
+  const rawVersion = options.versionLabel?.trim() || '';
+  const versionLabel = rawVersion && VERSION_LABEL_RE.test(rawVersion) ? rawVersion : '';
   const startedAt = new Date().toISOString();
-  const targetLabel = options.targetLabel || commitSha?.slice(0, 7) || ref;
+  const targetLabel = options.targetLabel || versionLabel || commitSha?.slice(0, 7) || ref;
 
   if (!options.forceLiveMode || !isLiveInstallHost()) {
     simulatedInstallStatus = {
@@ -496,6 +699,7 @@ BOOTSTRAP_COPY="$6"
 STARTED_AT="$7"
 LABEL="$8"
 SELF_SCRIPT="$9"
+VERSION_LABEL="\${10:-}"
 
 cleanup_updater() {
   rm -f "$BOOTSTRAP_COPY" "$SELF_SCRIPT" 2>/dev/null || true
@@ -528,6 +732,12 @@ sleep 1
 ARGS=(--repo "$REPO" --ref "$REF" --non-interactive)
 if [[ -n "$COMMIT" ]]; then
   ARGS+=(--commit "$COMMIT")
+fi
+if [[ -n "$VERSION_LABEL" ]]; then
+  export DEPLOY_VERSION="$VERSION_LABEL"
+  if grep -q -- '--version)' "$BOOTSTRAP_COPY" 2>/dev/null; then
+    ARGS+=(--version "$VERSION_LABEL")
+  fi
 fi
 
 if bash "$BOOTSTRAP_COPY" "\${ARGS[@]}" >> "$LOG_FILE" 2>&1; then
@@ -570,6 +780,7 @@ fi
     startedAt,
     targetLabel,
     tmpRunner,
+    versionLabel,
   ];
 
   const child = hasSystemdRun

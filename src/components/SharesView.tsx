@@ -1,6 +1,6 @@
 import React, { useCallback, useEffect, useMemo, useState } from 'react';
 import { FolderOpen, Plus, RefreshCw, Trash2 } from 'lucide-react';
-import type { AuthUser, FleetShareEntry, FleetShareServerStatus, FleetSharesResponse, SmbShare } from '../types.ts';
+import type { AuthUser, FleetShareEntry, FleetShareServerStatus, FleetSharesResponse, SambaRole, SmbShare } from '../types.ts';
 import type { PeerWithSession } from './SettingsView.tsx';
 import { ApiError, apiFetch, apiFetchForPeer } from '../api.ts';
 import { FolderBrowserModal } from './FolderBrowserModal.tsx';
@@ -28,6 +28,8 @@ import { SortableHeader, TableFooter, TableSearchInput, useClientTable } from '.
 type PermLevel = 'none' | 'read' | 'write' | 'admin' | 'deny';
 
 interface PrincipalLists {
+  role?: SambaRole;
+  isDomainJoined?: boolean;
   unix: string[];
   adUsers: Array<{ name: string; displayName: string; domainPrincipal: string }>;
   adGroups: Array<{ name: string; displayName: string; domainPrincipal: string }>;
@@ -97,6 +99,7 @@ function setLevel(share: SmbShare, principal: string, level: PermLevel): SmbShar
 
 export function SharesView({
   user,
+  serverRole,
   peers = [],
   isRemoteContext = false,
   localHostname = 'local',
@@ -104,6 +107,7 @@ export function SharesView({
   onNotify,
 }: {
   user: AuthUser;
+  serverRole?: SambaRole;
   peers?: PeerWithSession[];
   isRemoteContext?: boolean;
   localHostname?: string;
@@ -112,6 +116,7 @@ export function SharesView({
 }) {
   const canEdit = user.role === 'root' || user.capabilities.manageShares;
   const unifiedAvailable = user.accountType === 'ad' && !isRemoteContext && peers.length > 0;
+  const localIsDomainJoined = serverRole === 'ad_dc' || serverRole === 'member';
 
   const [shares, setShares] = useState<Array<FleetShareEntry | SmbShare>>([]);
   const [fleetServers, setFleetServers] = useState<FleetShareServerStatus[]>([]);
@@ -125,6 +130,9 @@ export function SharesView({
   const [targetServerId, setTargetServerId] = useState<string>('local');
   const [isNew, setIsNew] = useState(false);
   const [drawerTab, setDrawerTab] = useState<'general' | 'permissions' | 'advanced'>('general');
+  const [showAdGroups, setShowAdGroups] = useState<boolean>(localIsDomainJoined);
+  const [showUnixGroups, setShowUnixGroups] = useState<boolean>(!localIsDomainJoined);
+  const [showAdUsers, setShowAdUsers] = useState<boolean>(false);
   const [customPrincipal, setCustomPrincipal] = useState('');
   const [newExtraKey, setNewExtraKey] = useState('');
   const [newExtraVal, setNewExtraVal] = useState('');
@@ -132,6 +140,28 @@ export function SharesView({
   const [busy, setBusy] = useState(false);
   const [deleteTarget, setDeleteTarget] = useState<{ share: SmbShare; serverId: string; serverName: string } | null>(null);
   const [browseOpen, setBrowseOpen] = useState(false);
+
+  const isTargetDomainJoined = useCallback(
+    (srvId: string, loadedPrincipals?: PrincipalLists) => {
+      if (loadedPrincipals && typeof loadedPrincipals.isDomainJoined === 'boolean') {
+        return loadedPrincipals.isDomainJoined;
+      }
+      if (srvId === 'local' || !unifiedAvailable) {
+        if (typeof serverRole === 'string') return serverRole === 'ad_dc' || serverRole === 'member';
+        return user.accountType === 'ad';
+      }
+      const peer = peers.find((p) => p.id === srvId);
+      if (peer?.roleHint) return peer.roleHint === 'ad_dc' || peer.roleHint === 'member';
+      return localIsDomainJoined || user.accountType === 'ad';
+    },
+    [localIsDomainJoined, peers, serverRole, unifiedAvailable, user.accountType]
+  );
+
+  const applyPrincipalToggleDefaults = useCallback((domainJoined: boolean) => {
+    setShowAdGroups(domainJoined);
+    setShowUnixGroups(!domainJoined);
+    setShowAdUsers(false);
+  }, []);
 
   const browseFetchFn = useCallback(
     <T,>(url: string, opts?: RequestInit) =>
@@ -197,12 +227,15 @@ export function SharesView({
   }, [load]);
 
   const loadPrincipalsForServer = useCallback(
-    async (serverId: string) => {
+    async (serverId: string, resetToggles = false) => {
       if (!unifiedAvailable) return;
       setPrincipalsLoading(true);
       try {
         const pRes = await apiFetchForPeer<PrincipalLists>(serverId, '/api/principals');
         setPrincipals(pRes);
+        if (resetToggles) {
+          applyPrincipalToggleDefaults(isTargetDomainJoined(serverId, pRes));
+        }
       } catch (err) {
         if (err instanceof ApiError && err.needsPeerAuth && onRequestPeerAuth) {
           const peer = peers.find((p) => p.id === serverId);
@@ -212,7 +245,7 @@ export function SharesView({
         setPrincipalsLoading(false);
       }
     },
-    [onRequestPeerAuth, peers, unifiedAvailable]
+    [applyPrincipalToggleDefaults, isTargetDomainJoined, onRequestPeerAuth, peers, unifiedAvailable]
   );
 
   const serverLabelById = useMemo(() => {
@@ -280,25 +313,43 @@ export function SharesView({
     },
   });
 
-  const knownPrincipals = useMemo(() => {
-    const list = new Set<string>([
-      ...principals.adGroups.map((g) => g.domainPrincipal),
-      ...principals.adUsers.map((u) => u.domainPrincipal),
-      ...principals.unix.slice(0, 12),
-    ]);
-    if (editing) {
-      [
-        ...editing.validUsers,
-        ...editing.readList,
-        ...editing.writeList,
-        ...editing.adminUsers,
-        ...editing.invalidUsers,
-      ].forEach((p) => list.add(p));
+  const unixGroupsList = useMemo(
+    () => principals.unix.filter((p) => p.startsWith('@')),
+    [principals.unix]
+  );
+
+  const assignedPrincipalSet = useMemo(() => {
+    const set = new Set<string>();
+    if (!editing) return set;
+    for (const p of [
+      ...editing.validUsers,
+      ...editing.readList,
+      ...editing.writeList,
+      ...editing.adminUsers,
+      ...editing.invalidUsers,
+    ]) {
+      set.add(p);
     }
+    return set;
+  }, [editing]);
+
+  const knownPrincipals = useMemo(() => {
+    const list = new Set<string>();
+    if (showAdGroups) {
+      for (const g of principals.adGroups) list.add(g.domainPrincipal);
+    }
+    if (showUnixGroups) {
+      for (const g of unixGroupsList) list.add(g);
+    }
+    if (showAdUsers) {
+      for (const u of principals.adUsers) list.add(u.domainPrincipal);
+    }
+    // Always keep principals explicitly assigned to this share visible so active ACLs are never hidden.
+    for (const p of assignedPrincipalSet) list.add(p);
     return Array.from(list).sort((a, b) =>
       a.replace(/^@/, '').localeCompare(b.replace(/^@/, ''), undefined, { numeric: true, sensitivity: 'base' })
     );
-  }, [principals, editing]);
+  }, [assignedPrincipalSet, principals.adGroups, principals.adUsers, showAdGroups, showAdUsers, showUnixGroups, unixGroupsList]);
 
   const openCreate = () => {
     const initialTarget =
@@ -307,10 +358,16 @@ export function SharesView({
     setTargetServerId(initialTarget);
     setIsNew(true);
     setDrawerTab('general');
+    setCustomPrincipal('');
+    setNewExtraKey('');
+    setNewExtraVal('');
+    applyPrincipalToggleDefaults(
+      isTargetDomainJoined(initialTarget, initialTarget === 'local' ? principals : undefined)
+    );
     setError(null);
     setDrawerOpen(true);
     if (unifiedAvailable) {
-      void loadPrincipalsForServer(initialTarget);
+      void loadPrincipalsForServer(initialTarget, true);
     }
   };
 
@@ -320,10 +377,16 @@ export function SharesView({
     setTargetServerId(srvId);
     setIsNew(false);
     setDrawerTab('general');
+    setCustomPrincipal('');
+    setNewExtraKey('');
+    setNewExtraVal('');
+    applyPrincipalToggleDefaults(
+      isTargetDomainJoined(srvId, srvId === 'local' ? principals : undefined)
+    );
     setError(null);
     setDrawerOpen(true);
     if (unifiedAvailable) {
-      void loadPrincipalsForServer(srvId);
+      void loadPrincipalsForServer(srvId, true);
     }
   };
 
@@ -679,7 +742,8 @@ export function SharesView({
                       onChange={(e) => {
                         const nextId = e.target.value;
                         setTargetServerId(nextId);
-                        void loadPrincipalsForServer(nextId);
+                        applyPrincipalToggleDefaults(isTargetDomainJoined(nextId));
+                        void loadPrincipalsForServer(nextId, true);
                       }}
                       className={inputCls}
                     >
@@ -802,6 +866,71 @@ export function SharesView({
                   {principalsLoading ? ' Loading principals from target server...' : ''}
                 </p>
 
+                <div className="flex flex-wrap items-center justify-between gap-2 rounded-md border border-[#E2E8F0] bg-[#F8FAFC] px-3 py-2">
+                  <span className="text-[11px] font-medium uppercase tracking-wider text-[#64748B]">
+                    Show in matrix
+                  </span>
+                  <div className="flex flex-wrap items-center gap-2">
+                    <button
+                      type="button"
+                      aria-pressed={showAdGroups}
+                      onClick={() => setShowAdGroups((v) => !v)}
+                      className={`inline-flex items-center gap-1.5 rounded-md border px-2.5 py-1 text-xs font-medium cursor-pointer transition-colors ${
+                        showAdGroups
+                          ? 'border-[#0066CC] bg-[#EBF4FF] text-[#0052A3]'
+                          : 'border-[#CBD5E1] bg-white text-[#475569] hover:text-[#0F172A]'
+                      }`}
+                    >
+                      <span
+                        className={`h-2 w-2 rounded-full ${showAdGroups ? 'bg-[#0066CC]' : 'bg-[#CBD5E1]'}`}
+                        aria-hidden="true"
+                      />
+                      <span>AD Groups ({principals.adGroups.length})</span>
+                      <span className={`text-[10px] uppercase font-semibold ${showAdGroups ? 'text-[#0052A3]' : 'text-[#94A3B8]'}`}>
+                        {showAdGroups ? 'On' : 'Off'}
+                      </span>
+                    </button>
+                    <button
+                      type="button"
+                      aria-pressed={showUnixGroups}
+                      onClick={() => setShowUnixGroups((v) => !v)}
+                      className={`inline-flex items-center gap-1.5 rounded-md border px-2.5 py-1 text-xs font-medium cursor-pointer transition-colors ${
+                        showUnixGroups
+                          ? 'border-[#0066CC] bg-[#EBF4FF] text-[#0052A3]'
+                          : 'border-[#CBD5E1] bg-white text-[#475569] hover:text-[#0F172A]'
+                      }`}
+                    >
+                      <span
+                        className={`h-2 w-2 rounded-full ${showUnixGroups ? 'bg-[#0066CC]' : 'bg-[#CBD5E1]'}`}
+                        aria-hidden="true"
+                      />
+                      <span>Unix Groups ({unixGroupsList.length})</span>
+                      <span className={`text-[10px] uppercase font-semibold ${showUnixGroups ? 'text-[#0052A3]' : 'text-[#94A3B8]'}`}>
+                        {showUnixGroups ? 'On' : 'Off'}
+                      </span>
+                    </button>
+                    <button
+                      type="button"
+                      aria-pressed={showAdUsers}
+                      onClick={() => setShowAdUsers((v) => !v)}
+                      className={`inline-flex items-center gap-1.5 rounded-md border px-2.5 py-1 text-xs font-medium cursor-pointer transition-colors ${
+                        showAdUsers
+                          ? 'border-[#0066CC] bg-[#EBF4FF] text-[#0052A3]'
+                          : 'border-[#CBD5E1] bg-white text-[#475569] hover:text-[#0F172A]'
+                      }`}
+                    >
+                      <span
+                        className={`h-2 w-2 rounded-full ${showAdUsers ? 'bg-[#0066CC]' : 'bg-[#CBD5E1]'}`}
+                        aria-hidden="true"
+                      />
+                      <span>AD Users ({principals.adUsers.length})</span>
+                      <span className={`text-[10px] uppercase font-semibold ${showAdUsers ? 'text-[#0052A3]' : 'text-[#94A3B8]'}`}>
+                        {showAdUsers ? 'On' : 'Off'}
+                      </span>
+                    </button>
+                  </div>
+                </div>
+
                 {canEdit ? (
                   <div className="flex gap-2">
                     <input
@@ -826,26 +955,32 @@ export function SharesView({
                 ) : null}
 
                 <div className="rounded-md border border-[#E2E8F0] divide-y divide-[#E2E8F0] max-h-80 overflow-y-auto">
-                  {knownPrincipals.map((principal) => {
-                    const level = getLevel(editing, principal);
-                    return (
-                      <div key={principal} className="flex items-center justify-between gap-3 px-3 py-2 text-xs">
-                        <span className="font-mono text-[#0F172A] truncate">{principal}</span>
-                        <select
-                          value={level}
-                          disabled={!canEdit}
-                          onChange={(e) => setEditing(setLevel(editing, principal, e.target.value as PermLevel))}
-                          className="rounded border border-[#CBD5E1] bg-white px-2 py-1 text-xs text-[#0F172A]"
-                        >
-                          <option value="none">Not listed</option>
-                          <option value="read">Read</option>
-                          <option value="write">Read / Write</option>
-                          <option value="admin">Share Admin</option>
-                          <option value="deny">Denied</option>
-                        </select>
-                      </div>
-                    );
-                  })}
+                  {knownPrincipals.length === 0 ? (
+                    <div className="px-3 py-6 text-center text-xs text-[#64748B]">
+                      No principals match the active toggles. Turn on AD Groups, Unix Groups, or AD Users above, or add a custom principal.
+                    </div>
+                  ) : (
+                    knownPrincipals.map((principal) => {
+                      const level = getLevel(editing, principal);
+                      return (
+                        <div key={principal} className="flex items-center justify-between gap-3 px-3 py-2 text-xs">
+                          <span className="font-mono text-[#0F172A] truncate">{principal}</span>
+                          <select
+                            value={level}
+                            disabled={!canEdit}
+                            onChange={(e) => setEditing(setLevel(editing, principal, e.target.value as PermLevel))}
+                            className="rounded border border-[#CBD5E1] bg-white px-2 py-1 text-xs text-[#0F172A]"
+                          >
+                            <option value="none">Not listed</option>
+                            <option value="read">Read</option>
+                            <option value="write">Read / Write</option>
+                            <option value="admin">Share Admin</option>
+                            <option value="deny">Denied</option>
+                          </select>
+                        </div>
+                      );
+                    })
+                  )}
                 </div>
               </div>
             ) : null}

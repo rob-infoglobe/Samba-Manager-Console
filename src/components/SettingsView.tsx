@@ -16,6 +16,7 @@ import {
   X,
 } from 'lucide-react';
 import type {
+  AppUpdateChannel,
   AppUpdateSettings,
   AuthUser,
   DiscoveredPeer,
@@ -127,6 +128,7 @@ export function SettingsView({
   const [updateAutoCheck, setUpdateAutoCheck] = useState(true);
   const [updateRepoUrl, setUpdateRepoUrl] = useState('https://github.com/rob-infoglobe/Samba-Manager-Console');
   const [updateBranch, setUpdateBranch] = useState('main');
+  const [updateChannel, setUpdateChannel] = useState<AppUpdateChannel>('branch');
   const [savingUpdateSettings, setSavingUpdateSettings] = useState(false);
   const [updateSettingsError, setUpdateSettingsError] = useState<string | null>(null);
   const [checkingUpdates, setCheckingUpdates] = useState(false);
@@ -185,6 +187,7 @@ export function SettingsView({
       setUpdateAutoCheck(cfg.autoCheck);
       setUpdateRepoUrl(cfg.repoUrl);
       setUpdateBranch(cfg.branch);
+      setUpdateChannel(cfg.channel || 'branch');
       setUpdateSettingsError(null);
       return cfg;
     } catch (err) {
@@ -200,20 +203,23 @@ export function SettingsView({
     try {
       const prevRepo = updateSettings?.repoUrl;
       const prevBranch = updateSettings?.branch;
+      const prevChannel = updateSettings?.channel;
       const saved = await apiFetch<AppUpdateSettings>('/api/system/updates/settings', {
         method: 'PUT',
         body: JSON.stringify({
           autoCheck: updateAutoCheck,
           repoUrl: updateRepoUrl.trim(),
           branch: updateBranch.trim() || 'main',
+          channel: updateChannel,
         }),
       });
       setUpdateSettings(saved);
       setUpdateAutoCheck(saved.autoCheck);
       setUpdateRepoUrl(saved.repoUrl);
       setUpdateBranch(saved.branch);
+      setUpdateChannel(saved.channel || 'branch');
       onNotify('Saved GitHub update check preferences.');
-      if (saved.repoUrl !== prevRepo || saved.branch !== prevBranch) {
+      if (saved.repoUrl !== prevRepo || saved.branch !== prevBranch || saved.channel !== prevChannel) {
         await loadFleetUpdates(true);
       }
     } catch (err) {
@@ -919,6 +925,7 @@ export function SettingsView({
                           updateSettings?.defaultRepoUrl || 'https://github.com/rob-infoglobe/Samba-Manager-Console'
                         );
                         setUpdateBranch(updateSettings?.defaultBranch || 'main');
+                        setUpdateChannel(updateSettings?.defaultChannel || 'branch');
                         setUpdateSettingsError(null);
                       }}
                     >
@@ -948,7 +955,7 @@ export function SettingsView({
                 Automatically check GitHub for a new program version
               </label>
 
-              <div className="grid grid-cols-1 md:grid-cols-3 gap-3">
+              <div className="grid grid-cols-1 md:grid-cols-4 gap-3">
                 <div className="md:col-span-2">
                   <Field label="GitHub Repository URL">
                     <input
@@ -962,6 +969,17 @@ export function SettingsView({
                     />
                   </Field>
                 </div>
+                <Field label="Update Channel">
+                  <select
+                    className={inputCls}
+                    value={updateChannel}
+                    disabled={!canInstallUpdates || savingUpdateSettings}
+                    onChange={(e) => setUpdateChannel(e.target.value === 'release' ? 'release' : 'branch')}
+                  >
+                    <option value="branch">Branch commits (recommended)</option>
+                    <option value="release">GitHub releases only</option>
+                  </select>
+                </Field>
                 <Field label="Branch / Ref">
                   <input
                     type="text"
@@ -1001,12 +1019,18 @@ export function SettingsView({
                   <div>
                     <p className="text-[#64748B] font-medium">Current Local Version</p>
                     <p className="mt-1 font-mono text-sm text-[#0F172A] tabular-nums">
-                      {fleetUpdates.latest.currentVersion}
+                      {fleetUpdates.latest.currentVersion && fleetUpdates.latest.currentVersion !== '0.0.0'
+                        ? fleetUpdates.latest.currentVersion
+                        : fleetUpdates.latest.currentCommit
+                          ? fleetUpdates.latest.currentCommit.slice(0, 7)
+                          : fleetUpdates.latest.currentVersion}
                     </p>
                     <p className="mt-0.5 font-mono text-[11px] text-[#64748B]">
                       {fleetUpdates.latest.currentCommit
-                        ? `Commit ${fleetUpdates.latest.currentCommit.slice(0, 7)}`
-                        : 'No deployed commit metadata'}
+                        ? `Commit ${fleetUpdates.latest.currentCommit.slice(0, 7)}${fleetUpdates.latest.currentRef ? ` · ${fleetUpdates.latest.currentRef}` : ''}`
+                        : fleetUpdates.latest.currentRef
+                          ? `Ref ${fleetUpdates.latest.currentRef}`
+                          : 'No deployed commit metadata'}
                     </p>
                   </div>
                   <div>
@@ -1020,6 +1044,9 @@ export function SettingsView({
                           : 'Unavailable')}
                     </p>
                     <p className="mt-0.5 text-[11px] text-[#64748B]">
+                      {fleetUpdates.latest.latestCommit
+                        ? `Commit ${fleetUpdates.latest.latestCommit.slice(0, 7)} · `
+                        : ''}
                       Checked {formatDateTime(fleetUpdates.latest.checkedAt)}
                     </p>
                   </div>

@@ -47,6 +47,7 @@ import type {
   FleetUpdateServerStatus,
   FsBrowseEntry,
   FsBrowseResponse,
+  AppUpdateChannel,
   AppUpdateSettings,
   DnsAutoUpdateSettings,
   DnsAutoUpdateStatusResponse,
@@ -115,6 +116,7 @@ import { registerAdOpsRoutes } from './server/adRoutes.ts';
 import { registerPrintingRoutes } from './server/printingRoutes.ts';
 import { registerRadiusRoutes } from './server/radiusRoutes.ts';
 import {
+  DEFAULT_GITHUB_CHANNEL,
   DEFAULT_GITHUB_REF,
   DEFAULT_GITHUB_URL,
   checkGithubForUpdates,
@@ -1845,6 +1847,8 @@ app.get('/api/principals', requireAuth, async (_req, res) => {
   const wg = system.workgroup || state.workgroup;
   const cmpAlpha = (a: string, b: string) => a.localeCompare(b, undefined, { numeric: true, sensitivity: 'base' });
   res.json({
+    role: system.role,
+    isDomainJoined: system.role === 'ad_dc' || system.role === 'member',
     unix: readUnixPrincipals().sort((a, b) => cmpAlpha(a.replace(/^@/, ''), b.replace(/^@/, ''))),
     adUsers: [...adUsersList]
       .sort((a, b) => cmpAlpha(a.samAccountName, b.samAccountName))
@@ -8014,6 +8018,7 @@ app.all('/api/peers/:id/proxy/*', requireAuth, async (req: AuthedRequest, res) =
         const status = triggerSelfUpdate({
           ref: typeof req.body?.ref === 'string' ? req.body.ref : undefined,
           commitSha: typeof req.body?.commitSha === 'string' ? req.body.commitSha : null,
+          versionLabel: typeof req.body?.versionLabel === 'string' ? req.body.versionLabel : null,
           targetLabel: typeof req.body?.targetLabel === 'string' ? req.body.targetLabel : undefined,
           forceLiveMode: false,
         });
@@ -10710,13 +10715,17 @@ function resolveUpdateSettings(): AppUpdateSettings {
   const repo = validated && validated.ok ? validated.repo : fallbackRepo;
   const repoUrl = validated && validated.ok ? validated.url : `https://github.com/${fallbackRepo}`;
   const branch = saved?.branch && isValidGithubRef(saved.branch) ? saved.branch : fallbackRef;
+  const channel: AppUpdateChannel =
+    saved?.channel === 'release' || saved?.channel === 'branch' ? saved.channel : DEFAULT_GITHUB_CHANNEL;
   return {
     autoCheck: saved?.autoCheck !== false,
     repoUrl,
     repo,
     branch,
+    channel,
     defaultRepoUrl: DEFAULT_GITHUB_URL,
     defaultBranch: DEFAULT_GITHUB_REF,
+    defaultChannel: DEFAULT_GITHUB_CHANNEL,
   };
 }
 
@@ -10747,11 +10756,15 @@ app.put('/api/system/updates/settings', requireAuth, (req: AuthedRequest, res) =
       res.status(400).json({ error: 'Invalid Git branch or ref name.' });
       return;
     }
+    const rawChannel = req.body?.channel;
+    const channel: AppUpdateChannel =
+      rawChannel === 'release' ? 'release' : DEFAULT_GITHUB_CHANNEL;
 
     store.get().updateSettings = {
       autoCheck,
       repoUrl: urlCheck.url,
       branch,
+      channel,
     };
     store.save();
     clearUpdateCheckCache();
@@ -10761,7 +10774,7 @@ app.put('/api/system/updates/settings', requireAuth, (req: AuthedRequest, res) =
         actor: req.auth!.username,
         actorType: req.auth!.accountType,
         category: 'config',
-        summary: `Updated GitHub update settings (autoCheck=${autoCheck ? 'on' : 'off'}, repo=${urlCheck.repo}, branch=${branch})`,
+        summary: `Updated GitHub update settings (autoCheck=${autoCheck ? 'on' : 'off'}, channel=${channel}, repo=${urlCheck.repo}, branch=${branch})`,
         command: 'update-settings',
         mode: detectActiveMode().mode,
         exitCode: 0,
@@ -10780,7 +10793,13 @@ app.get('/api/system/updates/check', requireAuth, async (req, res) => {
     const cfg = resolveUpdateSettings();
     const force = req.query.force === '1' || req.query.force === 'true';
     const ref = typeof req.query.ref === 'string' && isValidGithubRef(req.query.ref) ? req.query.ref : cfg.branch;
-    const result = await checkGithubForUpdates({ force, ref, repo: cfg.repo });
+    const channel: AppUpdateChannel =
+      req.query.channel === 'release'
+        ? 'release'
+        : req.query.channel === 'branch'
+          ? 'branch'
+          : cfg.channel;
+    const result = await checkGithubForUpdates({ force, ref, repo: cfg.repo, channel });
     res.json(result);
   } catch (err) {
     sendError(res, err, 500);
@@ -10807,11 +10826,13 @@ app.post('/api/system/updates/install', requireAuth, (req: AuthedRequest, res) =
       return;
     }
     const commitSha = typeof req.body?.commitSha === 'string' ? req.body.commitSha.trim() : null;
+    const versionLabel = typeof req.body?.versionLabel === 'string' ? req.body.versionLabel.trim() : null;
     const targetLabel = typeof req.body?.targetLabel === 'string' ? cleanText(req.body.targetLabel, 64) : undefined;
     const status = triggerSelfUpdate({
       repo: effectiveRepo,
       ref,
       commitSha,
+      versionLabel,
       targetLabel,
       forceLiveMode: mode === 'live',
     });
@@ -10841,21 +10862,23 @@ app.get('/api/system/updates/fleet', requireAuth, async (req: AuthedRequest, res
     const force = req.query.force === '1' || req.query.force === 'true';
     const localToken = req.authToken!;
     const [latest, localSystem] = await Promise.all([
-      checkGithubForUpdates({ force, repo: cfg.repo, ref: cfg.branch }),
+      checkGithubForUpdates({ force, repo: cfg.repo, ref: cfg.branch, channel: cfg.channel }),
       inspectSystemStatus(),
     ]);
     const localInstall = readUpdateInstallStatus();
 
     const isBehind = (commitSha: string | null | undefined, version: string | null | undefined): boolean => {
+      if (latest.latestCommit) {
+        if (commitSha) {
+          const a = latest.latestCommit.toLowerCase();
+          const b = commitSha.toLowerCase();
+          return !(a === b || a.startsWith(b) || b.startsWith(a.slice(0, 7)));
+        }
+        if (latest.source === 'commit') return true;
+      }
       if (latest.source === 'release' && latest.latestVersion) {
         if (!version) return true;
         return latest.latestVersion.replace(/^v/i, '') !== version.replace(/^v/i, '') && latest.updateAvailable;
-      }
-      if (latest.latestCommit) {
-        if (!commitSha) return true;
-        const a = latest.latestCommit.toLowerCase();
-        const b = commitSha.toLowerCase();
-        return !(a.startsWith(b) || b.startsWith(a.slice(0, 7)));
       }
       return false;
     };
@@ -10869,7 +10892,7 @@ app.get('/api/system/updates/fleet', requireAuth, async (req: AuthedRequest, res
         isLocal: true,
         reachable: true,
         authenticated: true,
-        currentVersion: localSystem.version || latest.currentVersion,
+        currentVersion: latest.currentVersion || localSystem.version || null,
         currentCommit: localSystem.commitSha || latest.currentCommit,
         updateAvailable: latest.updateAvailable,
         installState: localInstall.state,
@@ -11005,8 +11028,12 @@ app.post('/api/system/updates/fleet/install', requireAuth, async (req: AuthedReq
     }
     const cfg = resolveUpdateSettings();
     const localToken = req.authToken!;
-    const latest = await checkGithubForUpdates({ force: false, repo: cfg.repo, ref: cfg.branch });
-    const targetRef = latest.source === 'release' && latest.latestVersion ? latest.latestVersion : latest.ref;
+    const latest = await checkGithubForUpdates({ force: false, repo: cfg.repo, ref: cfg.branch, channel: cfg.channel });
+    const targetRef =
+      cfg.channel === 'release' && latest.source === 'release' && (latest.latestTag || latest.latestVersion)
+        ? (latest.latestTag || latest.latestVersion)!
+        : cfg.branch;
+    const versionLabel = latest.latestVersion || latest.latestTag || null;
     const requestedIds: string[] = Array.isArray(req.body?.serverIds)
       ? req.body.serverIds.map((v: unknown) => String(v))
       : ['local', ...store.get().peerServers.map((p) => p.id)];
@@ -11048,6 +11075,7 @@ app.post('/api/system/updates/fleet/install', requireAuth, async (req: AuthedReq
             repo: cfg.repo,
             ref: targetRef,
             commitSha: latest.latestCommit,
+            versionLabel,
             targetLabel: latest.latestVersion || targetRef,
           }),
           timeoutMs: 10_000,
@@ -11077,6 +11105,7 @@ app.post('/api/system/updates/fleet/install', requireAuth, async (req: AuthedReq
         repo: cfg.repo,
         ref: targetRef,
         commitSha: latest.latestCommit,
+        versionLabel,
         targetLabel: latest.latestVersion || targetRef,
         forceLiveMode: mode === 'live',
       });

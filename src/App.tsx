@@ -615,6 +615,7 @@ export default function App() {
         ) : activeView === 'shares' ? (
           <SharesView
             user={user}
+            serverRole={status.role}
             peers={peers}
             isRemoteContext={Boolean(activePeerState)}
             localHostname={localHostname || status.hostname}

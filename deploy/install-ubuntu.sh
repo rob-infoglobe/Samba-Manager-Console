@@ -408,6 +408,17 @@ if ! systemctl is-enabled --quiet samba-console 2>/dev/null; then
   systemctl enable samba-console
 fi
 
+if [[ -n "${DEPLOY_COMMIT:-}" || -n "${DEPLOY_VERSION:-}" || -n "${DEPLOY_REF:-}" ]]; then
+  if [[ -n "${DEPLOY_COMMIT:-}" ]]; then
+    printf '%s\n' "${DEPLOY_COMMIT}" > "${INSTALL_DIR}/.deploy-commit"
+    chmod 644 "${INSTALL_DIR}/.deploy-commit"
+  fi
+  printf '{"repo":"%s","ref":"%s","commit":"%s","version":"%s","installedAt":"%s"}\n' \
+    "${DEPLOY_REPO:-}" "${DEPLOY_REF:-}" "${DEPLOY_COMMIT:-}" "${DEPLOY_VERSION:-}" "${DEPLOY_INSTALLED_AT:-$(date -u +"%Y-%m-%dT%H:%M:%SZ")}" \
+    > "${INSTALL_DIR}/.deploy-meta.json"
+  chmod 644 "${INSTALL_DIR}/.deploy-meta.json"
+fi
+
 if [[ "${NEED_RESTART}" == true ]]; then
   echo "==> Starting/restarting samba-console..."
   systemctl restart samba-console

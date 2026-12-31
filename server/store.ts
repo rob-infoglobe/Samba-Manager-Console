@@ -107,6 +107,7 @@ export interface PersistedState {
     autoCheck: boolean;
     repoUrl: string;
     branch: string;
+    channel?: 'branch' | 'release';
   };
   dnsAutoUpdate?: {
     settings: DnsAutoUpdateSettings;
@@ -233,6 +234,7 @@ function createInitialState(): PersistedState {
       autoCheck: true,
       repoUrl: 'https://github.com/rob-infoglobe/Samba-Manager-Console',
       branch: 'main',
+      channel: 'branch',
     },
   };
 }
@@ -263,6 +265,7 @@ export class StateStore {
               autoCheck: true,
               repoUrl: 'https://github.com/rob-infoglobe/Samba-Manager-Console',
               branch: 'main',
+              channel: 'branch',
             };
           } else {
             if (typeof parsed.updateSettings.autoCheck !== 'boolean') {
@@ -273,6 +276,9 @@ export class StateStore {
             }
             if (typeof parsed.updateSettings.branch !== 'string' || !parsed.updateSettings.branch.trim()) {
               parsed.updateSettings.branch = 'main';
+            }
+            if (parsed.updateSettings.channel !== 'branch' && parsed.updateSettings.channel !== 'release') {
+              parsed.updateSettings.channel = 'branch';
             }
           }
           return parsed;
