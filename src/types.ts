@@ -307,6 +307,7 @@ export type ViewId =
   | 'ous'
   | 'computers'
   | 'dns'
+  | 'radius'
   | 'health'
   | 'security'
   | 'gpo'
@@ -1478,4 +1479,121 @@ export interface SimPrintState {
   stagedPackages: StagedDriverPackage[];
   privileges: string[];
 }
+
+export type RadiusClientVendor = 'mikrotik' | 'ubiquiti' | 'cisco' | 'pfsense' | 'generic';
+
+export type RadiusClientPurpose = 'vpn' | 'wifi' | 'both';
+
+export interface RadiusClient {
+  id: string;
+  name: string;
+  shortName: string;
+  ipaddr: string;
+  secretMasked: string;
+  hasSecret: boolean;
+  vendor: RadiusClientVendor;
+  purpose: RadiusClientPurpose;
+  requireMessageAuthenticator: boolean;
+  limitProxyState: boolean;
+  enabled: boolean;
+  notes: string;
+  createdAt: string;
+  updatedAt: string;
+}
+
+export interface RadiusClientWithSecret extends RadiusClient {
+  secret: string;
+}
+
+export interface RadiusSettings {
+  authPort: number;
+  acctPort: number;
+  listenAddress: string;
+  enableMschapv2: boolean;
+  enablePap: boolean;
+  enableEapPeap: boolean;
+  enableAccounting: boolean;
+  allowedAdGroup: string;
+  replyFilterId: string;
+  ntlmAuthPolicy: 'mschapv2-and-ntlmv2-only' | 'yes' | 'disabled';
+  certCommonName: string;
+  certOrg: string;
+  certValidDays: number;
+  defaultSessionTimeout: number;
+}
+
+export interface RadiusReadinessCheck {
+  id: string;
+  label: string;
+  status: 'ok' | 'warning' | 'error';
+  detail: string;
+  fixAction?: 'install_packages' | 'fix_group' | 'update_smb_conf' | 'generate_cert' | 'apply_config' | 'start_service';
+}
+
+export interface RadiusStatusReport {
+  mode: ServerMode;
+  role: SambaRole;
+  hostname: string;
+  realm: string | null;
+  workgroup: string;
+  packageManager: 'apt' | 'apt-get' | 'dnf' | 'yum' | 'zypper' | 'unknown';
+  installPackages: string[];
+  packagesInstalled: boolean;
+  missingPackages: string[];
+  serviceInstalled: boolean;
+  serviceActive: boolean;
+  serviceEnabled: boolean;
+  freeradGroupMember: boolean;
+  freeradUser: string;
+  winbindSocketExists: boolean;
+  smbConfNtlmAuth: string | null;
+  eapCertExists: boolean;
+  eapCertSubject: string | null;
+  eapCertExpiresAt: string | null;
+  configManagedExists: boolean;
+  configValid: boolean | null;
+  configLastCheckedAt: string | null;
+  configValidationOutput: string;
+  settings: RadiusSettings;
+  clientsCount: number;
+  checks: RadiusReadinessCheck[];
+}
+
+export interface RadiusTestResult {
+  ok: boolean;
+  verdict: 'accept' | 'reject' | 'error';
+  method: 'mschapv2' | 'pap';
+  username: string;
+  durationMs: number;
+  command: string;
+  summary: string;
+  output: string;
+}
+
+export interface RadiusConfigPreview {
+  clientsConfPath: string;
+  clientsConf: string;
+  mschapModPath: string;
+  mschapMod: string;
+  ntlmAuthModPath: string;
+  ntlmAuthMod: string;
+  smbConfSnippet: string;
+}
+
+export interface SimRadiusState {
+  packagesInstalled: boolean;
+  serviceActive: boolean;
+  serviceEnabled: boolean;
+  freeradGroupMember: boolean;
+  eapCertExists: boolean;
+  eapCertSubject: string | null;
+  eapCertExpiresAt: string | null;
+  configApplied: boolean;
+  configValid: boolean | null;
+  configLastCheckedAt: string | null;
+  configValidationOutput: string;
+  settings: RadiusSettings;
+  clients: RadiusClientWithSecret[];
+}
+
 

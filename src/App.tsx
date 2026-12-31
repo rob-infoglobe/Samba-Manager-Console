@@ -42,6 +42,7 @@ const PrintersView = lazy(() => import('./components/PrintersView.tsx').then((m)
 const OuTreeView = lazy(() => import('./components/OuTreeView.tsx').then((m) => ({ default: m.OuTreeView })));
 const ComputersView = lazy(() => import('./components/ComputersView.tsx').then((m) => ({ default: m.ComputersView })));
 const DnsView = lazy(() => import('./components/DnsView.tsx').then((m) => ({ default: m.DnsView })));
+const RadiusView = lazy(() => import('./components/RadiusView.tsx').then((m) => ({ default: m.RadiusView })));
 const DcHealthView = lazy(() => import('./components/DcHealthView.tsx').then((m) => ({ default: m.DcHealthView })));
 const DomainSecurityView = lazy(() => import('./components/DomainSecurityView.tsx').then((m) => ({ default: m.DomainSecurityView })));
 const GroupPolicyView = lazy(() => import('./components/GroupPolicyView.tsx').then((m) => ({ default: m.GroupPolicyView })));
@@ -66,6 +67,7 @@ const VALID_VIEWS: ReadonlySet<ViewId> = new Set<ViewId>([
   'ous',
   'computers',
   'dns',
+  'radius',
   'health',
   'security',
   'gpo',
@@ -420,7 +422,7 @@ export default function App() {
     loadOverview();
     if (next.role === 'standalone' && ['users', 'groups', 'ous', 'computers', 'dns', 'health', 'security', 'gpo', 'policy', 'access'].includes(activeView)) {
       navigateView('overview', { replace: true });
-    } else if (next.role !== 'ad_dc' && (activeView === 'gpo' || activeView === 'policy')) {
+    } else if (next.role !== 'ad_dc' && (activeView === 'gpo' || activeView === 'policy' || activeView === 'radius')) {
       navigateView('overview', { replace: true });
     }
   };
@@ -646,6 +648,8 @@ export default function App() {
           <ComputersView status={status} user={user} onNotify={showToast} />
         ) : activeView === 'dns' && isDomainActive ? (
           <DnsView status={status} user={user} onNotify={showToast} />
+        ) : activeView === 'radius' && status.role === 'ad_dc' ? (
+          <RadiusView status={status} user={user} onNotify={showToast} />
         ) : activeView === 'health' && isDomainActive ? (
           <DcHealthView status={status} user={user} onNotify={showToast} />
         ) : activeView === 'security' && isDomainActive ? (
