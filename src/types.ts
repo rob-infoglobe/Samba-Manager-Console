@@ -64,9 +64,37 @@ export interface SystemStatus {
   oidc?: OidcPublicStatus;
 }
 
+export interface OidcEncryptedSecret {
+  cipher: string;
+  iv: string;
+  tag: string;
+}
+
+export interface StoredOidcSettings {
+  enabled: boolean;
+  providerName: string;
+  issuer: string;
+  clientId: string;
+  clientSecretEnc?: OidcEncryptedSecret | null;
+  scopes: string;
+  groupsClaim: string;
+  usernameClaim: string;
+  adminGroups: string[];
+  allowedGroups: string[];
+  defaultRole: 'none' | 'readonly' | 'operator' | 'admin';
+  tokenAuthMethod: 'client_secret_post' | 'client_secret_basic' | 'none';
+  fetchUserInfo: boolean;
+  disableLocalLogin: boolean;
+  allowInsecureHttp: boolean;
+  updatedAt: string;
+  updatedBy: string;
+}
+
 export interface OidcPublicStatus {
   enabled: boolean;
   configured: boolean;
+  source: 'app' | 'env' | 'none';
+  envConfigured: boolean;
   providerName: string;
   issuer: string | null;
   clientId: string | null;
@@ -78,8 +106,26 @@ export interface OidcPublicStatus {
   allowedGroups: string[];
   defaultRole: 'none' | 'readonly' | 'operator' | 'admin';
   tokenAuthMethod: 'client_secret_post' | 'client_secret_basic' | 'none';
+  fetchUserInfo: boolean;
+  disableLocalLogin: boolean;
+  allowInsecureHttp: boolean;
   localLoginDisabled: boolean;
   usesClientSecret: boolean;
+  clientSecretSource: 'app' | 'env' | 'none';
+  updatedAt: string | null;
+  updatedBy: string | null;
+}
+
+export interface OidcDiscoveryTestResult {
+  ok: boolean;
+  issuer: string;
+  authorizationEndpoint: string;
+  tokenEndpoint: string;
+  userinfoEndpoint: string | null;
+  jwksUri: string;
+  keyCount: number;
+  latencyMs: number;
+  warnings: string[];
 }
 
 export interface AuthUser {

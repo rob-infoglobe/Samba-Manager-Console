@@ -835,7 +835,7 @@ export function SettingsView({
           onNotify={onNotify}
         />
       ) : tab === 'oidc' ? (
-        <OidcSettingsPanel onNotify={onNotify} />
+        <OidcSettingsPanel user={user} onNotify={onNotify} />
       ) : (
         <section className="rounded-lg border border-[#E2E8F0] bg-white overflow-hidden">
           <div className="flex flex-wrap items-center justify-between gap-3 border-b border-[#E2E8F0] bg-[#F9FAFB] px-5 py-3.5">

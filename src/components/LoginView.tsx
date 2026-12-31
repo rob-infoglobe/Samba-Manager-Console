@@ -324,7 +324,7 @@ export function LoginView({
 
               <div className="flex items-center gap-2 pt-2 text-xs text-[#64748B]">
                 <ShieldCheck className="h-3.5 w-3.5 shrink-0 text-[#475569]" />
-                <span>Local password login is disabled by server policy (OIDC_DISABLE_LOCAL_LOGIN=true).</span>
+                <span>Local password login is disabled by SSO policy.</span>
               </div>
             </div>
           ) : (

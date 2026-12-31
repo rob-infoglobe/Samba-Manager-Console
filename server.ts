@@ -132,6 +132,7 @@ import {
   OIDC_HANDOFF_COOKIE_NAME,
   OIDC_STATE_COOKIE_NAME,
   buildOidcAuthorizationUrl,
+  clearOidcCaches,
   consumeOidcAuthState,
   consumeOidcHandoff,
   createOidcHandoff,
@@ -142,7 +143,10 @@ import {
   isAllowedRequestOrigin,
   isLocalLoginDisabled,
   parseCookieHeader,
+  registerOidcSettingsReader,
   renderOidcCallbackHtml,
+  testOidcDiscovery,
+  validateAndBuildStoredOidcSettings,
 } from './server/oidc.ts';
 import {
   CSE_MACHINE_REGISTRY,
@@ -305,6 +309,7 @@ interface SessionRecord {
 
 const sessions = new Map<string, SessionRecord>();
 const store = new StateStore();
+registerOidcSettingsReader(() => store.get().oidcSettings);
 
 function encryptEphemeralAdCredential(principal: string, password: string): EphemeralAdCredential {
   const iv = crypto.randomBytes(12);
@@ -1261,6 +1266,118 @@ app.get('/api/auth/oidc/status', (_req, res) => {
   res.json(getOidcPublicStatus());
 });
 
+function canManageOidcSettings(auth: AuthUser | undefined): boolean {
+  if (!auth) return false;
+  return (
+    auth.role === 'root' ||
+    auth.role === 'admin' ||
+    auth.capabilities.manageDomain ||
+    auth.capabilities.editConfig
+  );
+}
+
+app.put('/api/auth/oidc/config', requireAuth, async (req: AuthedRequest, res) => {
+  try {
+    if (!canManageOidcSettings(req.auth)) {
+      res.status(403).json({ error: 'Administrator or configuration privileges are required to modify SSO (OIDC) settings.' });
+      return;
+    }
+    const body = (req.body && typeof req.body === 'object' ? req.body : {}) as Record<string, unknown>;
+    const state = store.get();
+    const { mode } = detectActiveMode();
+    const nextSettings = validateAndBuildStoredOidcSettings(body, state.oidcSettings, req.auth!.username);
+    state.oidcSettings = nextSettings;
+    store.save();
+    clearOidcCaches();
+
+    const secretChanged = Boolean(typeof body['clientSecret'] === 'string' && body['clientSecret'].trim());
+    const secretCleared = Boolean(body['clearClientSecret']);
+    store.appendAudit(
+      createAuditEntry({
+        actor: req.auth!.username,
+        actorType: req.auth!.accountType,
+        category: 'config',
+        summary: `Updated OIDC SSO configuration (${nextSettings.enabled ? 'enabled' : 'disabled'}, provider: ${nextSettings.providerName})`,
+        command: `oidc config update${secretChanged ? ' [secret updated]' : secretCleared ? ' [secret cleared]' : ''}`,
+        mode,
+        exitCode: 0,
+        durationMs: 0,
+        stdout: `Issuer: ${nextSettings.issuer || '(none)'} | Auth: ${nextSettings.tokenAuthMethod} | Local login disabled: ${nextSettings.disableLocalLogin}`,
+      })
+    );
+    res.json(getOidcPublicStatus());
+  } catch (err) {
+    sendError(res, err, 400);
+  }
+});
+
+app.delete('/api/auth/oidc/config', requireAuth, (req: AuthedRequest, res) => {
+  try {
+    if (!canManageOidcSettings(req.auth)) {
+      res.status(403).json({ error: 'Administrator or configuration privileges are required to reset SSO (OIDC) settings.' });
+      return;
+    }
+    const state = store.get();
+    const { mode } = detectActiveMode();
+    delete state.oidcSettings;
+    store.save();
+    clearOidcCaches();
+
+    store.appendAudit(
+      createAuditEntry({
+        actor: req.auth!.username,
+        actorType: req.auth!.accountType,
+        category: 'config',
+        summary: 'Cleared in-app OIDC SSO configuration (reverted to environment variables if present)',
+        command: 'oidc config reset',
+        mode,
+        exitCode: 0,
+        durationMs: 0,
+      })
+    );
+    res.json(getOidcPublicStatus());
+  } catch (err) {
+    sendError(res, err, 500);
+  }
+});
+
+app.post('/api/auth/oidc/test', requireAuth, async (req: AuthedRequest, res) => {
+  try {
+    if (!canManageOidcSettings(req.auth)) {
+      res.status(403).json({ error: 'Administrator or configuration privileges are required to test OIDC discovery.' });
+      return;
+    }
+    const body = (req.body && typeof req.body === 'object' ? req.body : {}) as Record<string, unknown>;
+    const current = getOidcConfig();
+    const issuer = typeof body['issuer'] === 'string' && body['issuer'].trim() ? body['issuer'].trim() : current.issuer;
+    if (!issuer) {
+      res.status(400).json({ error: 'Enter an Issuer URL before testing discovery.' });
+      return;
+    }
+    const allowInsecureHttp =
+      typeof body['allowInsecureHttp'] === 'boolean' ? body['allowInsecureHttp'] : current.allowInsecureHttp;
+    const scopes = typeof body['scopes'] === 'string' ? body['scopes'].trim() : current.scopes;
+
+    const result = await testOidcDiscovery({ issuer, allowInsecureHttp, scopes });
+    const { mode } = detectActiveMode();
+    store.appendAudit(
+      createAuditEntry({
+        actor: req.auth!.username,
+        actorType: req.auth!.accountType,
+        category: 'config',
+        summary: `Tested OIDC discovery for ${result.issuer} (${result.keyCount} signing key(s), ${result.latencyMs}ms)`,
+        command: 'oidc test-discovery',
+        mode,
+        exitCode: 0,
+        durationMs: result.latencyMs,
+      })
+    );
+    res.json(result);
+  } catch (err) {
+    sendError(res, err, 400);
+  }
+});
+
 app.get('/api/auth/oidc/url', async (_req, res) => {
   try {
     const cfg = getOidcConfig();
@@ -1269,7 +1386,9 @@ app.get('/api/auth/oidc/url', async (_req, res) => {
       return;
     }
     if (!cfg.configured) {
-      res.status(500).json({ error: 'OIDC is not fully configured (OIDC_ISSUER and OIDC_CLIENT_ID are required).' });
+      res.status(500).json({
+        error: 'OIDC is not fully configured. Configure Issuer URL and Client ID under Settings > SSO (OIDC) or via environment variables.',
+      });
       return;
     }
     const { url, cookieNonce } = await buildOidcAuthorizationUrl(cfg);

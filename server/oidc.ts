@@ -1,5 +1,12 @@
 import crypto from 'node:crypto';
-import type { OidcPublicStatus } from '../src/types.ts';
+import fs from 'node:fs';
+import path from 'node:path';
+import type {
+  OidcDiscoveryTestResult,
+  OidcEncryptedSecret,
+  OidcPublicStatus,
+  StoredOidcSettings,
+} from '../src/types.ts';
 
 const STATE_TTL_MS = 10 * 60 * 1000; // 10 minutes
 const HANDOFF_TTL_MS = 2 * 60 * 1000; // 2 minutes
@@ -30,10 +37,13 @@ const ALLOWED_JWT_ALGS = new Set([
 export interface OidcConfig {
   enabled: boolean;
   configured: boolean;
+  source: 'app' | 'env' | 'none';
+  envConfigured: boolean;
   providerName: string;
   issuer: string;
   clientId: string;
   clientSecret: string;
+  clientSecretSource: 'app' | 'env' | 'none';
   scopes: string;
   groupsClaim: string;
   usernameClaim: string;
@@ -44,6 +54,83 @@ export interface OidcConfig {
   fetchUserInfo: boolean;
   disableLocalLogin: boolean;
   allowInsecureHttp: boolean;
+  updatedAt: string | null;
+  updatedBy: string | null;
+}
+
+const DATA_DIR = path.resolve(process.cwd(), 'data');
+const OIDC_KEY_FILE = path.resolve(DATA_DIR, '.oidc.key');
+let cachedEncKey: Buffer | null = null;
+let storedSettingsReader: (() => StoredOidcSettings | undefined) | null = null;
+
+export function registerOidcSettingsReader(reader: () => StoredOidcSettings | undefined): void {
+  storedSettingsReader = reader;
+}
+
+function getOidcEncryptionKey(): Buffer {
+  const envKey = (process.env['OIDC_SETTINGS_KEY'] || '').trim();
+  if (envKey) {
+    return crypto.createHash('sha256').update(envKey, 'utf8').digest();
+  }
+  const sessionSecret = (process.env['SESSION_SECRET'] || '').trim();
+  if (sessionSecret) {
+    return crypto.createHmac('sha256', sessionSecret).update('samba-console-oidc-secret-v1', 'utf8').digest();
+  }
+  if (cachedEncKey) return cachedEncKey;
+
+  try {
+    if (fs.existsSync(OIDC_KEY_FILE)) {
+      const hex = fs.readFileSync(OIDC_KEY_FILE, 'utf8').trim();
+      if (/^[0-9a-f]{64}$/i.test(hex)) {
+        cachedEncKey = Buffer.from(hex, 'hex');
+        return cachedEncKey;
+      }
+    }
+  } catch {
+    // Fall through to generating a new key file
+  }
+
+  const generated = crypto.randomBytes(32);
+  try {
+    fs.mkdirSync(DATA_DIR, { recursive: true });
+    fs.writeFileSync(OIDC_KEY_FILE, generated.toString('hex'), { mode: 0o600 });
+  } catch {
+    // Keep in memory if filesystem is read-only
+  }
+  cachedEncKey = generated;
+  return generated;
+}
+
+export function encryptOidcSecret(plain: string): OidcEncryptedSecret {
+  const key = getOidcEncryptionKey();
+  const iv = crypto.randomBytes(12);
+  const cipher = crypto.createCipheriv('aes-256-gcm', key, iv);
+  const encrypted = Buffer.concat([cipher.update(plain, 'utf8'), cipher.final()]);
+  return {
+    cipher: encrypted.toString('base64'),
+    iv: iv.toString('base64'),
+    tag: cipher.getAuthTag().toString('base64'),
+  };
+}
+
+export function decryptOidcSecret(record: OidcEncryptedSecret | null | undefined): string {
+  if (!record || !record.cipher || !record.iv || !record.tag) return '';
+  try {
+    const key = getOidcEncryptionKey();
+    const decipher = crypto.createDecipheriv('aes-256-gcm', key, Buffer.from(record.iv, 'base64'));
+    decipher.setAuthTag(Buffer.from(record.tag, 'base64'));
+    return Buffer.concat([
+      decipher.update(Buffer.from(record.cipher, 'base64')),
+      decipher.final(),
+    ]).toString('utf8');
+  } catch {
+    return '';
+  }
+}
+
+export function clearOidcCaches(): void {
+  discoveryCache.clear();
+  jwksCache.clear();
 }
 
 interface PendingOidcState {
@@ -209,7 +296,13 @@ export function parseCookieHeader(header: string | undefined): Record<string, st
   return cookies;
 }
 
-export function getOidcConfig(): OidcConfig {
+function hasEnvOidcConfig(): boolean {
+  const issuer = (process.env['OIDC_ISSUER'] || '').trim();
+  const clientId = (process.env['OIDC_CLIENT_ID'] || '').trim();
+  return Boolean(issuer && clientId);
+}
+
+function getEnvOidcConfig(): OidcConfig {
   const issuer = (process.env['OIDC_ISSUER'] || '').trim().replace(/\/+$/, '');
   const clientId = (process.env['OIDC_CLIENT_ID'] || '').trim();
   const clientSecret = (process.env['OIDC_CLIENT_SECRET'] || '').trim();
@@ -234,10 +327,13 @@ export function getOidcConfig(): OidcConfig {
   return {
     enabled,
     configured,
+    source: configured ? 'env' : 'none',
+    envConfigured: configured,
     providerName: (process.env['OIDC_PROVIDER_NAME'] || 'SSO (OIDC)').trim(),
     issuer,
     clientId,
     clientSecret,
+    clientSecretSource: clientSecret ? 'env' : 'none',
     scopes: (process.env['OIDC_SCOPES'] || 'openid profile email groups').trim(),
     groupsClaim: (process.env['OIDC_GROUPS_CLAIM'] || 'groups').trim() || 'groups',
     usernameClaim: (process.env['OIDC_USERNAME_CLAIM'] || 'preferred_username').trim() || 'preferred_username',
@@ -248,14 +344,62 @@ export function getOidcConfig(): OidcConfig {
     fetchUserInfo: parseBool(process.env['OIDC_FETCH_USERINFO'], true),
     disableLocalLogin: parseBool(process.env['OIDC_DISABLE_LOCAL_LOGIN'], false),
     allowInsecureHttp: parseBool(process.env['OIDC_ALLOW_INSECURE_HTTP'], false),
+    updatedAt: null,
+    updatedBy: null,
   };
 }
 
-export function getOidcPublicStatus(): OidcPublicStatus {
-  const cfg = getOidcConfig();
+export function getOidcConfig(overrideStored?: StoredOidcSettings | null): OidcConfig {
+  const stored = overrideStored !== undefined ? overrideStored : storedSettingsReader?.();
+  const envConfigured = hasEnvOidcConfig();
+  if (!stored) {
+    return getEnvOidcConfig();
+  }
+
+  const envSecret = (process.env['OIDC_CLIENT_SECRET'] || '').trim();
+  const appSecret = decryptOidcSecret(stored.clientSecretEnc);
+  const clientSecret = appSecret || envSecret;
+  const clientSecretSource: OidcConfig['clientSecretSource'] = appSecret
+    ? 'app'
+    : envSecret
+      ? 'env'
+      : 'none';
+  const issuer = (stored.issuer || '').trim().replace(/\/+$/, '');
+  const clientId = (stored.clientId || '').trim();
+  const configured = Boolean(issuer && clientId);
+
+  return {
+    enabled: Boolean(stored.enabled),
+    configured,
+    source: 'app',
+    envConfigured,
+    providerName: (stored.providerName || 'SSO (OIDC)').trim(),
+    issuer,
+    clientId,
+    clientSecret,
+    clientSecretSource,
+    scopes: (stored.scopes || 'openid profile email groups').trim(),
+    groupsClaim: (stored.groupsClaim || 'groups').trim() || 'groups',
+    usernameClaim: (stored.usernameClaim || 'preferred_username').trim() || 'preferred_username',
+    adminGroups: Array.isArray(stored.adminGroups) ? stored.adminGroups : [],
+    allowedGroups: Array.isArray(stored.allowedGroups) ? stored.allowedGroups : [],
+    defaultRole: stored.defaultRole || 'none',
+    tokenAuthMethod: stored.tokenAuthMethod || (clientSecret ? 'client_secret_post' : 'none'),
+    fetchUserInfo: stored.fetchUserInfo !== false,
+    disableLocalLogin: Boolean(stored.disableLocalLogin),
+    allowInsecureHttp: Boolean(stored.allowInsecureHttp),
+    updatedAt: stored.updatedAt || null,
+    updatedBy: stored.updatedBy || null,
+  };
+}
+
+export function getOidcPublicStatus(overrideStored?: StoredOidcSettings | null): OidcPublicStatus {
+  const cfg = getOidcConfig(overrideStored);
   return {
     enabled: cfg.enabled,
     configured: cfg.configured,
+    source: cfg.source,
+    envConfigured: cfg.envConfigured,
     providerName: cfg.providerName,
     issuer: cfg.issuer || null,
     clientId: cfg.clientId || null,
@@ -267,14 +411,227 @@ export function getOidcPublicStatus(): OidcPublicStatus {
     allowedGroups: cfg.allowedGroups,
     defaultRole: cfg.defaultRole,
     tokenAuthMethod: cfg.tokenAuthMethod,
+    fetchUserInfo: cfg.fetchUserInfo,
+    disableLocalLogin: cfg.disableLocalLogin,
+    allowInsecureHttp: cfg.allowInsecureHttp,
     localLoginDisabled: cfg.enabled && cfg.configured && cfg.disableLocalLogin,
     usesClientSecret: Boolean(cfg.clientSecret),
+    clientSecretSource: cfg.clientSecretSource,
+    updatedAt: cfg.updatedAt,
+    updatedBy: cfg.updatedBy,
   };
 }
 
-export function isLocalLoginDisabled(): boolean {
-  const cfg = getOidcConfig();
+export function isLocalLoginDisabled(overrideStored?: StoredOidcSettings | null): boolean {
+  const cfg = getOidcConfig(overrideStored);
   return cfg.enabled && cfg.configured && cfg.disableLocalLogin;
+}
+
+function normalizeGroupListInput(raw: unknown): string[] {
+  const items = Array.isArray(raw)
+    ? raw.map((v) => String(v ?? '').trim())
+    : typeof raw === 'string'
+      ? raw.split(',').map((s) => s.trim())
+      : [];
+  const seen = new Set<string>();
+  const out: string[] = [];
+  for (const item of items) {
+    if (!item || item.length > 120) continue;
+    const key = item.toLowerCase();
+    if (seen.has(key)) continue;
+    seen.add(key);
+    out.push(item);
+    if (out.length >= 50) break;
+  }
+  return out;
+}
+
+export function validateAndBuildStoredOidcSettings(
+  input: Record<string, unknown>,
+  existing: StoredOidcSettings | undefined,
+  actor: string
+): StoredOidcSettings {
+  const enabled = Boolean(input['enabled']);
+  const allowInsecureHttp = Boolean(input['allowInsecureHttp']);
+  const fetchUserInfo = input['fetchUserInfo'] === undefined ? true : Boolean(input['fetchUserInfo']);
+  const disableLocalLogin = Boolean(input['disableLocalLogin']);
+
+  const providerName = String(input['providerName'] ?? 'SSO (OIDC)').trim() || 'SSO (OIDC)';
+  if (providerName.length > 80 || /[\r\n\0]/.test(providerName)) {
+    throw new Error('Provider name must be 1–80 characters without control characters.');
+  }
+
+  const issuer = String(input['issuer'] ?? '').trim().replace(/\/+$/, '');
+  if (issuer) {
+    assertSafeOidcEndpointUrl(issuer, allowInsecureHttp, 'Issuer URL');
+  }
+  if (enabled && !issuer) {
+    throw new Error('Issuer URL is required when SSO (OIDC) is enabled.');
+  }
+
+  const clientId = String(input['clientId'] ?? '').trim();
+  if (clientId.length > 200 || /[\r\n\0]/.test(clientId)) {
+    throw new Error('Client ID must be 200 characters or fewer without control characters.');
+  }
+  if (enabled && !clientId) {
+    throw new Error('Client ID is required when SSO (OIDC) is enabled.');
+  }
+
+  const rawDefaultRole = String(input['defaultRole'] ?? 'none').trim().toLowerCase();
+  if (!['none', 'readonly', 'operator', 'admin'].includes(rawDefaultRole)) {
+    throw new Error('Default role must be none, readonly, operator, or admin.');
+  }
+  const defaultRole = rawDefaultRole as StoredOidcSettings['defaultRole'];
+
+  const rawAuthMethod = String(input['tokenAuthMethod'] ?? 'client_secret_post').trim().toLowerCase();
+  if (!['client_secret_post', 'client_secret_basic', 'none'].includes(rawAuthMethod)) {
+    throw new Error('Token auth method must be client_secret_post, client_secret_basic, or none.');
+  }
+  const tokenAuthMethod = rawAuthMethod as StoredOidcSettings['tokenAuthMethod'];
+
+  const rawScopes = String(input['scopes'] ?? 'openid profile email groups')
+    .trim()
+    .split(/\s+/)
+    .filter(Boolean);
+  for (const s of rawScopes) {
+    if (!/^[a-zA-Z0-9._:/-]+$/.test(s) || s.length > 80) {
+      throw new Error(`Invalid scope token "${s}".`);
+    }
+  }
+  if (rawScopes.length === 0) {
+    rawScopes.push('openid', 'profile', 'email', 'groups');
+  } else if (!rawScopes.includes('openid')) {
+    rawScopes.unshift('openid');
+  }
+  const scopes = Array.from(new Set(rawScopes)).join(' ');
+
+  const groupsClaim = String(input['groupsClaim'] ?? 'groups').trim() || 'groups';
+  if (!/^[a-zA-Z0-9_.-]{1,100}$/.test(groupsClaim)) {
+    throw new Error('Groups claim path may only contain letters, numbers, dots, underscores, and hyphens.');
+  }
+
+  const usernameClaim = String(input['usernameClaim'] ?? 'preferred_username').trim() || 'preferred_username';
+  if (!/^[a-zA-Z0-9_.-]{1,100}$/.test(usernameClaim)) {
+    throw new Error('Username claim path may only contain letters, numbers, dots, underscores, and hyphens.');
+  }
+
+  const adminGroups = normalizeGroupListInput(input['adminGroups']);
+  const allowedGroups = normalizeGroupListInput(input['allowedGroups']);
+
+  if (disableLocalLogin && (!enabled || !issuer || !clientId)) {
+    throw new Error('Enable and configure OIDC with a valid Issuer URL and Client ID before disabling local password login.');
+  }
+
+  const clearClientSecret = Boolean(input['clearClientSecret']);
+  const newSecretRaw = typeof input['clientSecret'] === 'string' ? input['clientSecret'].trim() : '';
+  if (newSecretRaw && (/[\r\n\0]/.test(newSecretRaw) || newSecretRaw.length > 512)) {
+    throw new Error('Client secret must be 512 characters or fewer without control characters.');
+  }
+
+  let clientSecretEnc: OidcEncryptedSecret | null | undefined = existing?.clientSecretEnc ?? null;
+  if (clearClientSecret) {
+    clientSecretEnc = null;
+  } else if (newSecretRaw) {
+    clientSecretEnc = encryptOidcSecret(newSecretRaw);
+  }
+
+  const hasAnySecret = Boolean(clientSecretEnc || (process.env['OIDC_CLIENT_SECRET'] || '').trim());
+  if (enabled && tokenAuthMethod !== 'none' && !hasAnySecret) {
+    throw new Error(
+      'A Client Secret is required for the selected token authentication method. Enter a secret or switch Token Auth Method to "none" (public PKCE).'
+    );
+  }
+
+  return {
+    enabled,
+    providerName,
+    issuer,
+    clientId,
+    clientSecretEnc,
+    scopes,
+    groupsClaim,
+    usernameClaim,
+    adminGroups,
+    allowedGroups,
+    defaultRole,
+    tokenAuthMethod,
+    fetchUserInfo,
+    disableLocalLogin,
+    allowInsecureHttp,
+    updatedAt: new Date().toISOString(),
+    updatedBy: actor,
+  };
+}
+
+export async function testOidcDiscovery(params: {
+  issuer: string;
+  allowInsecureHttp: boolean;
+  scopes?: string;
+}): Promise<OidcDiscoveryTestResult> {
+  const cleanIssuer = params.issuer.trim().replace(/\/+$/, '');
+  const discoveryUrl = assertSafeOidcEndpointUrl(
+    `${cleanIssuer}/.well-known/openid-configuration`,
+    params.allowInsecureHttp,
+    'OIDC discovery'
+  );
+
+  const started = Date.now();
+  const resp = await fetch(discoveryUrl.toString(), {
+    headers: { Accept: 'application/json' },
+    signal: AbortSignal.timeout(HTTP_TIMEOUT_MS),
+  });
+  if (!resp.ok) {
+    throw new Error(`Discovery endpoint returned HTTP ${resp.status} from ${discoveryUrl.toString()}.`);
+  }
+  const doc = (await resp.json()) as Partial<DiscoveryDocument>;
+  if (!doc.issuer || !doc.authorization_endpoint || !doc.token_endpoint || !doc.jwks_uri) {
+    throw new Error('Discovery document is missing required endpoints (issuer, authorization_endpoint, token_endpoint, jwks_uri).');
+  }
+
+  assertSafeOidcEndpointUrl(doc.authorization_endpoint, params.allowInsecureHttp, 'OIDC authorization_endpoint');
+  assertSafeOidcEndpointUrl(doc.token_endpoint, params.allowInsecureHttp, 'OIDC token_endpoint');
+  const jwksUrl = assertSafeOidcEndpointUrl(doc.jwks_uri, params.allowInsecureHttp, 'OIDC jwks_uri');
+  if (doc.userinfo_endpoint) {
+    assertSafeOidcEndpointUrl(doc.userinfo_endpoint, params.allowInsecureHttp, 'OIDC userinfo_endpoint');
+  }
+
+  const jwksResp = await fetch(jwksUrl.toString(), {
+    headers: { Accept: 'application/json' },
+    signal: AbortSignal.timeout(HTTP_TIMEOUT_MS),
+  });
+  if (!jwksResp.ok) {
+    throw new Error(`JWKS endpoint returned HTTP ${jwksResp.status} from ${jwksUrl.toString()}.`);
+  }
+  const jwksBody = (await jwksResp.json()) as { keys?: unknown };
+  const keyCount = Array.isArray(jwksBody.keys) ? jwksBody.keys.length : 0;
+  if (keyCount === 0) {
+    throw new Error('JWKS response returned zero signing keys.');
+  }
+
+  const warnings: string[] = [];
+  if (doc.issuer.replace(/\/+$/, '') !== cleanIssuer) {
+    warnings.push(
+      `Discovery issuer ("${doc.issuer}") differs from entered Issuer URL ("${cleanIssuer}"). Update Issuer URL to match exactly.`
+    );
+  }
+  if (params.allowInsecureHttp && cleanIssuer.startsWith('http://')) {
+    warnings.push('Plain HTTP is enabled for this issuer. Use HTTPS in production.');
+  }
+  if (params.scopes && !params.scopes.split(/\s+/).includes('openid')) {
+    warnings.push('The "openid" scope should be included for OIDC authentication.');
+  }
+
+  return {
+    ok: true,
+    issuer: String(doc.issuer),
+    authorizationEndpoint: String(doc.authorization_endpoint),
+    tokenEndpoint: String(doc.token_endpoint),
+    userinfoEndpoint: doc.userinfo_endpoint ? String(doc.userinfo_endpoint) : null,
+    jwksUri: String(doc.jwks_uri),
+    keyCount,
+    latencyMs: Date.now() - started,
+    warnings,
+  };
 }
 
 function assertSafeOidcEndpointUrl(rawUrl: string, allowInsecureHttp: boolean, label: string): URL {
@@ -286,9 +643,9 @@ function assertSafeOidcEndpointUrl(rawUrl: string, allowInsecureHttp: boolean, l
   }
   const proto = parsed.protocol.toLowerCase();
   if (proto !== 'https:' && !(allowInsecureHttp && proto === 'http:')) {
-    throw new Error(`${label} must use HTTPS (set OIDC_ALLOW_INSECURE_HTTP=true only for isolated lab HTTP issuers).`);
+    throw new Error(`${label} must use HTTPS (enable "Allow HTTP for isolated labs" only for non-production HTTP issuers).`);
   }
-  const host = parsed.hostname.toLowerCase();
+  const host = parsed.hostname.toLowerCase().replace(/^\[|\]$/g, '');
   if (
     host === '169.254.169.254' ||
     host === 'metadata.google.internal' ||
@@ -296,6 +653,12 @@ function assertSafeOidcEndpointUrl(rawUrl: string, allowInsecureHttp: boolean, l
     host === 'metadata.goog'
   ) {
     throw new Error(`${label} cannot point to a cloud metadata endpoint.`);
+  }
+  if (
+    !allowInsecureHttp &&
+    (host === 'localhost' || host === '127.0.0.1' || host === '::1' || host === '0.0.0.0' || host.endsWith('.localhost'))
+  ) {
+    throw new Error(`${label} cannot point to a loopback address unless isolated HTTP lab mode is enabled.`);
   }
   return parsed;
 }

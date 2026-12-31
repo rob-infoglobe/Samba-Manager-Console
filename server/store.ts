@@ -36,6 +36,7 @@ import type {
   SmbLock,
   SmbShare,
   SmbSession,
+  StoredOidcSettings,
   SysvolSyncRun,
   UiAccessRule,
 } from '../src/types.ts';
@@ -123,6 +124,7 @@ export interface PersistedState {
   simDomainLevel?: { domainLevel: string; forestLevel: string; lowestDcLevel?: string };
   simPrinting?: SimPrintState;
   radiusState?: SimRadiusState;
+  oidcSettings?: StoredOidcSettings;
 }
 
 const DATA_DIR = path.resolve(process.cwd(), 'data');
