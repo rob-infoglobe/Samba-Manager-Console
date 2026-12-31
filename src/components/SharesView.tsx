@@ -5,6 +5,12 @@ import type { PeerWithSession } from './SettingsView.tsx';
 import { ApiError, apiFetch, apiFetchForPeer } from '../api.ts';
 import { FolderBrowserModal } from './FolderBrowserModal.tsx';
 import {
+  buildZfsShadowCopyDefaults,
+  getExtraOptionValue,
+  MANAGED_SHARE_EXTRA_KEYS,
+  setExtraOptionValue,
+} from '../lib/smbVfsOptions.ts';
+import {
   Button,
   CommandPreview,
   ConfirmModal,
@@ -120,6 +126,8 @@ export function SharesView({
   const [isNew, setIsNew] = useState(false);
   const [drawerTab, setDrawerTab] = useState<'general' | 'permissions' | 'advanced'>('general');
   const [customPrincipal, setCustomPrincipal] = useState('');
+  const [newExtraKey, setNewExtraKey] = useState('');
+  const [newExtraVal, setNewExtraVal] = useState('');
   const [error, setError] = useState<string | null>(null);
   const [busy, setBusy] = useState(false);
   const [deleteTarget, setDeleteTarget] = useState<{ share: SmbShare; serverId: string; serverName: string } | null>(null);
@@ -396,9 +404,16 @@ export function SharesView({
     if (editing.writeList.length) lines.push(`    write list = ${editing.writeList.join(' ')}`);
     if (editing.adminUsers.length) lines.push(`    admin users = ${editing.adminUsers.join(' ')}`);
     if (editing.invalidUsers.length) lines.push(`    invalid users = ${editing.invalidUsers.join(' ')}`);
+    if (editing.forceUser) lines.push(`    force user = ${editing.forceUser}`);
+    if (editing.forceGroup) lines.push(`    force group = ${editing.forceGroup}`);
     if (editing.createMask) lines.push(`    create mask = ${editing.createMask}`);
     if (editing.directoryMask) lines.push(`    directory mask = ${editing.directoryMask}`);
     if (editing.vfsObjects.length) lines.push(`    vfs objects = ${editing.vfsObjects.join(' ')}`);
+    for (const extra of editing.extraOptions) {
+      if (extra.key.trim() && extra.value.trim()) {
+        lines.push(`    ${extra.key.trim()} = ${extra.value.trim()}`);
+      }
+    }
     return lines.join('\n');
   }, [editing]);
 
@@ -836,7 +851,7 @@ export function SharesView({
             ) : null}
 
             {drawerTab === 'advanced' ? (
-              <div className="space-y-4">
+              <div className="space-y-5">
                 <div className="grid grid-cols-1 sm:grid-cols-2 gap-4">
                   <Field label="Force User">
                     <input
@@ -876,6 +891,271 @@ export function SharesView({
                       disabled={!canEdit}
                     />
                   </Field>
+                </div>
+
+                <div className="border-t border-b border-[#E2E8F0]">
+                  <ToggleSwitch
+                    checked={
+                      ['yes', 'true', '1'].includes(
+                        getExtraOptionValue(editing.extraOptions, 'hide unreadable').toLowerCase()
+                      )
+                    }
+                    onChange={(v) =>
+                      setEditing({
+                        ...editing,
+                        extraOptions: v
+                          ? setExtraOptionValue(editing.extraOptions, 'hide unreadable', 'yes')
+                          : setExtraOptionValue(editing.extraOptions, 'hide unreadable', ''),
+                      })
+                    }
+                    label="Hide unreadable files (hide unreadable)"
+                    description="Prevent users from seeing files or directories they do not have permission to read."
+                    disabled={!canEdit}
+                  />
+                </div>
+
+                {/* ZFS / Previous Versions (shadow_copy2) */}
+                {(() => {
+                  const hasShadowModule = editing.vfsObjects.includes('shadow_copy2');
+                  const hasAnyShadowOpt = editing.extraOptions.some((o) =>
+                    o.key.toLowerCase().startsWith('shadow:')
+                  );
+                  const showShadowPanel = hasShadowModule || hasAnyShadowOpt;
+                  const shadowMount = getExtraOptionValue(editing.extraOptions, 'shadow:mountpoint');
+                  const shadowSnapdir = getExtraOptionValue(editing.extraOptions, 'shadow:snapdir');
+                  const shadowBasedir = getExtraOptionValue(editing.extraOptions, 'shadow:basedir');
+                  const shadowFormat = getExtraOptionValue(editing.extraOptions, 'shadow:format');
+                  const shadowSort = getExtraOptionValue(editing.extraOptions, 'shadow:sort');
+                  const shadowLocaltime = getExtraOptionValue(editing.extraOptions, 'shadow:localtime');
+
+                  const setShadow = (key: string, val: string) =>
+                    setEditing({
+                      ...editing,
+                      extraOptions: setExtraOptionValue(editing.extraOptions, key, val),
+                    });
+
+                  const applyZfsPreset = () => {
+                    let nextExtras = [...editing.extraOptions];
+                    for (const item of buildZfsShadowCopyDefaults(editing.path)) {
+                      nextExtras = setExtraOptionValue(nextExtras, item.key, item.value);
+                    }
+                    const nextVfs = editing.vfsObjects.includes('shadow_copy2')
+                      ? editing.vfsObjects
+                      : [...editing.vfsObjects, 'shadow_copy2'];
+                    setEditing({
+                      ...editing,
+                      vfsObjects: nextVfs,
+                      extraOptions: nextExtras,
+                    });
+                  };
+
+                  return (
+                    <div className="rounded-md border border-[#E2E8F0] bg-[#F8FAFC] p-4 space-y-3">
+                      <div className="flex flex-wrap items-center justify-between gap-2">
+                        <div>
+                          <h4 className="text-xs font-semibold text-[#0F172A]">
+                            ZFS / Windows Previous Versions (shadow_copy2)
+                          </h4>
+                          <p className="mt-0.5 text-[11px] text-[#64748B]">
+                            Expose filesystem snapshots to Windows Previous Versions via <span className="font-mono">vfs_shadow_copy2</span>.
+                          </p>
+                        </div>
+                        {canEdit ? (
+                          <Button type="button" variant="secondary" size="sm" onClick={applyZfsPreset}>
+                            Apply ZFS Defaults
+                          </Button>
+                        ) : null}
+                      </div>
+
+                      {showShadowPanel ? (
+                        <div className="grid grid-cols-1 sm:grid-cols-2 gap-3 pt-1">
+                          <Field label="shadow:mountpoint">
+                            <input
+                              type="text"
+                              value={shadowMount}
+                              disabled={!canEdit}
+                              onChange={(e) => setShadow('shadow:mountpoint', e.target.value)}
+                              className={monoInputCls}
+                              placeholder={editing.path || '/mnt/kls-filestore'}
+                            />
+                          </Field>
+                          <Field label="shadow:snapdir">
+                            <input
+                              type="text"
+                              value={shadowSnapdir}
+                              disabled={!canEdit}
+                              onChange={(e) => setShadow('shadow:snapdir', e.target.value)}
+                              className={monoInputCls}
+                              placeholder=".zfs/snapshot"
+                            />
+                          </Field>
+                          <Field label="shadow:basedir">
+                            <input
+                              type="text"
+                              value={shadowBasedir}
+                              disabled={!canEdit}
+                              onChange={(e) => setShadow('shadow:basedir', e.target.value)}
+                              className={monoInputCls}
+                              placeholder={editing.path || '/mnt/kls-filestore'}
+                            />
+                          </Field>
+                          <Field label="shadow:format">
+                            <input
+                              type="text"
+                              value={shadowFormat}
+                              disabled={!canEdit}
+                              onChange={(e) => setShadow('shadow:format', e.target.value)}
+                              className={monoInputCls}
+                              placeholder="backup_%Y-%m-%d_%H.%M.%S"
+                            />
+                          </Field>
+                          <Field label="shadow:sort">
+                            <select
+                              value={shadowSort || ''}
+                              disabled={!canEdit}
+                              onChange={(e) => setShadow('shadow:sort', e.target.value)}
+                              className={inputCls}
+                            >
+                              <option value="">Default (desc)</option>
+                              <option value="desc">desc (newest first)</option>
+                              <option value="asc">asc (oldest first)</option>
+                            </select>
+                          </Field>
+                          <Field label="shadow:localtime">
+                            <select
+                              value={shadowLocaltime ? shadowLocaltime.toLowerCase() : ''}
+                              disabled={!canEdit}
+                              onChange={(e) => setShadow('shadow:localtime', e.target.value)}
+                              className={inputCls}
+                            >
+                              <option value="">Default (no / UTC)</option>
+                              <option value="yes">yes (local timezone)</option>
+                              <option value="no">no (UTC)</option>
+                            </select>
+                          </Field>
+                        </div>
+                      ) : (
+                        <p className="text-[11px] text-[#64748B]">
+                          Enable <span className="font-mono text-[#0F172A]">shadow_copy2</span> in VFS Modules or click{' '}
+                          <strong>Apply ZFS Defaults</strong> to configure snapshot parameters.
+                        </p>
+                      )}
+                    </div>
+                  );
+                })()}
+
+                {/* Additional Custom / VFS Per-Share Options */}
+                <div className="space-y-3">
+                  <div>
+                    <h4 className="text-xs font-semibold text-[#0F172A]">Additional Custom &amp; VFS Options</h4>
+                    <p className="mt-0.5 text-[11px] text-[#64748B]">
+                      Manage any other per-share <span className="font-mono">smb.conf</span> directives (for example{' '}
+                      <span className="font-mono">shadow:snapprefix</span>, <span className="font-mono">fruit:metadata</span>, or{' '}
+                      <span className="font-mono">recycle:repository</span>).
+                    </p>
+                  </div>
+
+                  {(() => {
+                    const unmanagedExtras = editing.extraOptions.filter(
+                      (o) => !MANAGED_SHARE_EXTRA_KEYS.has(o.key.trim().toLowerCase())
+                    );
+                    return unmanagedExtras.length > 0 ? (
+                      <div className="divide-y divide-[#E2E8F0] rounded-md border border-[#E2E8F0] bg-white">
+                        {unmanagedExtras.map((extra) => (
+                          <div key={extra.key} className="grid grid-cols-12 gap-2 items-center px-3 py-2">
+                            <span className="col-span-5 font-mono text-xs text-[#0F172A] truncate" title={extra.key}>
+                              {extra.key}
+                            </span>
+                            <input
+                              type="text"
+                              value={extra.value}
+                              disabled={!canEdit}
+                              onChange={(e) =>
+                                setEditing({
+                                  ...editing,
+                                  extraOptions: setExtraOptionValue(
+                                    editing.extraOptions,
+                                    extra.key,
+                                    e.target.value
+                                  ),
+                                })
+                              }
+                              className={`${monoInputCls} col-span-6 py-1 text-xs`}
+                              aria-label={`Value for ${extra.key}`}
+                            />
+                            {canEdit ? (
+                              <button
+                                type="button"
+                                onClick={() =>
+                                  setEditing({
+                                    ...editing,
+                                    extraOptions: setExtraOptionValue(editing.extraOptions, extra.key, ''),
+                                  })
+                                }
+                                className="col-span-1 justify-self-end rounded p-1 text-[#64748B] hover:bg-[#FEE2E2] hover:text-[#B91C1C] cursor-pointer"
+                                aria-label={`Remove ${extra.key}`}
+                              >
+                                <Trash2 className="h-3.5 w-3.5" />
+                              </button>
+                            ) : null}
+                          </div>
+                        ))}
+                      </div>
+                    ) : (
+                      <p className="text-[11px] text-[#94A3B8]">No additional custom options configured on this share.</p>
+                    );
+                  })()}
+
+                  {canEdit ? (
+                    <div className="grid grid-cols-1 sm:grid-cols-12 gap-2 items-end">
+                      <div className="sm:col-span-5">
+                        <input
+                          type="text"
+                          value={newExtraKey}
+                          onChange={(e) => setNewExtraKey(e.target.value)}
+                          placeholder="Option key (e.g. shadow:snapprefix)"
+                          className={`${monoInputCls} text-xs`}
+                        />
+                      </div>
+                      <div className="sm:col-span-5">
+                        <input
+                          type="text"
+                          value={newExtraVal}
+                          onChange={(e) => setNewExtraVal(e.target.value)}
+                          placeholder="Value"
+                          className={`${monoInputCls} text-xs`}
+                        />
+                      </div>
+                      <div className="sm:col-span-2">
+                        <Button
+                          type="button"
+                          variant="secondary"
+                          size="sm"
+                          className="w-full"
+                          disabled={!newExtraKey.trim() || !newExtraVal.trim()}
+                          onClick={() => {
+                            const key = newExtraKey.trim().toLowerCase();
+                            const val = newExtraVal.trim();
+                            if (!key || !val) return;
+                            if (!/^[a-z0-9 :_-]+$/.test(key)) {
+                              setError('Option key may only contain letters, numbers, spaces, colons, underscores, and hyphens.');
+                              return;
+                            }
+                            setError(null);
+                            setEditing({
+                              ...editing,
+                              extraOptions: setExtraOptionValue(editing.extraOptions, key, val),
+                            });
+                            setNewExtraKey('');
+                            setNewExtraVal('');
+                          }}
+                        >
+                          <Plus className="h-3.5 w-3.5" />
+                          Add
+                        </Button>
+                      </div>
+                    </div>
+                  ) : null}
                 </div>
               </div>
             ) : null}

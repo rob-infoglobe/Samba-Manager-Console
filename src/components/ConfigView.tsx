@@ -20,6 +20,7 @@ import {
   SmbConfOptionBrowserModal,
   SmartOptionValueInput,
 } from './SmbConfOptionDrawer.tsx';
+import { VFS_OPTION_DOCS } from '../lib/smbVfsOptions.ts';
 import { Button, Field, inputCls, NoticeBanner, StatusText } from './UiPrimitives.tsx';
 
 function computeSimpleDiff(before: string, after: string) {
@@ -101,13 +102,20 @@ export function ConfigView({
     void load();
   }, []);
 
+  const mergedOptions = useMemo(() => {
+    const base = manpage?.options || [];
+    const seen = new Set(base.map((o) => o.normalizedName));
+    const extras = VFS_OPTION_DOCS.filter((o) => !seen.has(o.normalizedName));
+    return [...base, ...extras].sort((a, b) => a.normalizedName.localeCompare(b.normalizedName));
+  }, [manpage]);
+
   const optionMap = useMemo(() => {
     const map = new Map<string, SmbConfOptionDoc>();
-    for (const opt of manpage?.options || []) {
+    for (const opt of mergedOptions) {
       map.set(opt.normalizedName, opt);
     }
     return map;
-  }, [manpage]);
+  }, [mergedOptions]);
 
   const sections = useMemo(() => parseSmbConfSections(draft), [draft]);
 
@@ -627,7 +635,7 @@ export function ConfigView({
         <SmbConfOptionBrowserModal
           open={browserOpen}
           sectionName={activeSection.name}
-          options={manpage.options}
+          options={mergedOptions}
           existingKeys={existingKeys}
           onClose={() => setBrowserOpen(false)}
           onApply={(optionName, optionValue) => handleUpsertOption(activeSection.name, optionName, optionValue)}

@@ -203,6 +203,9 @@ export function SmbConfOptionBrowserModal({
   const [hideConfigured, setHideConfigured] = useState(false);
   const [selectedName, setSelectedName] = useState<string | null>(null);
   const [valueDraft, setValueDraft] = useState('');
+  const [customMode, setCustomMode] = useState(false);
+  const [customKey, setCustomKey] = useState('');
+  const [customValue, setCustomValue] = useState('');
 
   useEffect(() => {
     if (!open) return;
@@ -211,6 +214,9 @@ export function SmbConfOptionBrowserModal({
     setQuery('');
     setSelectedName(null);
     setValueDraft('');
+    setCustomMode(false);
+    setCustomKey('');
+    setCustomValue('');
   }, [open, sectionName]);
 
   const filtered = useMemo(() => {
@@ -265,14 +271,85 @@ export function SmbConfOptionBrowserModal({
               Add Option to <span className="font-mono">[{sectionName}]</span>
             </h2>
             <p className="text-xs text-[#64748B]">
-              Browse all {options.length} parameters from the official Samba smb.conf(5) manpage.
+              Browse {options.length} parameters from smb.conf(5) &amp; VFS modules, or enter a custom key.
             </p>
           </div>
-          <Button variant="secondary" size="sm" onClick={onClose}>
-            Close
-          </Button>
+          <div className="flex items-center gap-2">
+            <Button
+              variant={customMode ? 'primary' : 'secondary'}
+              size="sm"
+              onClick={() => {
+                setCustomMode((v) => !v);
+                if (!customMode && query.trim() && !customKey.trim()) {
+                  setCustomKey(query.trim());
+                }
+              }}
+            >
+              {customMode ? 'Browse Catalog' : 'Custom / VFS Option'}
+            </Button>
+            <Button variant="secondary" size="sm" onClick={onClose}>
+              Close
+            </Button>
+          </div>
         </div>
 
+        {customMode ? (
+          <form
+            className="p-6 space-y-4 bg-white"
+            onSubmit={(e) => {
+              e.preventDefault();
+              const k = customKey.trim().toLowerCase();
+              const v = customValue.trim();
+              if (!k || !v) return;
+              onApply(k, v);
+              onClose();
+            }}
+          >
+            <p className="text-xs text-[#64748B]">
+              Add any custom or VFS module parameter (for example <span className="font-mono text-[#0F172A]">shadow:mountpoint</span>,{' '}
+              <span className="font-mono text-[#0F172A]">fruit:metadata</span>,{' '}
+              <span className="font-mono text-[#0F172A]">recycle:repository</span>, or{' '}
+              <span className="font-mono text-[#0F172A]">idmap config CORP : range</span>).
+            </p>
+            <div className="grid grid-cols-1 sm:grid-cols-2 gap-4">
+              <Field label="Option Key" required>
+                <input
+                  type="text"
+                  value={customKey}
+                  onChange={(e) => setCustomKey(e.target.value)}
+                  placeholder="shadow:mountpoint"
+                  className={monoInputCls}
+                  autoFocus
+                  required
+                />
+              </Field>
+              <Field label="Value" required>
+                <input
+                  type="text"
+                  value={customValue}
+                  onChange={(e) => setCustomValue(e.target.value)}
+                  placeholder="/mnt/kls-filestore"
+                  className={monoInputCls}
+                  required
+                />
+              </Field>
+            </div>
+            <div className="flex items-center justify-end gap-2 pt-2">
+              <Button type="button" variant="secondary" size="sm" onClick={() => setCustomMode(false)}>
+                Cancel
+              </Button>
+              <Button
+                type="submit"
+                variant="primary"
+                size="sm"
+                disabled={!customKey.trim() || !customValue.trim()}
+              >
+                Add to [{sectionName}]
+              </Button>
+            </div>
+          </form>
+        ) : (
+        <>
         <div className="flex flex-wrap items-center gap-3 border-b border-[#E2E8F0] bg-[#F8FAFC] px-5 py-3">
           <div className="relative flex-1 min-w-[220px]">
             <Search className="pointer-events-none absolute left-2.5 top-2.5 h-4 w-4 text-[#94A3B8]" />
@@ -280,7 +357,7 @@ export function SmbConfOptionBrowserModal({
               type="text"
               value={query}
               onChange={(e) => setQuery(e.target.value)}
-              placeholder="Search option name or description (e.g. functional level, fruit, vfs, tls)..."
+              placeholder="Search option name or description (e.g. shadow, hide unreadable, vfs, tls)..."
               className={`${inputCls} pl-8`}
               autoFocus
             />
@@ -310,7 +387,21 @@ export function SmbConfOptionBrowserModal({
         <div className="grid flex-1 min-h-0 grid-cols-1 md:grid-cols-12">
           <div className="md:col-span-5 border-r border-[#E2E8F0] overflow-y-auto divide-y divide-[#F1F5F9]">
             {filtered.length === 0 ? (
-              <p className="p-5 text-xs text-[#64748B]">No options match your search filter.</p>
+              <div className="p-5 space-y-3 text-xs text-[#64748B]">
+                <p>No catalog options match your search filter.</p>
+                {query.trim() ? (
+                  <Button
+                    variant="secondary"
+                    size="sm"
+                    onClick={() => {
+                      setCustomKey(query.trim());
+                      setCustomMode(true);
+                    }}
+                  >
+                    Add &ldquo;{query.trim()}&rdquo; as custom option
+                  </Button>
+                ) : null}
+              </div>
             ) : (
               filtered.map((opt) => {
                 const isSelected = selectedDoc?.normalizedName === opt.normalizedName;
@@ -382,6 +473,8 @@ export function SmbConfOptionBrowserModal({
             ) : null}
           </div>
         </div>
+        </>
+        )}
       </div>
     </div>
   );
