@@ -54,6 +54,7 @@ export interface OidcConfig {
   fetchUserInfo: boolean;
   disableLocalLogin: boolean;
   allowInsecureHttp: boolean;
+  publicAppUrl: string | null;
   updatedAt: string | null;
   updatedBy: string | null;
 }
@@ -137,6 +138,7 @@ interface PendingOidcState {
   nonceHash: string;
   codeVerifier: string;
   idTokenNonce: string;
+  redirectUri: string;
   expiresAt: number;
 }
 
@@ -227,48 +229,114 @@ function safeEqualStrings(a: string, b: string): boolean {
   return crypto.timingSafeEqual(bufA, bufB);
 }
 
-export function getAppUrl(): string {
-  const raw = (process.env['APP_URL'] || '').trim();
-  if (raw) {
-    return raw.replace(/\/+$/, '');
+export interface OidcRequestLike {
+  protocol?: string;
+  headers: Record<string, string | string[] | undefined>;
+  get?(name: string): string | undefined;
+}
+
+const SAFE_HOST_RE = /^[a-zA-Z0-9.\[\]:-]+$/;
+
+function readSingleHeader(req: OidcRequestLike, name: string): string {
+  const fromGet = req.get?.(name);
+  if (typeof fromGet === 'string' && fromGet.trim()) return fromGet.trim();
+  const raw = req.headers[name.toLowerCase()];
+  if (typeof raw === 'string') return raw.trim();
+  if (Array.isArray(raw) && typeof raw[0] === 'string') return raw[0].trim();
+  return '';
+}
+
+export function deriveRequestAppUrl(req?: OidcRequestLike): string | null {
+  if (!req) return null;
+  const fwdProtoRaw = readSingleHeader(req, 'x-forwarded-proto').split(',')[0]?.trim().toLowerCase();
+  const reqProto = (req.protocol || '').replace(/:$/, '').toLowerCase();
+  const proto =
+    fwdProtoRaw === 'https' || fwdProtoRaw === 'http'
+      ? fwdProtoRaw
+      : reqProto === 'https' || reqProto === 'http'
+        ? reqProto
+        : 'http';
+
+  const fwdHostRaw = readSingleHeader(req, 'x-forwarded-host').split(',')[0]?.trim();
+  const directHost = readSingleHeader(req, 'host').split(',')[0]?.trim();
+  const host = fwdHostRaw || directHost;
+  if (!host || !SAFE_HOST_RE.test(host)) return null;
+
+  try {
+    const parsed = new URL(`${proto}://${host}`);
+    if (parsed.protocol !== 'http:' && parsed.protocol !== 'https:') return null;
+    return parsed.origin;
+  } catch {
+    return null;
+  }
+}
+
+function resolveAppUrlInfo(
+  req?: OidcRequestLike,
+  overrideStored?: StoredOidcSettings | null
+): { url: string; source: 'env' | 'app' | 'request' | 'default' } {
+  const envRaw = (process.env['APP_URL'] || '').trim();
+  if (envRaw) {
+    return { url: envRaw.replace(/\/+$/, ''), source: 'env' };
+  }
+  const stored = overrideStored !== undefined ? overrideStored : storedSettingsReader?.();
+  const storedPublic = (stored?.publicAppUrl || '').trim();
+  if (storedPublic) {
+    try {
+      return { url: new URL(storedPublic).origin, source: 'app' };
+    } catch {
+      // fall through
+    }
+  }
+  const fromReq = deriveRequestAppUrl(req);
+  if (fromReq) {
+    return { url: fromReq, source: 'request' };
   }
   const port = Number(process.env['PORT'] || 3000);
-  return `http://localhost:${port}`;
+  return { url: `http://localhost:${port}`, source: 'default' };
 }
 
-export function getExpectedOrigin(): string {
-  return new URL(getAppUrl()).origin;
+export function getAppUrl(req?: OidcRequestLike, overrideStored?: StoredOidcSettings | null): string {
+  return resolveAppUrlInfo(req, overrideStored).url;
 }
 
-export function isHttpsAppUrl(): boolean {
+export function getExpectedOrigin(req?: OidcRequestLike): string {
+  return new URL(getAppUrl(req)).origin;
+}
+
+export function isHttpsAppUrl(req?: OidcRequestLike): boolean {
   try {
-    return new URL(getAppUrl()).protocol === 'https:';
+    return new URL(getAppUrl(req)).protocol === 'https:';
   } catch {
     return false;
   }
 }
 
-export function isAllowedRequestOrigin(originHeader: string | undefined): boolean {
+export function isAllowedRequestOrigin(originHeader: string | undefined, req?: OidcRequestLike): boolean {
   if (!originHeader) return false;
   try {
-    return originHeader === getExpectedOrigin();
+    return originHeader === getExpectedOrigin(req);
   } catch {
     return false;
   }
 }
 
-export function getOidcRedirectUri(callbackPath = '/auth/callback'): string {
-  return `${getAppUrl()}${callbackPath}`;
+export function getOidcRedirectUri(callbackPath = '/auth/callback', req?: OidcRequestLike): string {
+  return `${getAppUrl(req)}${callbackPath}`;
 }
 
-export function getOidcCookieOptions(cookiePath: string, maxAgeMs?: number): {
+export function getOidcCookieOptions(
+  cookiePath: string,
+  maxAgeMs?: number,
+  req?: OidcRequestLike
+): {
   httpOnly: true;
   secure: boolean;
   sameSite: 'none' | 'lax';
   path: string;
   maxAge?: number;
 } {
-  const secure = isHttpsAppUrl();
+  const secure = isHttpsAppUrl(req);
   return {
     httpOnly: true,
     secure,
@@ -344,6 +412,7 @@ function getEnvOidcConfig(): OidcConfig {
     fetchUserInfo: parseBool(process.env['OIDC_FETCH_USERINFO'], true),
     disableLocalLogin: parseBool(process.env['OIDC_DISABLE_LOCAL_LOGIN'], false),
     allowInsecureHttp: parseBool(process.env['OIDC_ALLOW_INSECURE_HTTP'], false),
+    publicAppUrl: null,
     updatedAt: null,
     updatedBy: null,
   };
@@ -388,13 +457,18 @@ export function getOidcConfig(overrideStored?: StoredOidcSettings | null): OidcC
     fetchUserInfo: stored.fetchUserInfo !== false,
     disableLocalLogin: Boolean(stored.disableLocalLogin),
     allowInsecureHttp: Boolean(stored.allowInsecureHttp),
+    publicAppUrl: stored.publicAppUrl || null,
     updatedAt: stored.updatedAt || null,
     updatedBy: stored.updatedBy || null,
   };
 }
 
-export function getOidcPublicStatus(overrideStored?: StoredOidcSettings | null): OidcPublicStatus {
+export function getOidcPublicStatus(
+  overrideStored?: StoredOidcSettings | null,
+  req?: OidcRequestLike
+): OidcPublicStatus {
   const cfg = getOidcConfig(overrideStored);
+  const appUrlInfo = resolveAppUrlInfo(req, overrideStored);
   return {
     enabled: cfg.enabled,
     configured: cfg.configured,
@@ -403,7 +477,7 @@ export function getOidcPublicStatus(overrideStored?: StoredOidcSettings | null):
     providerName: cfg.providerName,
     issuer: cfg.issuer || null,
     clientId: cfg.clientId || null,
-    redirectUri: getOidcRedirectUri('/auth/callback'),
+    redirectUri: `${appUrlInfo.url}/auth/callback`,
     scopes: cfg.scopes,
     groupsClaim: cfg.groupsClaim,
     usernameClaim: cfg.usernameClaim,
@@ -414,6 +488,8 @@ export function getOidcPublicStatus(overrideStored?: StoredOidcSettings | null):
     fetchUserInfo: cfg.fetchUserInfo,
     disableLocalLogin: cfg.disableLocalLogin,
     allowInsecureHttp: cfg.allowInsecureHttp,
+    publicAppUrl: cfg.publicAppUrl,
+    appUrlSource: appUrlInfo.source,
     localLoginDisabled: cfg.enabled && cfg.configured && cfg.disableLocalLogin,
     usesClientSecret: Boolean(cfg.clientSecret),
     clientSecretSource: cfg.clientSecretSource,
@@ -542,6 +618,21 @@ export function validateAndBuildStoredOidcSettings(
     );
   }
 
+  let publicAppUrl: string | null = null;
+  const rawPublicAppUrl = typeof input['publicAppUrl'] === 'string' ? input['publicAppUrl'].trim() : '';
+  if (rawPublicAppUrl) {
+    let parsedPub: URL;
+    try {
+      parsedPub = new URL(rawPublicAppUrl);
+    } catch {
+      throw new Error('Public App URL must be a valid http:// or https:// URL (e.g. https://10.20.0.5:3000).');
+    }
+    if (parsedPub.protocol !== 'http:' && parsedPub.protocol !== 'https:') {
+      throw new Error('Public App URL must start with http:// or https://.');
+    }
+    publicAppUrl = parsedPub.origin;
+  }
+
   return {
     enabled,
     providerName,
@@ -558,6 +649,7 @@ export function validateAndBuildStoredOidcSettings(
     fetchUserInfo,
     disableLocalLogin,
     allowInsecureHttp,
+    publicAppUrl,
     updatedAt: new Date().toISOString(),
     updatedBy: actor,
   };
@@ -675,7 +767,7 @@ function pruneMap<T extends { expiresAt: number }>(map: Map<string, T>, maxEntri
   }
 }
 
-export function createOidcAuthState(): {
+export function createOidcAuthState(redirectUri?: string): {
   state: string;
   cookieNonce: string;
   codeVerifier: string;
@@ -693,6 +785,7 @@ export function createOidcAuthState(): {
     nonceHash: sha256Hex(cookieNonce),
     codeVerifier,
     idTokenNonce,
+    redirectUri: redirectUri || getOidcRedirectUri('/auth/callback'),
     expiresAt: Date.now() + STATE_TTL_MS,
   });
 
@@ -702,14 +795,18 @@ export function createOidcAuthState(): {
 export function consumeOidcAuthState(
   incomingState: string | undefined,
   cookieNonce: string | undefined
-): { codeVerifier: string; idTokenNonce: string } | null {
+): { codeVerifier: string; idTokenNonce: string; redirectUri: string } | null {
   if (!incomingState || !cookieNonce) return null;
   const entry = pendingStates.get(incomingState);
   if (!entry) return null;
   pendingStates.delete(incomingState); // Single-use
   if (entry.expiresAt <= Date.now()) return null;
   if (!safeEqualStrings(entry.nonceHash, sha256Hex(cookieNonce))) return null;
-  return { codeVerifier: entry.codeVerifier, idTokenNonce: entry.idTokenNonce };
+  return {
+    codeVerifier: entry.codeVerifier,
+    idTokenNonce: entry.idTokenNonce,
+    redirectUri: entry.redirectUri,
+  };
 }
 
 export function createOidcHandoff(sessionToken: string, user: unknown): string {
@@ -1005,16 +1102,21 @@ function extractStringListClaim(obj: Record<string, unknown>, claimPath: string)
   return [];
 }
 
-export async function buildOidcAuthorizationUrl(cfg: OidcConfig): Promise<{
+export async function buildOidcAuthorizationUrl(
+  cfg: OidcConfig,
+  req?: OidcRequestLike
+): Promise<{
   url: string;
   cookieNonce: string;
+  redirectUri: string;
 }> {
   const discovery = await fetchDiscoveryDocument(cfg);
-  const { state, cookieNonce, codeChallenge, idTokenNonce } = createOidcAuthState();
+  const redirectUri = getOidcRedirectUri('/auth/callback', req);
+  const { state, cookieNonce, codeChallenge, idTokenNonce } = createOidcAuthState(redirectUri);
 
   const authUrl = new URL(discovery.authorization_endpoint);
   authUrl.searchParams.set('client_id', cfg.clientId);
-  authUrl.searchParams.set('redirect_uri', getOidcRedirectUri('/auth/callback'));
+  authUrl.searchParams.set('redirect_uri', redirectUri);
   authUrl.searchParams.set('response_type', 'code');
   authUrl.searchParams.set('scope', cfg.scopes);
   authUrl.searchParams.set('state', state);
@@ -1022,7 +1124,7 @@ export async function buildOidcAuthorizationUrl(cfg: OidcConfig): Promise<{
   authUrl.searchParams.set('code_challenge', codeChallenge);
   authUrl.searchParams.set('code_challenge_method', 'S256');
 
-  return { url: authUrl.toString(), cookieNonce };
+  return { url: authUrl.toString(), cookieNonce, redirectUri };
 }
 
 export async function exchangeCodeAndValidateOidc(params: {
@@ -1030,6 +1132,7 @@ export async function exchangeCodeAndValidateOidc(params: {
   code: string;
   codeVerifier: string;
   expectedNonce: string;
+  redirectUri?: string;
 }): Promise<ValidatedOidcIdentity> {
   const { cfg, code, codeVerifier, expectedNonce } = params;
   const discovery = await fetchDiscoveryDocument(cfg);
@@ -1037,7 +1140,7 @@ export async function exchangeCodeAndValidateOidc(params: {
   const tokenBody = new URLSearchParams({
     grant_type: 'authorization_code',
     code,
-    redirect_uri: getOidcRedirectUri('/auth/callback'),
+    redirect_uri: params.redirectUri || getOidcRedirectUri('/auth/callback'),
     code_verifier: codeVerifier,
   });
 

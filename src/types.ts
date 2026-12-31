@@ -86,6 +86,7 @@ export interface StoredOidcSettings {
   fetchUserInfo: boolean;
   disableLocalLogin: boolean;
   allowInsecureHttp: boolean;
+  publicAppUrl?: string | null;
   updatedAt: string;
   updatedBy: string;
 }
@@ -109,6 +110,8 @@ export interface OidcPublicStatus {
   fetchUserInfo: boolean;
   disableLocalLogin: boolean;
   allowInsecureHttp: boolean;
+  publicAppUrl: string | null;
+  appUrlSource: 'env' | 'app' | 'request' | 'default';
   localLoginDisabled: boolean;
   usesClientSecret: boolean;
   clientSecretSource: 'app' | 'env' | 'none';

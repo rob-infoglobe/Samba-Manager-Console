@@ -37,6 +37,7 @@ interface OidcFormState {
   fetchUserInfo: boolean;
   disableLocalLogin: boolean;
   allowInsecureHttp: boolean;
+  publicAppUrl: string;
 }
 
 function statusToForm(data: OidcPublicStatus): OidcFormState {
@@ -57,6 +58,7 @@ function statusToForm(data: OidcPublicStatus): OidcFormState {
     fetchUserInfo: data.fetchUserInfo !== false,
     disableLocalLogin: Boolean(data.disableLocalLogin),
     allowInsecureHttp: Boolean(data.allowInsecureHttp),
+    publicAppUrl: data.publicAppUrl || '',
   };
 }
 
@@ -77,6 +79,7 @@ const DEFAULT_FORM: OidcFormState = {
   fetchUserInfo: true,
   disableLocalLogin: false,
   allowInsecureHttp: false,
+  publicAppUrl: '',
 };
 
 export function OidcSettingsPanel({
@@ -166,6 +169,7 @@ export function OidcSettingsPanel({
           fetchUserInfo: form.fetchUserInfo,
           disableLocalLogin: form.disableLocalLogin,
           allowInsecureHttp: form.allowInsecureHttp,
+          publicAppUrl: form.publicAppUrl,
         }),
       });
       setOidc(saved);
@@ -286,10 +290,10 @@ sudo -E bash /opt/samba-console/deploy/setup-oidc.sh`;
 
           {hasMismatch ? (
             <NoticeBanner tone="warning" title="Callback URL mismatch detected">
-              This browser origin uses <span className="font-mono">{browserCallbackUrl}</span>, while the server{' '}
-              <span className="font-mono">APP_URL</span> produces <span className="font-mono">{oidc?.redirectUri}</span>.
-              Register the URL administrators open in your Identity Provider and keep{' '}
-              <span className="font-mono">APP_URL</span> aligned.
+              This browser origin uses <span className="font-mono">{browserCallbackUrl}</span>, while the server
+              currently builds <span className="font-mono">{oidc?.redirectUri}</span>. Update{' '}
+              <strong>Public App URL</strong> below (or <span className="font-mono">APP_URL</span> in server env) and
+              register the matching callback URI in your Identity Provider.
             </NoticeBanner>
           ) : null}
 
@@ -627,6 +631,26 @@ sudo -E bash /opt/samba-console/deploy/setup-oidc.sh`;
                   />
                   <span>Allow plain HTTP issuer URLs (isolated lab networks only; always use HTTPS in production)</span>
                 </label>
+
+                <div className="pt-2">
+                  <Field
+                    label="Public App URL (Optional Redirect Base URL)"
+                    hint={
+                      oidc?.appUrlSource === 'env'
+                        ? 'Overridden by server APP_URL environment variable.'
+                        : 'Leave blank to auto-detect from the IP address or hostname used to open this console.'
+                    }
+                  >
+                    <input
+                      type="url"
+                      className={`${inputCls} font-mono`}
+                      value={form.publicAppUrl}
+                      disabled={!canEdit || saving || oidc?.appUrlSource === 'env'}
+                      onChange={(e) => updateField('publicAppUrl', e.target.value)}
+                      placeholder={typeof window !== 'undefined' ? window.location.origin : 'https://10.20.0.5:3000'}
+                    />
+                  </Field>
+                </div>
               </div>
             </div>
 

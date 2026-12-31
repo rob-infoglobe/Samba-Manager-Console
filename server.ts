@@ -1262,8 +1262,8 @@ function resolveOidcRoleAndCapabilities(
   return null;
 }
 
-app.get('/api/auth/oidc/status', (_req, res) => {
-  res.json(getOidcPublicStatus());
+app.get('/api/auth/oidc/status', (req, res) => {
+  res.json(getOidcPublicStatus(undefined, req));
 });
 
 function canManageOidcSettings(auth: AuthUser | undefined): boolean {
@@ -1305,7 +1305,7 @@ app.put('/api/auth/oidc/config', requireAuth, async (req: AuthedRequest, res) =>
         stdout: `Issuer: ${nextSettings.issuer || '(none)'} | Auth: ${nextSettings.tokenAuthMethod} | Local login disabled: ${nextSettings.disableLocalLogin}`,
       })
     );
-    res.json(getOidcPublicStatus());
+    res.json(getOidcPublicStatus(undefined, req));
   } catch (err) {
     sendError(res, err, 400);
   }
@@ -1335,7 +1335,7 @@ app.delete('/api/auth/oidc/config', requireAuth, (req: AuthedRequest, res) => {
         durationMs: 0,
       })
     );
-    res.json(getOidcPublicStatus());
+    res.json(getOidcPublicStatus(undefined, req));
   } catch (err) {
     sendError(res, err, 500);
   }
@@ -1378,7 +1378,7 @@ app.post('/api/auth/oidc/test', requireAuth, async (req: AuthedRequest, res) => 
   }
 });
 
-app.get('/api/auth/oidc/url', async (_req, res) => {
+app.get('/api/auth/oidc/url', async (req, res) => {
   try {
     const cfg = getOidcConfig();
     if (!cfg.enabled) {
@@ -1391,8 +1391,8 @@ app.get('/api/auth/oidc/url', async (_req, res) => {
       });
       return;
     }
-    const { url, cookieNonce } = await buildOidcAuthorizationUrl(cfg);
-    res.cookie(OIDC_STATE_COOKIE_NAME, cookieNonce, getOidcCookieOptions('/auth/callback', 10 * 60 * 1000));
+    const { url, cookieNonce } = await buildOidcAuthorizationUrl(cfg, req);
+    res.cookie(OIDC_STATE_COOKIE_NAME, cookieNonce, getOidcCookieOptions('/auth/callback', 10 * 60 * 1000, req));
     res.json({ url });
   } catch (err) {
     sendError(res, err, 500);
@@ -1402,7 +1402,7 @@ app.get('/api/auth/oidc/url', async (_req, res) => {
 app.get(['/auth/callback', '/auth/callback/'], async (req, res) => {
   const cookies = parseCookieHeader(req.headers.cookie);
   const stateNonce = cookies[OIDC_STATE_COOKIE_NAME];
-  res.clearCookie(OIDC_STATE_COOKIE_NAME, getOidcCookieOptions('/auth/callback'));
+  res.clearCookie(OIDC_STATE_COOKIE_NAME, getOidcCookieOptions('/auth/callback', undefined, req));
 
   const providerError = typeof req.query['error'] === 'string' ? req.query['error'] : undefined;
   const providerErrorDesc =
@@ -1443,6 +1443,7 @@ app.get(['/auth/callback', '/auth/callback/'], async (req, res) => {
       code,
       codeVerifier: pending.codeVerifier,
       expectedNonce: pending.idTokenNonce,
+      redirectUri: pending.redirectUri,
     });
 
     const effective = resolveOidcRoleAndCapabilities(identity.groups, cfg);
@@ -1492,7 +1493,11 @@ app.get(['/auth/callback', '/auth/callback/'], async (req, res) => {
 
     const token = issueSession(user);
     const handoffId = createOidcHandoff(token, user);
-    res.cookie(OIDC_HANDOFF_COOKIE_NAME, handoffId, getOidcCookieOptions('/api/auth/oidc/session', 2 * 60 * 1000));
+    res.cookie(
+      OIDC_HANDOFF_COOKIE_NAME,
+      handoffId,
+      getOidcCookieOptions('/api/auth/oidc/session', 2 * 60 * 1000, req)
+    );
 
     store.appendAudit(
       createAuditEntry({
@@ -1531,13 +1536,13 @@ app.get(['/auth/callback', '/auth/callback/'], async (req, res) => {
 });
 
 app.post('/api/auth/oidc/session', (req, res) => {
-  if (!isAllowedRequestOrigin(req.headers.origin)) {
+  if (!isAllowedRequestOrigin(req.headers.origin, req)) {
     res.status(403).json({ error: 'Forbidden origin.' });
     return;
   }
   const cookies = parseCookieHeader(req.headers.cookie);
   const handoffId = cookies[OIDC_HANDOFF_COOKIE_NAME];
-  res.clearCookie(OIDC_HANDOFF_COOKIE_NAME, getOidcCookieOptions('/api/auth/oidc/session'));
+  res.clearCookie(OIDC_HANDOFF_COOKIE_NAME, getOidcCookieOptions('/api/auth/oidc/session', undefined, req));
 
   const handoff = consumeOidcHandoff(handoffId);
   if (!handoff) {
